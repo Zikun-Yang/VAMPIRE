@@ -233,6 +233,106 @@ def _composition(
     return D
 
 
+def _normalize_distance(D: np.ndarray) -> np.ndarray:
+    """Rescale a distance matrix to a dimensionless scale.
+
+    Each matrix is divided by the median of its own non-zero off-diagonal
+    entries.  The bias towards the median non-zero value rather than the
+    mean or the maximum is deliberate: it is robust to outliers and it is the
+    convention already used inside :func:`_structural` (whose gap penalty is
+    ``median(non-zero motif_distance) / max_dist``).
+
+    The diagonal is excluded from the statistic, and non-finite entries are
+    ignored.  A matrix that is zero everywhere (or whose scale degenerates to
+    zero) is returned as zeros: such a metric cannot tell any pair apart, so
+    it must contribute *no* difference to the fusion rather than ``NaN`` or a
+    maximal value.
+
+    Parameters
+    ----------
+    D
+        ``(n, n)`` distance matrix.
+
+    Returns
+    -------
+    np.ndarray
+        ``(n, n)`` matrix in dimensionless units, or zeros if the scale is
+        degenerate.
+    """
+    D = np.asarray(D, dtype=float)
+    off_diagonal = ~np.eye(D.shape[0], dtype=bool)
+    values = D[off_diagonal]
+    values = values[np.isfinite(values)]
+    positive = values[values > 0]
+    scale = float(np.median(positive)) if positive.size else 0.0
+    return D / scale if scale > 0 else np.zeros_like(D)
+
+
+def _combine_distances(
+    dist_mats: dict[str, np.ndarray],
+    method: str = "max",
+) -> np.ndarray:
+    """Combine several distance matrices into a single fused distance matrix.
+
+    The metrics are expressed in different units (tandem-repeat copy numbers,
+    Jensen-Shannon distances, normalised edit distances), so they are not
+    directly comparable.  Each matrix is therefore rescaled onto a common
+    dimensionless scale by :func:`_normalize_distance` before the element-wise
+    combination.
+
+    Combining in *distance* space is essential.  The metrics are designed to
+    have complementary blind spots, so the fusion rule has to be "a pair is
+    different as soon as one metric sees a difference".  Because
+    ``exp(-x)`` is monotonically decreasing, that rule corresponds to ``max``
+    over distances and to ``min`` over similarities -- it is *not* equivalent
+    to fusing similarity graphs, where each metric first divides by its own
+    per-node local scale ``sigma`` and thereby loses the magnitude of the
+    difference.  A metric that is blind to a pair returns ``D == 0``; after
+    ``exp(-D / sigma)`` that becomes a similarity of ``1``, i.e. maximum
+    similarity, and it then dominates the fused graph.
+
+    Parameters
+    ----------
+    dist_mats
+        Mapping of metric name to ``(n, n)`` distance matrix, all of the same
+        shape and aligned to the same samples.
+    method
+        How to combine the rescaled distances, read literally in distance
+        space:
+
+        - ``"max"`` (default) -- take the largest difference.  A pair counts
+          as different as soon as any single metric sees a difference, which
+          is the operator matching the complementary-blind-spot design: a
+          metric that cannot see the difference contributes ``0`` and never
+          vetoes it.
+        - ``"min"`` -- take the smallest difference, i.e. a pair counts as
+          identical whenever any metric is blind to it.
+        - ``"mean"`` -- average the evidence of the metrics.
+
+    Returns
+    -------
+    np.ndarray
+        ``(n, n)`` fused distance matrix.  With a single metric the input is
+        returned unchanged, so single-metric results are unaffected by the
+        rescaling.
+
+    Raises
+    ------
+    ValueError
+        If ``method`` is not one of ``"max"``, ``"mean"`` or ``"min"``.
+    """
+    if len(dist_mats) == 1:
+        return next(iter(dist_mats.values()))
+    rescaled = [_normalize_distance(D) for D in dist_mats.values()]
+    if method == "max":
+        return np.max(rescaled, axis=0)
+    if method == "mean":
+        return np.mean(rescaled, axis=0)
+    if method == "min":
+        return np.min(rescaled, axis=0)
+    raise ValueError(f"Unknown fusion method: '{method}'")
+
+
 BUILTIN_METRICS: dict[str, Callable[..., np.ndarray]] = {
     "structural": _structural,
     "cnv": _cnv,
@@ -374,15 +474,25 @@ def haplotype_neighbor(
         Number of neighbours for the kNN graph. If ``None``, set to
         ``max(5, min(15, int(sqrt(n_samples))))``.
     fusion_method : Literal["max", "mean", "min"]
-        Graph fusion method: ``"max"`` (default), ``"mean"``, ``"min"``. 
-        With ``"max"``, an edge is retained if it appears in any of the individual
-        graphs, and its similarity weight is set to the maximum weight observed
-        across those graphs. This strategy encourages cells to be grouped together
-        whenever they are highly similar under at least one metric. 
-        Instead, with ``"min"``, the similarity weight is set to the minimum weight 
-        observed across the individual graphs. This strategy emphasizes consensus 
-        among metrics and encourages cells to be grouped together only when they 
-        are consistently similar in every aspect (e.g. strutural, composition and cnv).
+        How to combine the metrics, applied in **distance space** after each
+        metric has been rescaled by its own median non-zero value.
+
+        - ``"max"`` (default) — a pair counts as different when **any** of the
+          metrics sees a difference.  This is the operator matching the design
+          of the three metrics, which have complementary blind spots: a metric
+          that cannot see a given difference contributes ``0`` and therefore
+          never vetoes it.
+        - ``"min"`` — a pair counts as identical when **any** metric is blind
+          to it.
+        - ``"mean"`` — average the evidence of the metrics.
+
+        Note the duality with similarity space: because ``exp(-x)`` is
+        monotonically decreasing, taking ``max`` over distances is the same as
+        taking ``min`` over similarities.  Fusing the *graphs* (i.e. taking
+        ``min`` over the similarities of already exponentiated values) is not
+        equivalent, because each metric's per-node local scale ``sigma`` is
+        applied before the fusion and destroys the relative magnitude of the
+        distances.
     store_key
         Key prefix for storing results.
 
@@ -405,6 +515,25 @@ def haplotype_neighbor(
     >>> adata = vp.datasets.wdr7_hprc()
     >>> vp.anno.tl.sample_msa(adata)
     >>> vp.anno.tl.haplotype_neighbor(adata, metrics=["structural", "composition"])
+
+    .. versionchanged:: 0.5
+        The metrics are now combined in distance space *before* the kNN graph is
+        built.  Previously each metric was converted into a similarity graph
+        using its own per-node local scale and the graphs were fused
+        element-wise, which let a metric that is blind to a pair contribute
+        maximum similarity to the fused graph.  The default
+        ``fusion_method="max"`` now means "a pair is different as soon as any
+        metric sees a difference"; the previous behaviour can be reproduced by
+        passing a custom callable metric that performs the graph-level fusion
+        itself.
+
+    .. versionchanged:: 0.5
+        The kNN graph now excludes self-distance by masking the diagonal and
+        keeps every neighbour tied with the *k*-th nearest distance.  Previously
+        the neighbours were taken from ``argsort(D)[:, 1:k+1]``, so with tied
+        distances (e.g. integer copy-number differences) the selection depended
+        on the row order of the distance matrix, which made the clustering
+        depend on the order of samples in the input.
     """
     import numpy as np
     from scipy.sparse import csr_matrix
@@ -545,31 +674,32 @@ def haplotype_neighbor(
         adata.obsp[dist_key] = D
         logger.info("Stored %s distance matrix in obsp['%s']", metric, dist_key)
 
-    # Build adaptive kNN graphs on m x m
-    logger.info(
-        "Building adaptive kNN graphs (k=%d, n=%d)", k, n_unique
-    )
-    graphs = []
-    for metric in metric_names:
-        A = _distance_to_knn_graph(dist_mats[metric], k)
-        A_sym = _symmetrize_graph(A, method="union")
-        graphs.append(A_sym)
+    # Combine the distances first, then build a single adaptive kNN graph.
+    # The fusion has to happen in distance space: converting each metric to a
+    # similarity graph with its own per-node local scale exp(-D / sigma) first
+    # discards the magnitude of the difference, so a metric that is blind to a
+    # pair (D == 0) would contribute *maximum* similarity and dominate.
+    compressed_D_fused = _combine_distances(dist_mats, method=fusion_method)
+    if len(dist_mats) == 1:
         logger.info(
-            "Built kNN graph for '%s': %d undirected edges",
-            metric,
-            A_sym.nnz // 2,
+            "Single metric '%s' requested; no distance fusion",
+            next(iter(dist_mats)),
         )
-
-    # Fuse graphs
-    if len(graphs) == 1:
-        compressed_A_fused = graphs[0]
-        logger.info("Single metric requested; skipping graph fusion")
     else:
-        logger.info("Fusing %d graphs using '%s'", len(graphs), fusion_method)
-        compressed_A_fused = _fuse_graphs(graphs, method=fusion_method)
         logger.info(
-            "Fused graph: %d undirected edges", compressed_A_fused.nnz // 2
+            "Combined %d distances in distance space using '%s'",
+            len(dist_mats),
+            fusion_method,
         )
+    compressed_A_fused = _symmetrize_graph(
+        _distance_to_knn_graph(compressed_D_fused, k), method="union"
+    )
+    logger.info(
+        "Built adaptive kNN graph (k=%d, n=%d): %d undirected edges",
+        k,
+        n_unique,
+        compressed_A_fused.nnz // 2,
+    )
 
     # Check connectivity
     n_components, _ = connected_components(
@@ -972,23 +1102,59 @@ def _distance_to_knn_graph(
 ) -> np.ndarray:
     """Convert a distance matrix to an adaptive kNN similarity graph.
 
-    For each node, the local scale ``sigma`` is set to the distance of its
-    *k*-th nearest neighbour. Similarity is ``exp(-D / sigma)``.
+    For each node the local scale ``sigma`` is set to the distance of its
+    *k*-th nearest neighbour.  Similarity is ``exp(-D / sigma)``.
 
-    Returns a directed ``csr_matrix``.
+    Self-distance is excluded by masking the diagonal rather than by dropping
+    the first column of ``argsort``, and **every** neighbour whose distance is
+    tied with the *k*-th nearest one is kept.  Both details matter for
+    determinism: distances are frequently tied (for example integer
+    copy-number differences produce ``copy-number / median`` values that
+    repeat), and ``argsort`` resolves ties by position.  Taking a fixed number
+    of neighbours from ``argsort`` therefore picks an arbitrary subset of the
+    tied candidates depending on the row order of ``D``, which makes the
+    graph -- and hence the clustering -- depend on the order of the samples in
+    the input.  Selecting by a threshold keeps every tied neighbour and makes
+    the graph invariant to that ordering.
+
+    Non-finite distances are treated as infinitely far away and are never
+    selected; a node with fewer than *k* finite neighbours simply ends up with
+    fewer edges.  Previously such entries propagated to a ``NaN`` similarity,
+    which then contaminated the whole fused graph.
+
+    Returns a directed ``csr_matrix``.  Each node has **at least** ``k``
+    edges, and more when ties are present at the *k*-th distance.
     """
     import numpy as np
     from scipy.sparse import csr_matrix
 
+    D = np.asarray(D, dtype=float)
     n = D.shape[0]
-    knn_indices = np.argsort(D, axis=1)[:, 1 : k + 1]
-    knn_dists = np.take_along_axis(D, knn_indices, axis=1)
+    if n == 0:
+        return csr_matrix((0, 0))
+    k = min(int(k), n - 1)
 
-    sigma = knn_dists[:, -1] + 1e-10
+    masked = np.array(D, copy=True)
+    masked[~np.isfinite(masked)] = np.inf      # never selected
+    np.fill_diagonal(masked, np.inf)           # self-distance excluded
 
-    rows = np.repeat(np.arange(n), k)
-    cols = knn_indices.ravel()
-    vals = np.exp(-knn_dists.ravel() / sigma[rows])
+    # Distance to the k-th nearest neighbour.  Ties do not affect this value,
+    # so the order statistic can be taken with any sorting algorithm.
+    threshold = np.sort(masked, axis=1)[:, k - 1]
+
+    # A node with fewer than k finite neighbours gets an infinite threshold;
+    # fall back to the largest finite distance it does have (or 0, in which
+    # case the node ends up isolated).
+    largest = np.max(np.where(np.isfinite(masked), masked, 0.0), axis=1)
+    sigma = np.where(np.isfinite(threshold), threshold, largest)
+
+    cols = [
+        np.flatnonzero(np.isfinite(masked[i]) & (masked[i] <= threshold[i]))
+        for i in range(n)
+    ]
+    rows = np.repeat(np.arange(n), [c.size for c in cols])
+    cols = np.concatenate(cols)
+    vals = np.exp(-masked[rows, cols] / (sigma[rows] + 1e-10))
 
     return csr_matrix((vals, (rows, cols)), shape=(n, n))
 
@@ -1021,6 +1187,13 @@ def _fuse_graphs(
     All graphs must have the same shape. For small TR datasets the graphs
     are converted to dense arrays, fused element-wise, and returned as a
     sparse matrix.
+
+    .. deprecated:: 0.5
+        Unused.  Since the metrics are now combined in distance space before
+        the kNN graph is built (see :func:`_combine_distances`), there are no
+        per-metric graphs left to fuse.  Kept only so that downstream code
+        which imported this private helper does not break; will be removed in
+        a future release.
     """
     import numpy as np
     from scipy.sparse import csr_matrix
