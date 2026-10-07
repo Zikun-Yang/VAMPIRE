@@ -270,7 +270,7 @@ def _normalize_distance(D: np.ndarray) -> np.ndarray:
 
 def _combine_distances(
     dist_mats: dict[str, np.ndarray],
-    method: str = "max",
+    method: str = "euclid",
 ) -> np.ndarray:
     """Combine several distance matrices into a single fused distance matrix.
 
@@ -300,14 +300,18 @@ def _combine_distances(
         How to combine the rescaled distances, read literally in distance
         space:
 
-        - ``"max"`` (default) -- take the largest difference.  A pair counts
-          as different as soon as any single metric sees a difference, which
-          is the operator matching the complementary-blind-spot design: a
-          metric that cannot see the difference contributes ``0`` and never
-          vetoes it.
+        - ``"euclid"`` (default) -- the Euclidean norm of the vector of
+          rescaled differences, ``sqrt(sum_m D_m ** 2)``.  It equals ``"max"``
+          when a single metric dominates the difference and approaches
+          ``"mean"`` when several metrics are of comparable size.
+        - ``"max"`` -- take the largest difference.  A pair counts as
+          different as soon as any single metric sees a difference, which is
+          the operator matching the complementary-blind-spot design most
+          directly: a metric that cannot see the difference contributes ``0``
+          and never vetoes it.
+        - ``"mean"`` -- average the evidence of the metrics.
         - ``"min"`` -- take the smallest difference, i.e. a pair counts as
           identical whenever any metric is blind to it.
-        - ``"mean"`` -- average the evidence of the metrics.
 
     Returns
     -------
@@ -319,18 +323,27 @@ def _combine_distances(
     Raises
     ------
     ValueError
-        If ``method`` is not one of ``"max"``, ``"mean"`` or ``"min"``.
+        If ``method`` is not one of ``"euclid"``, ``"max"``, ``"mean"`` or
+        ``"min"``.
     """
     if len(dist_mats) == 1:
         return next(iter(dist_mats.values()))
     rescaled = [_normalize_distance(D) for D in dist_mats.values()]
+    if method == "euclid":
+        # Euclidean norm over the per-metric differences.  Non-finite entries
+        # propagate, exactly as they do for max/mean/min; silently ignoring
+        # them would hide broken distance matrices.
+        return np.sqrt(np.sum(np.square(rescaled), axis=0))
     if method == "max":
         return np.max(rescaled, axis=0)
     if method == "mean":
         return np.mean(rescaled, axis=0)
     if method == "min":
         return np.min(rescaled, axis=0)
-    raise ValueError(f"Unknown fusion method: '{method}'")
+    raise ValueError(
+        f"Unknown fusion method: '{method}'. "
+        "Choose from 'euclid', 'max', 'mean' or 'min'."
+    )
 
 
 BUILTIN_METRICS: dict[str, Callable[..., np.ndarray]] = {
@@ -448,7 +461,7 @@ def haplotype_neighbor(
     aligned_key: str = "aligned",
     metrics: list[Metric] | None = None,
     k: int | None = None,
-    fusion_method: Literal["max", "mean", "min"] = "max",
+    fusion_method: Literal["euclid", "max", "mean", "min"] = "euclid",
     store_key: str = "haplotype",
 ) -> ad.AnnData:
     """
@@ -473,18 +486,32 @@ def haplotype_neighbor(
     k : int | None
         Number of neighbours for the kNN graph. If ``None``, set to
         ``max(5, min(15, int(sqrt(n_samples))))``.
-    fusion_method : Literal["max", "mean", "min"]
+    fusion_method : Literal["euclid", "max", "mean", "min"]
         How to combine the metrics, applied in **distance space** after each
-        metric has been rescaled by its own median non-zero value.
+        metric has been rescaled by its own median non-zero value.  All four
+        operators are read literally in distance space.
 
-        - ``"max"`` (default) — a pair counts as different when **any** of the
-          metrics sees a difference.  This is the operator matching the design
-          of the three metrics, which have complementary blind spots: a metric
-          that cannot see a given difference contributes ``0`` and therefore
+        - ``"euclid"`` (default) — the Euclidean norm of the vector of
+          rescaled per-metric differences, ``sqrt(sum_m D_m ** 2)``.  It equals
+          ``"max"`` when a single metric dominates the difference and
+          approaches ``"mean"`` when several metrics are of comparable size.
+        - ``"max"`` — the largest difference: a pair counts as different as
+          soon as **any** metric sees a difference.  This is the operator that
+          matches the complementary-blind-spot design most directly, because a
+          metric that cannot see a difference contributes ``0`` and therefore
           never vetoes it.
-        - ``"min"`` — a pair counts as identical when **any** metric is blind
-          to it.
         - ``"mean"`` — average the evidence of the metrics.
+        - ``"min"`` — the smallest difference: a pair counts as identical as
+          soon as **any** metric is blind to it.
+
+        On the simulated benchmark grid both ``"euclid"`` and ``"max"`` are
+        competitive but in different regimes.  ``"max"`` is the best operator
+        when there are few classes separated by a single axis each, but it
+        inherits the false positives of the noisiest metric and degrades as the
+        number of classes grows; ``"euclid"`` gives the best average recovery
+        and the most stable behaviour across the number of classes, which is
+        why it is the default.  ``"max"`` can be preferred deliberately when
+        the expected haplotypes are few and clearly separated.
 
         Note the duality with similarity space: because ``exp(-x)`` is
         monotonically decreasing, taking ``max`` over distances is the same as
@@ -518,14 +545,13 @@ def haplotype_neighbor(
 
     .. versionchanged:: 0.5
         The metrics are now combined in distance space *before* the kNN graph is
-        built.  Previously each metric was converted into a similarity graph
-        using its own per-node local scale and the graphs were fused
+        built, and the default ``fusion_method`` is ``"euclid"`` rather than
+        ``"max"``.  Previously each metric was converted into a similarity
+        graph using its own per-node local scale and the graphs were fused
         element-wise, which let a metric that is blind to a pair contribute
-        maximum similarity to the fused graph.  The default
-        ``fusion_method="max"`` now means "a pair is different as soon as any
-        metric sees a difference"; the previous behaviour can be reproduced by
-        passing a custom callable metric that performs the graph-level fusion
-        itself.
+        maximum similarity to the fused graph.  The previous behaviour can be
+        reproduced by passing a custom callable metric that performs the
+        graph-level fusion itself.
 
     .. versionchanged:: 0.5
         The kNN graph now excludes self-distance by masking the diagonal and

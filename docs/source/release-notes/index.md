@@ -32,12 +32,32 @@ tocdepth: 0
   fused graph rated at weight >= 0.99 came from a pair whose copy-number
   distance was exactly zero.
 
-  `fusion_method` keeps its values and its default (`"max"`), which in distance
-  space is the operator that matches the design: a pair counts as different as
-  soon as any metric sees a difference.  Note that this is the mirror image of
-  the old description, where `"max"` meant "at least one metric says they are
-  similar".  To recover the previous behaviour, pass a custom callable metric
-  that performs the graph-level fusion itself.
+  `fusion_method` accepts `"euclid"`, `"max"`, `"mean"` and `"min"`, read
+  literally in distance space, and now defaults to `"euclid"`
+  (`sqrt(sum_m D_m ** 2)`, the Euclidean norm of the vector of rescaled
+  per-metric differences).  It equals `"max"` when a single metric dominates a
+  difference and approaches `"mean"` when several metrics are of comparable
+  size.  On the 576-dataset simulation grid it recovers the classes best
+  overall and is the most stable across the number of classes:
+
+  | `fusion_method` | mean ARI | K=4 | K=7 | K=10 | spread over K |
+  |---|---:|---:|---:|---:|---:|
+  | `"euclid"` (default) | **0.783** | 0.721 | 0.832 | 0.797 | 0.112 |
+  | `"mean"` | 0.751 | 0.623 | 0.819 | 0.811 | 0.196 |
+  | `"max"` | 0.689 | **0.806** | 0.697 | 0.565 | 0.241 |
+  | `"min"` | 0.500 | 0.336 | 0.640 | 0.525 | \-- |
+
+  `"max"` is still the best operator when there are few classes separated by a
+  single axis each, but it inherits the false positives of the noisiest metric
+  and degrades as the number of classes grows: at `k = 10` the mean fraction of
+  a node's ten nearest neighbours that share its class is 0.45-0.65 under
+  `"max"` versus 0.68-0.81 under `"euclid"` and `"mean"`.  Pass
+  `fusion_method="max"` explicitly to opt into it.  Note that the meaning of
+  `"max"`/`"min"` is the mirror image of the old graph-level description, where
+  `"max"` meant "at least one metric says they are similar".
+
+  To recover the pre-0.5 behaviour exactly, pass a custom callable metric that
+  performs the graph-level fusion itself.
 
 #### Bug fixes
 - `anno.tl.haplotype_neighbor()` no longer produces graphs that depend on the

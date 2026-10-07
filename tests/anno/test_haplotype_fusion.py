@@ -198,6 +198,60 @@ class TestCombineDistances:
         expected = np.array([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]])
         assert np.allclose(out, expected)
 
+    @staticmethod
+    def _overlapping():
+        """Two metrics that are both non-zero on the same pair, so that the
+        Euclidean norm differs from ``max`` and from ``mean``."""
+        a = np.array([[0.0, 2.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        b = np.array([[0.0, 6.0, 0.0], [6.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        return {"a": a, "b": b}
+
+    def test_euclid_is_the_norm_of_the_rescaled_differences(self):
+        """Both rescaled metrics give 1 for the (0, 1) pair, so euclid is
+        sqrt(2) while max stays at 1 and mean at 1."""
+        out = _combine_distances(self._overlapping(), method="euclid")
+        assert out[0, 1] == pytest.approx(np.sqrt(2.0))
+        assert _combine_distances(self._overlapping(), method="max")[0, 1] == \
+            pytest.approx(1.0)
+        assert _combine_distances(self._overlapping(), method="mean")[0, 1] == \
+            pytest.approx(1.0)
+
+    def test_euclid_equals_max_when_metrics_are_disjoint(self):
+        """When at most one metric is non-zero for a pair, no axis is
+        reinforced, so the norm collapses onto max."""
+        a = np.array([[0.0, 4.0, 0.0], [4.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        b = np.array([[0.0, 0.0, 8.0], [0.0, 0.0, 0.0], [8.0, 0.0, 0.0]])
+        mats = {"a": a, "b": b}
+        assert np.allclose(
+            _combine_distances(mats, method="euclid"),
+            _combine_distances(mats, method="max"),
+        )
+
+    def test_euclid_stays_symmetric_non_negative_with_zero_diagonal(self):
+        out = _combine_distances(self._inputs(), method="euclid")
+        assert np.allclose(out, out.T)
+        assert np.all(out >= 0.0)
+        assert np.allclose(np.diag(out), 0.0)
+
+    def test_non_finite_entries_propagate_unless_the_whole_metric_is_broken(self):
+        """A NaN inside an otherwise usable matrix propagates (broken matrices
+        must not be silently repaired).  A metric that is non-finite
+        *everywhere* has no usable scale, degenerates to zeros and contributes
+        nothing -- the documented behaviour of :func:`_normalize_distance`."""
+        partly = {
+            "a": np.array([[0.0, np.nan, 2.0], [np.nan, 0.0, 2.0], [2.0, 2.0, 0.0]]),
+            "b": np.array([[0.0, 1.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0]]),
+        }
+        assert np.isnan(_combine_distances(partly, method="euclid")[0, 1])
+
+        hopeless = {
+            "a": np.array([[0.0, np.nan], [np.nan, 0.0]]),
+            "b": np.array([[0.0, 2.0], [2.0, 0.0]]),
+        }
+        # `a` degenerates to zeros, so the result is `b` rescaled alone
+        assert _combine_distances(hopeless, method="euclid")[0, 1] == pytest.approx(1.0)
+        assert _combine_distances(hopeless, method="max")[0, 1] == pytest.approx(1.0)
+
     def test_blind_metric_never_wins(self):
         """The point of fusing in distance space: a metric with ``D == 0``
         contributes 0 and cannot veto a difference seen by another metric.
@@ -219,6 +273,9 @@ class TestCombineDistances:
 
     def test_unknown_method_raises(self):
         with pytest.raises(ValueError, match="Unknown fusion method"):
+            _combine_distances(self._inputs(), method="median")
+        # the message must list every accepted value
+        with pytest.raises(ValueError, match="euclid.*max.*mean.*min"):
             _combine_distances(self._inputs(), method="median")
 
     def test_stays_symmetric_with_zero_diagonal(self):
@@ -303,6 +360,19 @@ class TestDistanceToKnnGraph:
         assert np.all(np.isfinite(A.data))
         assert A.nnz == 0
 
+    def test_knn_graph_is_invariant_to_a_global_scale(self, tie_free_distance):
+        """A global factor on the distances must not change the graph.
+
+        This is what makes the absolute scale of ``euclid`` -- which grows with
+        the number of metrics, unlike ``max`` -- harmless downstream.
+        """
+        A1 = _distance_to_knn_graph(tie_free_distance, 3)
+        A2 = _distance_to_knn_graph(2.5 * tie_free_distance, 3)
+        assert [sorted(s) for s in _selected(A1)] == [
+            sorted(s) for s in _selected(A2)
+        ]
+        assert np.allclose(A1.toarray(), A2.toarray(), atol=1e-6)
+
     def test_sigma_uses_the_kth_distance(self):
         D = np.array([[0.0, 1.0, 3.0], [1.0, 0.0, 4.0], [3.0, 4.0, 0.0]])
         dense = np.array(_distance_to_knn_graph(D, 2).todense())
@@ -313,32 +383,48 @@ class TestDistanceToKnnGraph:
 
 # --------------------------------------------------------------------- end to end
 class TestHaplotypeNeighbor:
+    def test_default_fusion_method_is_euclid(self):
+        """Guard against a silent flip of the documented default."""
+        import inspect
+
+        default = inspect.signature(haplotype_neighbor).parameters[
+            "fusion_method"
+        ].default
+        assert default == "euclid"
+
     def test_single_metric_is_unaffected_by_rescaling(self, toy_adata):
         """Rescaling is skipped for a single metric, so its graph is exactly the
-        one built from the raw distance matrix."""
-        adata = toy_adata.copy()
-        haplotype_neighbor(adata, metrics=["cnv"], k=3)
+        one built from the raw distance matrix, whatever the fusion method."""
+        for method in ("euclid", "max", "mean", "min"):
+            adata = toy_adata.copy()
+            haplotype_neighbor(adata, metrics=["cnv"], k=3, fusion_method=method)
 
-        expected = _symmetrize_graph(
-            _distance_to_knn_graph(_cnv(toy_adata), 3), method="union"
-        )
-        got = np.array(adata.obsp["haplotype_connectivities"].todense())
-        assert np.allclose(got, expected.toarray())
+            expected = _symmetrize_graph(
+                _distance_to_knn_graph(_cnv(toy_adata), 3), method="union"
+            )
+            got = np.array(adata.obsp["haplotype_connectivities"].todense())
+            assert np.allclose(got, expected.toarray())
 
-    def test_three_metrics_match_distance_space_fusion(self, toy_adata):
-        """End-to-end golden value: rescale each distance by its median
-        non-zero value, take the element-wise max, build one kNN graph."""
+    @pytest.mark.parametrize("method", ["euclid", "max", "mean", "min"])
+    def test_three_metrics_match_distance_space_fusion(self, toy_adata, method):
+        """End-to-end golden value for every operator: rescale each distance by
+        its median non-zero value, combine, build one kNN graph."""
         k = 3
         dist_mats = {
             "cnv": _cnv(toy_adata),
             "composition": _composition(toy_adata),
             "structural": _structural(toy_adata, "aligned"),
         }
-        fused = np.max([_normalize_distance(D) for D in dist_mats.values()], axis=0)
+        fused = _combine_distances(dist_mats, method=method)
         expected = _symmetrize_graph(_distance_to_knn_graph(fused, k), method="union")
 
         adata = toy_adata.copy()
-        haplotype_neighbor(adata, metrics=["cnv", "composition", "structural"], k=k)
+        haplotype_neighbor(
+            adata,
+            metrics=["cnv", "composition", "structural"],
+            k=k,
+            fusion_method=method,
+        )
         got = np.array(adata.obsp["haplotype_connectivities"].todense())
         assert np.allclose(got, expected.toarray())
 
@@ -366,7 +452,9 @@ class TestHaplotypeNeighbor:
             return _cnv(adata)
 
         adata = toy_adata.copy()
-        haplotype_neighbor(adata, metrics=[identity_cnv], k=3)
+        haplotype_neighbor(
+            adata, metrics=[identity_cnv], k=3, fusion_method="euclid"
+        )
         assert "haplotype_identity_cnv_distance" in adata.obsp
         assert adata.obsp["haplotype_connectivities"].shape == (
             adata.n_obs,
@@ -376,7 +464,12 @@ class TestHaplotypeNeighbor:
     def test_duplicate_samples_are_expanded_back(self):
         """A graph built on the unique sequences is expanded to all samples."""
         adata = _toy_adata(unique_group=np.array([0, 0, 1, 2, 3, 4]))
-        haplotype_neighbor(adata, metrics=["cnv", "composition", "structural"], k=3)
+        haplotype_neighbor(
+            adata,
+            metrics=["cnv", "composition", "structural"],
+            k=3,
+            fusion_method="euclid",
+        )
         conn = adata.obsp["haplotype_connectivities"]
         assert conn.shape == (6, 6)
         dense = np.array(conn.todense())
