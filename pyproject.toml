@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "vampire-tr"
@@ -72,14 +72,12 @@ Homepage = "https://vampire-tr.readthedocs.io/en/latest/"
 [project.scripts]
 vampire = "vampire.main:main"
 
-[tool.setuptools]
-package-dir = {"" = "src"}
-include-package-data = true
-
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-data]
-"vampire.resources" = ["**/*"]
-"vampire.datasets" = ["data/*"]
+[tool.maturin]
+python-source = "src"
+module-name = "vampire._core"
+manifest-path = "rust/Cargo.toml"
+include = [
+    "src/vampire/resources/**/*",
+    "src/vampire/datasets/data/*",
+]
 
