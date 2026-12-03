@@ -1,5 +1,7 @@
 use pyo3::prelude::*;
 
+pub mod dp;
+pub mod seed;
 pub mod seq;
 
 #[pyfunction]
