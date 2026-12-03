@@ -11,6 +11,10 @@ def calculate_alignment_metrics(ops: List[str], seq_len: int) -> Tuple[int, int]
         match_count : int, match percentage
         indel_count : int, indel percentage
     """
+    if seq_len <= 0:
+        # nothing to express as a percentage; avoid ZeroDivisionError
+        return 0, 0
+
     counts = Counter(ops)
     match_count = float(counts["="]) if "=" in counts else 0.0
     indel_count = 0.0

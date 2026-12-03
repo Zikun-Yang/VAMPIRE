@@ -104,7 +104,18 @@ def make_stats(params: dict) -> dict:
         case "anno":
             import anndata as ad
             vp.anno.pl.set_default_plotstyle()
-            adata = ad.read_h5ad(f"{params['prefix']}.h5ad")
+            h5ad_path = Path(f"{params['prefix']}.h5ad")
+            if h5ad_path.exists():
+                adata = ad.read_h5ad(h5ad_path)
+            else:
+                # `anno --skip-h5ad` (without `--skip-report`) must still produce
+                # a report: rebuild the same AnnData view from the TSV products
+                # instead of raising FileNotFoundError on the missing h5ad
+                logger.info(
+                    f"{h5ad_path} not found (--skip-h5ad); rebuilding stats from TSV products"
+                )
+                adata = vp.anno.pp.read_anno(f"{params['prefix']}.annotation.tsv")
+                adata = vp.anno.pp.markdup(adata)
             sample_order: list[str] = list(adata.obs.sort_values(by="copy_number").index)
             copy_number_list: list[float] = adata.obs["copy_number"]
             anno_extra = {

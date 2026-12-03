@@ -1,12 +1,64 @@
 import argparse
 import logging
-import time
+import os
 import shutil
+import time
+import uuid
 from pathlib import Path
-from typing import List, Any, Dict
+from typing import Any, List
+
 
 def _parse_int_list(s: str) -> List[int]:
     return [int(x) for x in s.split(",")]
+
+
+def _add_gpu_options(parser_: argparse.ArgumentParser) -> None:
+    """Register the ``--gpu`` switch shared by scan/anno.
+
+    The CUDA kernels land in WP5.5; until then the flags are accepted, recorded
+    in ``cfg`` and reported to the user so scripts can already pass them.
+    """
+    gpu_group = parser_.add_argument_group("GPU Options (reserved)")
+    gpu_group.add_argument(
+        "--gpu",
+        action="store_true",
+        default=False,
+        help="Use CUDA acceleration (reserved for WP5.5; currently a no-op) [False]",
+    )
+    gpu_group.add_argument(
+        "--gpu-strict",
+        dest="gpu_strict",
+        action="store_true",
+        default=False,
+        help="Fail instead of falling back to CPU when CUDA is unavailable (reserved for WP5.5) [False]",
+    )
+
+
+def _default_job_dir() -> str:
+    """Return a per-run job directory that cannot collide with a concurrent run.
+
+    Timestamp alone is not enough: two runs started in the same second used to
+    pick the same ``.vampire/<timestamp>`` directory and ``rmtree`` each other's
+    intermediates. The pid and a random suffix make every run unique.
+    """
+    return ".vampire/{}_{}_{}".format(
+        time.strftime("%Y%m%d_%H%M%S"),
+        os.getpid(),
+        uuid.uuid4().hex[:6],
+    )
+
+
+def _warn_gpu_placeholder(cfg: dict[str, Any]) -> None:
+    """Tell the user that --gpu is accepted but not yet wired to a kernel."""
+    if not cfg.get("gpu", False):
+        return
+    logger = logging.getLogger(__name__)
+    logger.warning(
+        "--gpu was requested but GPU kernels are not enabled in this build; "
+        "running on CPU (CUDA support arrives in WP5.5)."
+    )
+    if cfg.get("gpu_strict", False):
+        logger.warning("--gpu-strict has no effect until GPU kernels are available.")
 
 def main():
     parser = argparse.ArgumentParser(
@@ -38,6 +90,8 @@ def main():
     general_group.add_argument("--seq-win-size", dest="seq_win_size", type=int, default=5000000, help="Window sequence size for scanning [5000000]")
     general_group.add_argument("--seq-ovlp-size", dest="seq_ovlp_size", type=int, default=100000, help="Overlap sequence size between windows [100000]")
     general_group.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
+
+    _add_gpu_options(parser_scan)
 
     # Candidate Finding Options
     candidate_group = parser_scan.add_argument_group("Candidate Finding Options")
@@ -117,12 +171,14 @@ def main():
     # General Options
     general_group = parser_anno.add_argument_group("General Options")
     general_group.add_argument("-t", "--thread", "--threads", dest="threads", type=int, default=4, help="Number of threads [4]")
-    general_group.add_argument("--no-auto", action="store_true", help="Automatically estimate k-mer size and related parameters [False]")
+    general_group.add_argument("--no-auto", action="store_true", help="Disable automatic estimation of k-mer size and related parameters [False]")
     general_group.add_argument("--debug", action="store_true", help="Output debug info and keep temporary files [False]")
     general_group.add_argument("--seq-win-size", type=int, default=5000, help="Parallel window size (bp) [5000]")
     general_group.add_argument("--seq-ovlp-size", type=int, default=1000, help="Overlap between consecutive windows (bp) [1000]")
     general_group.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
     general_group.add_argument("-r", "--resource", type=int, default=50, help="Memory limit (GB) [50]")
+
+    _add_gpu_options(parser_anno)
 
     # Decomposition Options
     decompose_group = parser_anno.add_argument_group("Decomposition Options")
@@ -184,6 +240,8 @@ def main():
     parser_evaluate.add_argument("-t","--thread","--threads", dest="threads", type=int, default=6, help="thread number [6]")
     parser_evaluate.add_argument("-p","--percentage", type=int, default=75, help="threshold for identifying abnormal values (0-100) [75]")
     parser_evaluate.add_argument("-s","--show-distance", action="store_true", help="set to show detailed distance on heatmap")
+    parser_evaluate.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
+    parser_evaluate.add_argument("--debug", action="store_true", help="Output debug info and keep temporary files [False]")
 
     # ------------------------------------------------------------
     # refine
@@ -200,6 +258,8 @@ def main():
     parser_refine.add_argument("-t", "--thread", "--threads", dest="threads", type=int, default=8, help="number of thread [8]")
     parser_refine.add_argument("--annotation-min-similarity", type=float, default=0.6, help="Min similarity to reassign a copy to a motif, same convention as anno [0.6]")
     parser_refine.add_argument("--skip-h5ad", action="store_true", default=False, help="Skip h5ad generation [False]")
+    parser_refine.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
+    parser_refine.add_argument("--debug", action="store_true", help="Output debug info and keep temporary files [False]")
 
     # ------------------------------------------------------------
     # identity
@@ -217,13 +277,15 @@ def main():
     parser_identity.add_argument("--mode", type=str, default="raw", help="mode: raw or invert")
     parser_identity.add_argument("--max-indel", type=int, default=0, help="maximum indel length")
     parser_identity.add_argument("--min-indel", type=int, default=0, help="minimum indel length")
+    parser_identity.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
+    parser_identity.add_argument("--debug", action="store_true", help="Output debug info and keep temporary files [False]")
 
     # get arguments
     args = parser.parse_args()
     cfg: dict[str, Any] = args.__dict__
     
     if cfg.get("job", None) is None:
-        JOB_DIR = ".vampire/" + time.strftime("%Y%m%d_%H%M%S")
+        JOB_DIR = _default_job_dir()
     else:
         JOB_DIR = cfg["job"]
     cfg["job_dir"] = JOB_DIR
@@ -260,15 +322,12 @@ def main():
         )
     logger = logging.getLogger(__name__)
     logger.info(f"Created job directory: {JOB_DIR}")
+    _warn_gpu_placeholder(cfg)
 
     match cfg.get("command"):
         case "scan":
             from vampire._scan import run_scan
             run_scan(cfg)
-
-        case "integrate":
-            from vampire._integrate import run_integrate
-            run_integrate(cfg)
 
         case "anno":
             from vampire._anno import run_anno

@@ -299,19 +299,34 @@ def read_indexed_bed(
     # open bed file
     bed = pysam.TabixFile(str(bed_file))
 
-    # get number of columns
-    first_line = next(bed.fetch(chrom, start, end))
-    num_cols = len(first_line.strip().split("\t"))
+    empty_frame = pl.DataFrame(
+        {col: pl.Series([], dtype=dtype) for col, dtype in columns.items()}
+    ).lazy()
 
-    # build generator to convert tabix fetch output to tuple
+    # a single fetch iterator: the first record is used to size the schema and
+    # then re-yielded from the *same* iterator (calling bed.fetch() twice would
+    # restart the scan and duplicate the first row)
+    try:
+        records = bed.fetch(chrom, start, end)
+        first_line = next(records, None)
+    except ValueError:
+        # pysam raises for a contig that is not present in the index
+        logger.debug(f"No BED records in {bed_file} for {chrom}:{start}-{end}")
+        return empty_frame
+    if first_line is None:
+        logger.debug(f"No BED records in {bed_file} for {chrom}:{start}-{end}")
+        return empty_frame
+
+    # get number of columns
+    num_cols = len(first_line.strip().split("\t"))
     schema = list(columns.keys())[:num_cols]
 
     # build generator to convert tabix fetch output to tuple
     def fetch_to_rows():
         # first line already fetched, yield it
         yield tuple(first_line.strip().split("\t"))
-        # remaining lines
-        for line in bed.fetch(chrom, start, end):
+        # remaining lines (same iterator, no restart)
+        for line in records:
             yield tuple(line.strip().split("\t"))
 
     # build lazy dataframe

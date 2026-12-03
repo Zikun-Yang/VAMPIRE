@@ -51,39 +51,6 @@ def plot_enriched_motifs_by_copy_number(df: pl.DataFrame,
 
     sizes = [_scale_size(v) for v in enriched_df["tr_count"]]
 
-    # subplot: main + legend panel
-    fig = sp.make_subplots(
-        rows=1,
-        cols=2,
-        column_widths=[0.85, 0.15],
-        horizontal_spacing=0.05,
-    )
-
-    # main bubble plot
-    fig.add_trace(
-        go.Scatter(
-            x=enriched_df["total_copy_number"],
-            y=enriched_df["shortened_motif"],
-            mode="markers",
-            customdata=enriched_df,
-            hovertemplate=(
-                "Canonical Motif: %{customdata[0]}<br>"
-                "TR Count: %{customdata[1]}<br>"
-                "Total Copy Number: %{customdata[2]}"
-            ),
-            marker=dict(
-                size=sizes,
-                sizemode="diameter",
-                sizeref=1,
-                color="rgba(193,18,31,0.4)",
-            ),
-            hoverlabel=dict(bgcolor="lightgrey"),
-            showlegend=False,
-        ),
-        row=1,
-        col=1,
-    )
-
     # legend values
     min_tr = enriched_df["tr_count"].min()
     max_tr = enriched_df["tr_count"].max()

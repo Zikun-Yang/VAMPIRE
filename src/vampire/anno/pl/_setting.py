@@ -37,6 +37,7 @@ _GLASBEY_COLORMAP: list[str] = [
     "#6e805d", "#b89ec7", "#5ae1f1", "#985579", "#9c659f", "#732b90", "#826a78", "#636284", "#eca6a3", "#dbd094",
     "#6a6720", "#195354", "#5761f2", "#3dcd76", "#edb3f0", "#7b8e52", "#534019", "#92c9d1"
 ]
+_SEQUENTIAL_COLORMAP: list[str] = ["#ffffff", "#a50026"]
 _DNA_BASE_COLORS: dict[str, str] = {
     "A": "#2ca02c",
     "C": "#1f77b4",

@@ -26,6 +26,8 @@ from vampire._utils import(
     decode_array_to_seq,
     encode_array_to_int,
     decode_int_to_array,
+    rc,
+    canonicalize_motif_str,
 )
 from vampire._report_utils import (
     ops_to_cigar,
@@ -325,40 +327,6 @@ class Decompose:
 
         return self.anno_df
 
-def canonicalize_motif_str(s: str) -> str:
-    """
-    Return the lexicographically smallest cyclic rotation of a string (Booth algorithm).
-    Input:
-        s: str
-    Output:
-        str
-    """
-    n = len(s)
-    if n == 0:
-        return s
-
-    i, j, k = 0, 1, 0
-
-    while i < n and j < n and k < n:
-        a = s[(i + k) % n]
-        b = s[(j + k) % n]
-
-        if a == b:
-            k += 1
-        elif a > b:
-            i = i + k + 1
-            if i <= j:
-                i = j + 1
-            k = 0
-        else:
-            j = j + k + 1
-            if j <= i:
-                j = i + 1
-            k = 0
-
-    start = i if i < j else j
-    return s[start:] + s[:start]
-
 
 def _make_adaptive_padding(
     encoded_seq: np.ndarray,
@@ -432,11 +400,6 @@ def _make_adaptive_padding(
     pad_right = np.concatenate([right_missing, full_copies])
 
     return pad_left, pad_right
-
-
-def rc(seq: str) -> str:
-    complement = {'A': 'T', 'T': 'A', 'C': 'G', 'G': 'C', 'N':'N'}
-    return ''.join(complement[base] for base in reversed(seq))
 
 
 def _count_exact_motif_occurrences(

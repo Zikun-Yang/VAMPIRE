@@ -2,41 +2,94 @@ import numpy as np
 from typing import Tuple
 import numba
 
+# Rust core (`vampire._core`, built by maturin). Shared sequence primitives
+# (reverse complement, Booth canonicalization, encoding) are implemented once
+# there; the NumPy/numa paths below are thin, allocation-free adapters so that
+# the existing public API (str in / np.ndarray out) keeps working.
+try:
+    from vampire import _core
+except ImportError as exc:  # pragma: no cover - depends on the build
+    raise ImportError(
+        "vampire._core (Rust extension) is missing; build it with "
+        "`maturin develop --release` or reinstall the package."
+    ) from exc
+
+# 5-state decoding table: index 0-3 are A/C/G/T and index 4 is "anything else".
+# Using a 5-entry lookup keeps N (encoded as -1) intact instead of silently
+# wrapping around to the last entry ('T').
+DECODE_LUT = np.array(['A', 'C', 'G', 'T', 'N'], dtype='<U1')
+
 global ENCODE_TABLE
 ENCODE_TABLE = np.full(256, -1, dtype=np.int8)
 ENCODE_TABLE[ord('A')] = 0
 ENCODE_TABLE[ord('C')] = 1
 ENCODE_TABLE[ord('G')] = 2
 ENCODE_TABLE[ord('T')] = 3
+# lowercase input is accepted and normalized (mirrors vampire_core::seq)
+ENCODE_TABLE[ord('a')] = 0
+ENCODE_TABLE[ord('c')] = 1
+ENCODE_TABLE[ord('g')] = 2
+ENCODE_TABLE[ord('t')] = 3
 
-def encode_seq_to_array(seq: str) -> Tuple[np.ndarray, np.ndarray]:
+
+def encode_seq_to_array(seq: str) -> np.ndarray:
     """
-    Encode a sequence into an integer array with homopolymer compression.
+    Encode a sequence into a 5-state integer array.
     A=0, C=1, G=2, T=3, N and other invalid characters are encoded as -1.
-    Homopolymer runs (poly-A/T/C/G) are collapsed.
+    Lowercase bases are normalized to their uppercase code. No homopolymer
+    compression is performed here (use ``compress_homopolymers`` for that).
     Input:
         seq: str, the sequence to encode
     Output:
-        Tuple[np.ndarray, np.ndarray]: (compressed_encoded_seq, counts)
-        - compressed_encoded_seq: the encoded sequence with homopolymers collapsed
-        - counts: array representing the number of bases in each homopolymer run
+        np.ndarray (int8), the encoded sequence, one element per base
     Example:
-        "ATAAACG" -> (array([0,3,0,1,2]), array([1,1,3,1,1]))
-        which represents: A(1), T(1), A(3), C(1), G(1)
+        "ATAAACGN" -> array([0, 3, 0, 0, 0, 1, 2, -1], dtype=int8)
     """
-    encoded_seq = ENCODE_TABLE[np.frombuffer(seq.encode(), dtype=np.uint8)]
-    return encoded_seq
+    return ENCODE_TABLE[np.frombuffer(seq.encode(), dtype=np.uint8)]
+
 
 def decode_array_to_seq(encoded_seq: np.ndarray) -> str:
     """
-    Decode an encoded sequence into a string
+    Decode an encoded sequence into a string.
     Input:
-        encoded_seq: np.ndarray, the encoded sequence, 0 - 3 for A, C, G, T, -1 is invalid
+        encoded_seq: np.ndarray, the encoded sequence, 0 - 3 for A, C, G, T,
+            any other value (notably -1) is decoded as 'N'
     Output:
         str, the decoded sequence
     """
-    lut = np.array(['A', 'C', 'G', 'T'], dtype='<U1')
-    return ''.join(lut[encoded_seq])
+    arr = np.asarray(encoded_seq)
+    if arr.size == 0:
+        return ""
+    idx = arr.astype(np.int64, copy=False)
+    idx = np.where((idx < 0) | (idx > 3), 4, idx)
+    return ''.join(DECODE_LUT[idx])
+
+
+def rc(seq: str) -> str:
+    """
+    Reverse complement of a DNA sequence (delegates to vampire._core).
+
+    Complemented bases keep their case; 'N'/'n' are preserved and any other
+    byte is mapped to 'N'.
+    Input:
+        seq: str
+    Output:
+        str, the reverse complement
+    """
+    return _core.reverse_complement(seq)
+
+
+def canonicalize_motif_str(seq: str) -> str:
+    """
+    Return the lexicographically smallest cyclic rotation of a motif string
+    (Booth's algorithm, delegated to vampire._core).
+    Input:
+        seq: str
+    Output:
+        str, the canonical rotation
+    """
+    return _core.booth_canonicalize(seq)
+
 
 @numba.njit(cache=True)
 def compress_homopolymers(encoded_seq: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -88,7 +141,7 @@ def decompress_array(compressed_seq: np.ndarray, counts: np.ndarray) -> np.ndarr
     """
     return np.repeat(compressed_seq, counts)
 
-@numba.njit(cache=True) # TODO CHANGE
+@numba.njit(cache=True)
 def _encode_array_to_int_fast(encoded_seq: np.ndarray) -> np.int64:
     """
     Convert an encoded sequence (array) to an integer value for small k (k <= 31).
@@ -112,17 +165,21 @@ def _encode_array_to_int_fast(encoded_seq: np.ndarray) -> np.int64:
         value = ((value << 2) | np.int64(b)) & mask
     return value
 
-def encode_array_to_int(encoded_seq: np.ndarray) -> int | None: # TODO CHANGE
+def encode_array_to_int(encoded_seq: np.ndarray) -> int | None:
     """
     Convert an encoded sequence (array) to an integer value, A=0, C=1, G=2, T=3, invalid=-1
     Input:
         encoded_seq: np.ndarray, encoded sequence (A=0, C=1, G=2, T=3, invalid=-1)
     Output:
         int | None: the integer encoding of the encoded sequence, or None if invalid
+    Raises:
+        ValueError: if the encoded sequence is empty (k <= 0)
     Note:
         For k <= 31, uses numba-accelerated version. For k > 31, uses Python implementation.
     """
     k = len(encoded_seq)
+    if k <= 0:
+        raise ValueError("encode_array_to_int requires a non-empty encoded sequence (k > 0)")
     if k <= 31:
         result = _encode_array_to_int_fast(encoded_seq)
         return int(result) if result != -1 else None
@@ -137,7 +194,7 @@ def encode_array_to_int(encoded_seq: np.ndarray) -> int | None: # TODO CHANGE
         return value
 
 @numba.njit(cache=True)
-def _decode_int_to_array_fast(value: np.int64, k: int) -> np.ndarray: # TODO CHANGE
+def _decode_int_to_array_fast(value: np.int64, k: int) -> np.ndarray:
     """
     Decode an integer value into an encoded sequence (array) for small k (k <= 31).
     Uses numba for acceleration. A=0, C=1, G=2, T=3, invalid=-1
@@ -156,17 +213,23 @@ def _decode_int_to_array_fast(value: np.int64, k: int) -> np.ndarray: # TODO CHA
         val >>= 2
     return arr
 
-def decode_int_to_array(value: int, k: int) -> np.ndarray: # TODO CHANGE
+def decode_int_to_array(value: int, k: int) -> np.ndarray:
     """
     Decode an integer value into an encoded sequence (array), A=0, C=1, G=2, T=3, invalid=-1
     Input:
-        value: int, the integer to decode
-        k: int, the length of the encoded sequence
+        value: int, the integer to decode (must be non-negative)
+        k: int, the length of the encoded sequence (must be positive)
     Output:
         np.ndarray, the decoded encoded sequence (array)
+    Raises:
+        ValueError: if k <= 0 or value < 0
     Note:
         For k <= 31, uses numba-accelerated version. For k > 31, uses Python implementation.
     """
+    if k <= 0:
+        raise ValueError("decode_int_to_array requires k > 0")
+    if value < 0:
+        raise ValueError("decode_int_to_array requires a non-negative integer value")
     if k <= 31:
         return _decode_int_to_array_fast(np.int64(value), k)
     else:

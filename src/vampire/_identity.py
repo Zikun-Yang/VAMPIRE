@@ -19,24 +19,22 @@ from multiprocessing import Pool
 from typing import Any
 
 import edlib
-import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
+from vampire._utils import rc
+
 logger = logging.getLogger(__name__)
 
-_COMPLEMENT = str.maketrans("ACGTN", "TGCAN")
-
-
-def rc(motif: str) -> str:
-    """Reverse complement of a DNA sequence (N is preserved)."""
-    return motif.translate(_COMPLEMENT)[::-1]
+NAN_VALUES = ["."]  # unannotated rows are written as "." by vampire anno
 
 
 def read_file(prefix: str) -> pd.DataFrame:
     """Read <prefix>.annotation.tsv, sorted by chrom/start, without unannotated rows."""
-    annotation = pd.read_table(f"{prefix}.annotation.tsv", sep="\t", header=0)
-    annotation = annotation.dropna(subset=["sequence"])
+    annotation = pd.read_table(
+        f"{prefix}.annotation.tsv", sep="\t", header=0, na_values=NAN_VALUES
+    )
+    annotation = annotation.dropna(subset=["sequence", "motif"])
     annotation = annotation.sort_values(["chrom", "start"]).reset_index(drop=True)
     return annotation
 
@@ -44,18 +42,20 @@ def read_file(prefix: str) -> pd.DataFrame:
 def get_motifs(task: tuple) -> tuple:
     """Build the plus-strand motif sequence of one window.
 
+    ``task`` is ``(window, rows, window_size)`` where ``rows`` is a list of
+    ``(sequence, orientation)`` tuples for that window; only that small list is
+    shipped to the worker instead of the whole annotation frame.
+
     Returns (seq, (motif_list, direction_list)); seq is None when the window
     contains fewer than half of window_size annotated copies.
     """
-    window, sub_annotation, window_size = task
-    window_rows = sub_annotation[sub_annotation["window"] == window]
-    if window_rows.shape[0] < 0.5 * window_size:
+    window, rows, window_size = task
+    if len(rows) < 0.5 * window_size:
         return None, (None, None)
 
-    motif = window_rows["sequence"].tolist()
-    motif_direction = window_rows["orientation"].tolist()
+    motif_direction = [orientation for _, orientation in rows]
     # invert if motif_direction is '-'
-    motif = [motif[i] if motif_direction[i] == "+" else rc(motif[i]) for i in range(len(motif))]
+    motif = [seq if orientation == "+" else rc(seq) for seq, orientation in rows]
 
     seq = "".join(motif[::-1]) if "+" not in motif_direction else "".join(motif)
 
@@ -63,19 +63,21 @@ def get_motifs(task: tuple) -> tuple:
 
 
 def get_extend_seq_for_precise(m1: tuple, m2: tuple, m3: tuple) -> tuple:
-    """Extend window m2 with the first half of m1 (left) and the second half of m3 (right)."""
-    m1 = list(m1)
+    """Extend window m2 with the adjacent halves of the flanking windows.
+
+    The right half of the left window and the left half of the right window are
+    the bases physically adjacent to m2, so those are the halves that extend it.
+    """
     m2 = list(m2)
-    m3 = list(m3)
     if m1[0] is not None and len(m1[0]) >= 2:
         half = len(m1[0]) // 2
-        m2[0] = m1[0][:half] + m2[0]
-        m2[1] = m1[1][:half] + m2[1]
+        m2[0] = m1[0][half:] + m2[0]
+        m2[1] = m1[1][half:] + m2[1]
 
     if m3[0] is not None and len(m3[0]) >= 2:
         half = len(m3[0]) // 2
-        m2[0] = m2[0] + m3[0][half:]
-        m2[1] = m2[1] + m3[1][half:]
+        m2[0] = m2[0] + m3[0][:half]
+        m2[1] = m2[1] + m3[1][:half]
 
     return tuple(m2)
 
@@ -173,8 +175,22 @@ def process_cigar(cigar: str, min_indel: int, max_indel: int) -> tuple:
     return match_base, mismatch_base, insert_event, delete_event
 
 
+def _identity_from_cigar(cigar: str, min_indel: int, max_indel: int) -> float:
+    """Sequence identity (%) from a cigar, guarding against empty alignments."""
+    match_base, mismatch_base, insert_event, delete_event = process_cigar(cigar, min_indel, max_indel)
+    denominator = match_base + mismatch_base + insert_event + delete_event
+    if denominator == 0:
+        # nothing aligned (e.g. an all-indel alignment) -> no identity
+        return 0.0
+    return match_base / denominator * 100
+
+
 def calculate_identity_precisely(task: tuple) -> tuple:
-    """Sequence identity (%) between two windows, aligned both ways."""
+    """Sequence identity (%) between two windows, aligned both ways.
+
+    In both directions the *unextended* window is the query and the *extended*
+    window is the target, so the extension is usable as flanking context.
+    """
     window1, window2, seq1, seq2, seq1_extend, seq2_extend, min_indel, max_indel = task
 
     if seq1 is None or seq2 is None:
@@ -184,12 +200,10 @@ def calculate_identity_precisely(task: tuple) -> tuple:
         return window1, window2, 100
 
     alignment = edlib.align(seq1, seq2_extend, mode="HW", task="path")
-    match_base, mismatch_base, insert_event, delete_event = process_cigar(alignment["cigar"], min_indel, max_indel)
-    id1 = match_base / (match_base + mismatch_base + insert_event + delete_event) * 100
+    id1 = _identity_from_cigar(alignment["cigar"], min_indel, max_indel)
 
-    alignment = edlib.align(seq1_extend, seq2, mode="HW", task="path")
-    match_base, mismatch_base, insert_event, delete_event = process_cigar(alignment["cigar"], min_indel, max_indel)
-    id2 = match_base / (match_base + mismatch_base + insert_event + delete_event) * 100
+    alignment = edlib.align(seq2, seq1_extend, mode="HW", task="path")
+    id2 = _identity_from_cigar(alignment["cigar"], min_indel, max_indel)
 
     return window1, window2, max(id1, id2)
 
@@ -213,50 +227,59 @@ def run_identity(cfg: dict[str, Any]) -> None:
         logger.info("inverting annotation")
         annotation = invert_annotation(annotation)
 
-    for seq in seq_names:
-        sub_annotation = annotation[annotation["chrom"] == seq].reset_index(drop=True)
-        sub_annotation["window"] = sub_annotation.index // window_size
-        window_num = sub_annotation["window"].max() + 1
+    # a single pool is reused for every stage and every sequence instead of
+    # spawning a fresh Pool(threads) three times per sequence
+    with Pool(threads) as pool:
+        for seq in seq_names:
+            sub_annotation = annotation[annotation["chrom"] == seq].reset_index(drop=True)
+            if sub_annotation.empty:
+                logger.warning(f"no annotated copies for {seq}, skipping")
+                continue
+            sub_annotation["window"] = sub_annotation.index // window_size
+            window_num = int(sub_annotation["window"].max()) + 1
 
-        # annotation.tsv coordinates are 1-based closed; BED output is 0-based half-open
-        window2start = {i: sub_annotation[sub_annotation["window"] == i]["start"].min() - 1 for i in range(window_num)}
-        window2end = {i: sub_annotation[sub_annotation["window"] == i]["end"].max() for i in range(window_num)}
+            # annotation.tsv coordinates are 1-based closed; BED output is 0-based half-open
+            window2start = {i: sub_annotation[sub_annotation["window"] == i]["start"].min() - 1 for i in range(window_num)}
+            window2end = {i: sub_annotation[sub_annotation["window"] == i]["end"].max() for i in range(window_num)}
 
-        tasks = [(i, sub_annotation, window_size) for i in range(window_num)]
-        # get motifs for each window
-        with Pool(threads) as pool:
+            # group the rows per window once, in the parent, so the workers only
+            # receive the small per-window lists (not the whole annotation frame)
+            window_rows: dict[int, list[tuple[str, str]]] = {}
+            for window, group in sub_annotation.groupby("window", sort=False):
+                window_rows[int(window)] = list(zip(group["sequence"], group["orientation"]))
+
+            tasks = [(i, window_rows.get(i, []), window_size) for i in range(window_num)]
+            # get motifs for each window
             result = list(tqdm(pool.imap(get_motifs, tasks), total=len(tasks), desc="building motifs"))
 
-        motifs_window = [result[i][0] for i in range(len(result))]
-        raw_motifs_window = [result[i][1] for i in range(len(result))]
+            motifs_window = [result[i][0] for i in range(len(result))]
+            raw_motifs_window = [result[i][1] for i in range(len(result))]
 
-        tasks = [(i, raw_motifs_window) for i in range(window_num)]
-        with Pool(threads) as pool:
+            tasks = [(i, raw_motifs_window) for i in range(window_num)]
             motifs_extended_window = list(tqdm(pool.imap(extend_motifs, tasks), total=len(tasks), desc="extending motifs"))
 
-        # generate tasks
-        tasks = []
-        for i in range(window_num):
-            for j in range(i, window_num):
-                tasks.append((i, j, motifs_window[i], motifs_window[j], motifs_extended_window[i], motifs_extended_window[j], min_indel, max_indel))
-        # calculate identity matrix
-        with Pool(threads) as pool:
+            # generate tasks
+            tasks = []
+            for i in range(window_num):
+                for j in range(i, window_num):
+                    tasks.append((i, j, motifs_window[i], motifs_window[j], motifs_extended_window[i], motifs_extended_window[j], min_indel, max_indel))
+            # calculate identity matrix
             identity_matrix = list(tqdm(pool.imap(calculate_identity_precisely, tasks), total=len(tasks), desc="calculating identity"))
 
-        # process the identity matrix
-        identity_matrix = pd.DataFrame(identity_matrix, columns=["window1", "window2", "perID_by_events"])
-        identity_matrix = identity_matrix.dropna()
-        identity_matrix["query_name"] = seq
-        identity_matrix["reference_name"] = seq
-        identity_matrix["query_start"] = identity_matrix["window1"].map(window2start)
-        identity_matrix["query_end"] = identity_matrix["window1"].map(window2end)
-        identity_matrix["reference_start"] = identity_matrix["window2"].map(window2start)
-        identity_matrix["reference_end"] = identity_matrix["window2"].map(window2end)
-        identity_matrix = identity_matrix[["query_name", "query_start", "query_end", "reference_name", "reference_start", "reference_end", "perID_by_events"]]
+            # process the identity matrix
+            identity_matrix = pd.DataFrame(identity_matrix, columns=["window1", "window2", "perID_by_events"])
+            identity_matrix = identity_matrix.dropna()
+            identity_matrix["query_name"] = seq
+            identity_matrix["reference_name"] = seq
+            identity_matrix["query_start"] = identity_matrix["window1"].map(window2start)
+            identity_matrix["query_end"] = identity_matrix["window1"].map(window2end)
+            identity_matrix["reference_start"] = identity_matrix["window2"].map(window2start)
+            identity_matrix["reference_end"] = identity_matrix["window2"].map(window2end)
+            identity_matrix = identity_matrix[["query_name", "query_start", "query_end", "reference_name", "reference_start", "reference_end", "perID_by_events"]]
 
-        # save the identity matrix
-        filename = f"{output}_{seq}.bed"
-        with open(filename, "w") as f:
-            f.write("#" + "\t".join(identity_matrix.columns) + "\n")
-            identity_matrix.to_csv(f, sep="\t", index=False, header=False)
-        logger.info(f"Wrote {filename}")
+            # save the identity matrix
+            filename = f"{output}_{seq}.bed"
+            with open(filename, "w") as f:
+                f.write("#" + "\t".join(identity_matrix.columns) + "\n")
+                identity_matrix.to_csv(f, sep="\t", index=False, header=False)
+            logger.info(f"Wrote {filename}")

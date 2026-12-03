@@ -362,7 +362,7 @@ def run_integrate(cfg: dict[str, Any]) -> None:
         for row in reader:
             sample, genome, annotation_file = row
             if sample.startswith("#"):
-                logger.info(f"Skipping {sample.replace("#", "")}")
+                logger.info(f"Skipping {sample.replace('#', '')}")
                 continue
             # read annotation
             anno = pl.read_csv(annotation_file, separator="\t", has_header=True)
@@ -516,4 +516,4 @@ def run_integrate(cfg: dict[str, Any]) -> None:
     logger.info("Bye.")
 
     # copy log file
-    shutil.copy2(f"{JOB_DIR}/log.log", f"{cfg["prefix"]}.log")
+    shutil.copy2(f"{JOB_DIR}/log.log", f"{cfg['prefix']}.log")
