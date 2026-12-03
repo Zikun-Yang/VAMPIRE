@@ -1,0 +1,196 @@
+"""Tests for the ``vampire`` CLI surface: help text, job directories, flags.
+
+The CLI is exercised through subprocesses so each invocation gets a fresh
+logger/job directory, exactly like a real user run.
+"""
+
+import os
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from vampire.main import _default_job_dir
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+DATA_DIR = Path(__file__).parent / "anno" / "data"
+
+
+def _run_cli(argv, cwd):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+    return subprocess.run(
+        [sys.executable, "-m", "vampire.main", *argv],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+@pytest.fixture(scope="module")
+def help_texts(tmp_path_factory):
+    cwd = tmp_path_factory.mktemp("cli_help")
+    texts = {}
+    for argv in (
+        ["--help"],
+        ["scan", "--help"],
+        ["anno", "--help"],
+        ["evaluate", "--help"],
+        ["identity", "--help"],
+        ["refine", "--help"],
+        ["generator", "--help"],
+    ):
+        proc = _run_cli(argv, cwd)
+        assert proc.returncode == 0, proc.stderr
+        texts[tuple(argv)] = proc.stdout
+    return texts
+
+
+class TestHelpText:
+    def test_no_auto_help_is_not_inverted(self, help_texts):
+        text = help_texts[("anno", "--help")]
+        assert "Disable automatic estimation of k-mer size and related parameters" in text
+        assert "Automatically estimate k-mer size and related parameters" not in text
+
+    def test_scan_and_anno_expose_gpu_placeholders(self, help_texts):
+        for command in ("scan", "anno"):
+            text = help_texts[(command, "--help")]
+            assert "--gpu" in text
+            assert "--gpu-strict" in text
+
+    @pytest.mark.parametrize("command", ["evaluate", "identity", "refine"])
+    def test_auxiliary_commands_have_job_and_debug(self, help_texts, command):
+        text = help_texts[(command, "--help")]
+        assert "--job JOB" in text
+        assert "--debug" in text
+
+    def test_integrate_is_not_advertised(self, help_texts):
+        text = help_texts[("--help",)]
+        assert "integrate" not in text
+        for command in ("scan", "anno", "generator", "evaluate", "refine", "identity"):
+            assert command in text
+
+
+class TestDefaultJobDir:
+    def test_unique_across_many_calls(self):
+        dirs = {_default_job_dir() for _ in range(500)}
+        assert len(dirs) == 500
+
+    def test_format_carries_timestamp_pid_and_suffix(self):
+        job_dir = _default_job_dir()
+        match = re.fullmatch(
+            r"\.vampire/(\d{8}_\d{6})_(\d+)_([0-9a-f]{6})", job_dir
+        )
+        assert match, job_dir
+        assert int(match.group(2)) == os.getpid()
+
+    def test_concurrent_runs_do_not_share_a_job_dir(self, tmp_path):
+        """Four simultaneous runs must each keep their own job directory."""
+        motif = "GGC"
+        length = 300
+
+        def _generate(i):
+            return _run_cli(
+                [
+                    "generator",
+                    "-m",
+                    motif,
+                    "-l",
+                    str(length),
+                    "-r",
+                    "0",
+                    "-p",
+                    f"sim_{i}",
+                    "--debug",
+                ],
+                tmp_path,
+            )
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            procs = list(executor.map(_generate, range(4)))
+
+        for i, proc in enumerate(procs):
+            assert proc.returncode == 0, proc.stderr
+            fa = tmp_path / f"sim_{i}.fa"
+            assert fa.exists()
+            sequence = "".join(fa.read_text().splitlines()[1:])
+            assert len(sequence) == length
+            assert set(sequence) <= set("ACGT")
+
+        job_dirs = [p for p in (tmp_path / ".vampire").iterdir() if p.is_dir()]
+        assert len(job_dirs) == 4, [p.name for p in job_dirs]
+        for job_dir in job_dirs:
+            assert (job_dir / "log.log").exists()
+
+    def test_debug_keeps_job_dir_and_plain_run_cleans_up(self, tmp_path):
+        debug_prefix = str(tmp_path / "debug_sim")
+        proc = _run_cli(
+            ["generator", "-m", "GGC", "-l", "120", "-r", "0", "-p", debug_prefix, "--debug"],
+            tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        kept = [p for p in (tmp_path / ".vampire").iterdir() if p.is_dir()]
+        assert len(kept) == 1
+
+        plain_prefix = str(tmp_path / "plain_sim")
+        proc = _run_cli(
+            ["generator", "-m", "GGC", "-l", "120", "-r", "0", "-p", plain_prefix],
+            tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        # the plain run removes only its own directory, the debug one survives
+        assert len([p for p in (tmp_path / ".vampire").iterdir() if p.is_dir()]) == 1
+
+    def test_explicit_job_directory_is_used(self, tmp_path):
+        job_dir = tmp_path / "custom_job"
+        proc = _run_cli(
+            [
+                "generator",
+                "-m",
+                "GGC",
+                "-l",
+                "120",
+                "-r",
+                "0",
+                "-p",
+                str(tmp_path / "sim"),
+                "-j",
+                str(job_dir),
+                "--debug",
+            ],
+            tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert (job_dir / "log.log").exists()
+
+
+class TestGpuPlaceholder:
+    def test_anno_accepts_gpu_and_warns(self, tmp_path):
+        input_fa = DATA_DIR / "002-5bp_perfect.fa"
+        prefix = tmp_path / "anno_gpu"
+        proc = _run_cli(
+            [
+                "anno",
+                "--no-denovo",
+                "-k",
+                "5",
+                "--gpu",
+                "--skip-report",
+                "--skip-h5ad",
+                "--debug",
+                "-j",
+                str(tmp_path / "job"),
+                str(input_fa),
+                str(prefix),
+            ],
+            tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        log = (tmp_path / "job" / "log.log").read_text()
+        assert "GPU kernels are not enabled" in log
