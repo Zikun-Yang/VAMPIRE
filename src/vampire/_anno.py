@@ -3,6 +3,7 @@ import csv
 import sys
 import resource
 import shutil
+from collections import Counter
 from pathlib import Path
 from typing import Any, Iterator
 from importlib.resources import files
@@ -743,7 +744,7 @@ def polish_motif(
         }
         new_row_list: list[dict[str, Any]] = [new_row]
         
-        # search canonical form
+        # search canonical form AND reverse complement canonical form; pick best
         matches = tree.find(canonical_form, max_distance)
         logger.debug("Trying match canonical form ...")
         for dist, ref_motif in matches:
@@ -756,11 +757,10 @@ def polish_motif(
                 name = ref_row["name"]
                 is_matched = True
                 logger.debug(f"╵-> Succesfully matched! ref_motif: {ref_motif}\n")
-        
-        # also check reverse complement canonical form
-        if not is_matched:
+
+        if cfg.get("reverse", False):
             logger.debug("Trying match reverse complementary form ...")
-            motif_rc = rc(canonical_form)
+            motif_rc = canonicalize_motif_str(rc(canonical_form))
             matches_rc = tree.find(motif_rc, max_distance)
             for dist, ref_motif in matches_rc:
                 if dist < min_distance:
@@ -772,7 +772,7 @@ def polish_motif(
                     name = ref_row["name"]
                     is_matched = True
                     logger.debug(f"╵-> Succesfully matched reverse complementary form! ref_motif: {ref_motif}")
-        
+
         # update match information
         if is_matched:
             new_row["motif"] = best_motif
@@ -785,7 +785,7 @@ def polish_motif(
         if is_matched:
             logger.debug("Trying cut concatemer ...")
             cut_units, is_cut = _try_cut(
-                motif = canonical_form, 
+                motif = canonicalize_motif_str(best_motif),
                 basic_unit = best_ref, 
                 min_similarity = 0.8,
                 min_remaining_ratio_for_long_motif = 0.5,
@@ -1682,16 +1682,17 @@ def _select_best_ksize(
             if k in periodicity_by_k
         ]
 
-    # Select the k with the strongest periodicity signal. If multiple k values
-    # have similar signal, prefer the one closest to half of the expected
-    # motif period.
-    return min(
-        valid_k,
-        key=lambda k: (
-            -periodicity_by_k[k].get("near_ratio", 0.0),
-            abs(k - target_k),
-        ),
-    )
+    # Select the k with the strongest periodicity signal when at least one
+    # candidate clears the signal threshold; otherwise fall back to target_k.
+    if any(periodicity_by_k[k].get("near_ratio", 0.0) >= 0.05 for k in valid_k):
+        return min(
+            valid_k,
+            key=lambda k: (
+                -periodicity_by_k[k].get("near_ratio", 0.0),
+                abs(k - target_k),
+            ),
+        )
+    return min(valid_k, key=lambda k: abs(k - target_k))
 
 
 def _compute_periodicity_from_distance(
@@ -1768,6 +1769,26 @@ def _compute_periodicity_from_distance(
         "cv": cv,
         "mean_dist": mean_d,
     }
+
+
+def _fold_to_fundamental_period(lengths: list[int], tolerance: float = 0.1) -> list[int]:
+    """Fold integer-multiple motif lengths (dimers, trimers, ...) onto the
+    dominant period so they do not inflate the estimated range.
+
+    The divisor must itself be a period the data supports.  Folding onto every
+    smaller observed length instead lets a single spurious 1 bp call divide
+    every length by 1 and collapse the whole distribution.
+    """
+    counts = Counter(L for L in lengths if L > 0)
+    if len(counts) <= 1:
+        return list(lengths)
+    base = counts.most_common(1)[0][0]
+    normalized: list[int] = []
+    for L in lengths:
+        ratio = L / base
+        k = round(ratio)
+        normalized.append(base if k > 1 and abs(ratio - k) <= tolerance else L)
+    return normalized
 
 
 def _select_ksize_by_scan_coverage(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -1886,23 +1907,7 @@ def _select_ksize_by_scan_coverage(cfg: dict[str, Any]) -> dict[str, Any]:
         if len(motif_len_list) > 0:
             # Normalize integer-multiple motif lengths (dimers, trimers, etc.) to the
             # fundamental period so they do not inflate the estimated range.
-            lengths = motif_len_list
-            unique_sorted = sorted({int(x) for x in lengths if x > 0})
-            if len(unique_sorted) > 1:
-                tolerance = 0.1
-                normalized: list[int] = []
-                for L in lengths:
-                    L = int(L)
-                    fundamental = L
-                    for d in unique_sorted:
-                        if d >= L:
-                            break
-                        ratio = L / d
-                        k = round(ratio)
-                        if k > 1 and abs(ratio - k) <= tolerance:
-                            fundamental = d
-                    normalized.append(fundamental)
-                lengths = pl.Series(normalized)
+            lengths = pl.Series(_fold_to_fundamental_period([int(x) for x in motif_len_list]))
 
             # Use the median normalized motif length as the expected period for
             # selecting the k-size whose distance-derived dominant period matches best.
@@ -2427,6 +2432,32 @@ def run_anno(cfg: dict[str, Any]) -> None:
     # remove motifs from database if no_denovo or force are set
     if not(cfg.get("no_denovo", False) or cfg.get("force", False)):
         motif_catalog = motif_catalog.filter(pl.col("source") == "denovo")
+
+    # When --reverse is active, deduplicate motifs under RC equivalence so
+    # M and rc(M) cannot both remain in motif_list and cancel out motifs_rc.
+    if cfg.get("reverse", False) and not motif_catalog.is_empty():
+        motif_catalog = (
+            motif_catalog.with_columns(
+                pl.col("motif")
+                .map_elements(
+                    lambda m: min(canonicalize_motif_str(m), canonicalize_motif_str(rc(m))),
+                    return_dtype=pl.Utf8,
+                )
+                .alias("_rc_canon")
+            )
+            .sort("copy_number", descending=True)
+            .group_by("_rc_canon", maintain_order=True)
+            .agg([
+                pl.col("motif").first().alias("motif"),
+                pl.col("ref_seq").first().alias("ref_seq"),
+                pl.col("name").first().alias("name"),
+                pl.col("copy_number").sum().alias("copy_number"),
+                pl.col("source").first().alias("source"),
+                pl.col("canonical_motif").first().alias("canonical_motif"),
+            ])
+            .drop("_rc_canon")
+            .sort("copy_number", descending=True)
+        )
 
     if cfg.get("debug", False):
         motif_catalog = motif_catalog.sort("copy_number", descending=True)

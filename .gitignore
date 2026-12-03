@@ -14,4 +14,14 @@ tests/*/.vampire/
 
 # Editor / assistant work directories
 .claude/
+.pi/
+CLAUDE.md
+AGENTS.md
 agent.md
+
+# PRD / planning documents
+prd*.md
+PRD*.md
+
+*.html
+*.png

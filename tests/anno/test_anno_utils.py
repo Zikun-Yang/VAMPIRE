@@ -12,6 +12,7 @@ from vampire._anno import (
     split_ops,
     make_raw,
     _select_best_ksize,
+    _fold_to_fundamental_period,
 )
 
 
@@ -209,6 +210,34 @@ class TestMakeRaw:
         skipped = motif_out.filter(pl.col("label") == "skipped")
         assert skipped.shape[0] == 1
         assert skipped.item(0, "motif") == "AAA"
+
+
+class TestFoldToFundamentalPeriod:
+    """Tests for _fold_to_fundamental_period."""
+
+    def test_single_spurious_short_call_does_not_collapse_lengths(self):
+        # One 1 bp mis-call must not make every 69 bp call fold down to 1.
+        lengths = [69] * 10 + [68] * 3 + [1, 2, 4, 5]
+        assert _fold_to_fundamental_period(lengths) == [69] * 10 + [68] * 3 + [1, 2, 4, 5]
+
+    def test_dimers_fold_onto_dominant_period(self):
+        lengths = [69, 69, 69, 138, 137]
+        assert _fold_to_fundamental_period(lengths) == [69, 69, 69, 69, 69]
+
+    def test_non_multiple_is_left_alone(self):
+        # 307 / 69 = 4.45, well outside tolerance.
+        assert _fold_to_fundamental_period([69, 307]) == [69, 307]
+
+    def test_phase_variant_is_left_alone(self):
+        # 68 / 69 rounds to k=1, so it is not a multiple of the base.
+        assert _fold_to_fundamental_period([69, 68]) == [69, 68]
+
+    def test_uniform_lengths_pass_through(self):
+        assert _fold_to_fundamental_period([69, 69, 69]) == [69, 69, 69]
+
+    def test_all_dimers_are_not_folded(self):
+        # The dominant period is the dimer itself; behaviour is unchanged.
+        assert _fold_to_fundamental_period([138, 138, 207]) == [138, 138, 207]
 
 
 class TestSelectBestKsize:

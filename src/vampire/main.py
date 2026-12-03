@@ -142,9 +142,9 @@ def main():
     annotation_group.add_argument("--annotation-min-similarity", type=float, default=0.6, help="Min motif similarity to annotate [0.6]")
     annotation_group.add_argument("--finding-min-similarity", type=float, default=0.5, help="Min motif similarity to match a query in reference motif set [0.5]")
     annotation_group.add_argument("--match-score", type=int, default=2, help="Match score for alignment [2]")
-    annotation_group.add_argument("--mismatch-penalty", type=int, default=4, help="Mismatch penalty for alignment [7]")
+    annotation_group.add_argument("--mismatch-penalty", type=int, default=4, help="Mismatch penalty for alignment [4]")
     annotation_group.add_argument("--gap-open-penalty", type=int, default=7, help="Gap open penalty for alignment [7]")
-    annotation_group.add_argument("--gap-extend-penalty", type=int, default=4, help="Gap extend penalty for alignment [5]")
+    annotation_group.add_argument("--gap-extend-penalty", type=int, default=4, help="Gap extend penalty for alignment [4]")
 
     # Output Options
     output_group = parser_anno.add_argument_group("Output Options")
@@ -198,6 +198,8 @@ def main():
     parser_refine.add_argument("action", type=str, help="action file")
     parser_refine.add_argument("-o", "--out", type=str, default=None, help="output prefix of modified results [prefix.revised]")
     parser_refine.add_argument("-t", "--thread", "--threads", dest="threads", type=int, default=8, help="number of thread [8]")
+    parser_refine.add_argument("--annotation-min-similarity", type=float, default=0.6, help="Min similarity to reassign a copy to a motif, same convention as anno [0.6]")
+    parser_refine.add_argument("--skip-h5ad", action="store_true", default=False, help="Skip h5ad generation [False]")
 
     # ------------------------------------------------------------
     # identity
