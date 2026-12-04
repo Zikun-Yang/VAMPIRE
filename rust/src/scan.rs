@@ -35,6 +35,8 @@ pub struct ScanConfig {
     pub skip_cigar: bool,
     pub threads: usize,
     pub collect_stats: bool,
+    pub gpu: bool,
+    pub gpu_strict: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -349,6 +351,66 @@ fn has_tandem_lag_continuity(
     false
 }
 
+/// Key uniquely identifying a cached forward-2row seed score:
+/// `(contig_idx, abs_loc_start, abs_loc_end, abs_cand_start, period_p, is_relaxed)`.
+type SeedDpCache = HashMap<(usize, usize, usize, usize, usize, bool), i32>;
+
+/// Compute `(core_start, core_end)` and deduplicated seed offsets inside `core_slice`
+/// for a candidate span `[span_start, span_end_excl)` of period `p`.
+#[inline]
+fn compute_seed_core_and_offsets(
+    span_start: usize,
+    span_end_excl: usize,
+    p: usize,
+) -> Option<(usize, usize, [usize; 6], usize)> {
+    if span_start >= span_end_excl || p == 0 {
+        return None;
+    }
+    let span = span_end_excl - span_start;
+    let pad_start = span_start.saturating_sub(p);
+    let pad_end = span_end_excl;
+    if pad_end - pad_start < p {
+        return None;
+    }
+    let core_cap = (12 * p).max(1200).min(pad_end - pad_start);
+    let core_start = if pad_end - pad_start > core_cap {
+        let center = span_start + span / 2;
+        let half = core_cap / 2;
+        let s = center.saturating_sub(half).max(pad_start);
+        s.min(pad_end - core_cap)
+    } else {
+        pad_start
+    };
+    let core_end = (core_start + core_cap).min(pad_end);
+    if core_end - core_start < p {
+        return None;
+    }
+
+    let mut seed_offsets: [usize; 6] = [0; 6];
+    let mut n_seeds = 0usize;
+    let max_off = (core_end - core_start) - p;
+    let span_start_off = span_start.saturating_sub(core_start).min(max_off);
+    let max_cands = if span < 2 * p { 2 } else { 6 };
+    let candidates_off = [
+        max_off / 2,
+        span_start_off,
+        max_off / 4,
+        (max_off * 3) / 4,
+        (span_end_excl.saturating_sub(p)).saturating_sub(core_start).min(max_off),
+        1.min(max_off),
+    ];
+    for &off in &candidates_off {
+        if !seed_offsets[..n_seeds].contains(&off) {
+            seed_offsets[n_seeds] = off;
+            n_seeds += 1;
+            if n_seeds >= max_cands {
+                break;
+            }
+        }
+    }
+    Some((core_start, core_end, seed_offsets, n_seeds))
+}
+
 /// Annotate a contiguous `(span_start, span_end_excl)` span for a single candidate
 /// period `p`, using two-phase consensus-first refinement, X-drop border extension
 /// anchored at the winning seed locus, and Kadane flank trimming.
@@ -362,6 +424,7 @@ fn annotate_span_for_period(
     encoded: &[i8],
     cfg: &ScanConfig,
     known_hits: &[InternalHit],
+    seed_cache: Option<&SeedDpCache>,
 ) -> Option<InternalHit> {
     let n_contig = encoded.len();
     if span_start >= span_end_excl || span_end_excl > n_contig || p == 0 {
@@ -388,45 +451,9 @@ fn annotate_span_for_period(
     let min_tail_score = (cfg.min_score / 4).max(1).min(12);
 
     // Bounded core slice for fast seed scoring & consensus refinement.
-    let core_cap = (12 * p).max(1200).min(pad_end - pad_start);
-    let core_start = if pad_end - pad_start > core_cap {
-        let center = span_start + span / 2;
-        let half = core_cap / 2;
-        let s = center.saturating_sub(half).max(pad_start);
-        s.min(pad_end - core_cap)
-    } else {
-        pad_start
-    };
-    let core_end = (core_start + core_cap).min(pad_end);
+    let (core_start, core_end, seed_offsets, n_seeds) =
+        compute_seed_core_and_offsets(span_start, span_end_excl, p)?;
     let core_slice = &encoded[core_start..core_end];
-    if core_slice.len() < p {
-        return None;
-    }
-
-    // Pick best seed p-mer from up to 2 offsets when span < 2*p, or up to 6 offsets across
-    // longer spans, evaluating each candidate on its own local neighborhood with lazy relaxed scoring.
-    let mut seed_offsets: [usize; 6] = [0; 6];
-    let mut n_seeds = 0usize;
-    let max_off = core_slice.len() - p;
-    let span_start_off = span_start.saturating_sub(core_start).min(max_off);
-    let max_cands = if span < 2 * p { 2 } else { 6 };
-    let candidates_off = [
-        max_off / 2,
-        span_start_off,
-        max_off / 4,
-        (max_off * 3) / 4,
-        (span_end_excl.saturating_sub(p)).saturating_sub(core_start).min(max_off),
-        1.min(max_off),
-    ];
-    for &off in &candidates_off {
-        if !seed_offsets[..n_seeds].contains(&off) {
-            seed_offsets[n_seeds] = off;
-            n_seeds += 1;
-            if n_seeds >= max_cands {
-                break;
-            }
-        }
-    }
 
     let seed_bw = adaptive_band_width(p);
     let lazy_strict_thresh = 0.8 * (cfg.scoring.match_score as f64);
@@ -443,12 +470,24 @@ fn annotate_span_for_period(
         let loc_slice = &core_slice[loc_s..loc_e];
         let tail_len = loc_slice.len().saturating_sub(p);
         let (strict_s, relax_s) = if tail_len > 0 {
-            let strict_raw =
-                cyclic_dp_forward_2row(loc_slice, cand, &cfg.scoring, seed_bw).score;
+            let abs_loc_s = core_start + loc_s;
+            let abs_loc_e = core_start + loc_e;
+            let abs_cand = core_start + off;
+            let strict_raw = seed_cache
+                .and_then(|c| c.get(&(contig_idx, abs_loc_s, abs_loc_e, abs_cand, p, false)).copied())
+                .unwrap_or_else(|| {
+                    cyclic_dp_forward_2row(loc_slice, cand, &cfg.scoring, seed_bw).score
+                });
             let ss = (strict_raw - self_strict_bonus) as f64 / (tail_len as f64);
             let rs = if ss < lazy_strict_thresh {
-                let relax_raw =
-                    cyclic_dp_forward_2row(loc_slice, cand, &relaxed, seed_bw).score;
+                let relax_raw = seed_cache
+                    .and_then(|c| {
+                        c.get(&(contig_idx, abs_loc_s, abs_loc_e, abs_cand, p, true))
+                            .copied()
+                    })
+                    .unwrap_or_else(|| {
+                        cyclic_dp_forward_2row(loc_slice, cand, &relaxed, seed_bw).score
+                    });
                 (relax_raw - self_relaxed_bonus) as f64 / (tail_len as f64)
             } else {
                 ss
@@ -764,6 +803,7 @@ fn annotate_cluster_with_known(
     cfg: &ScanConfig,
     known_hits: &[InternalHit],
     tested_in_hit: &mut Vec<(usize, usize)>,
+    seed_cache: Option<&SeedDpCache>,
 ) -> Vec<InternalHit> {
     let n_contig = encoded.len();
     if n_contig == 0 || cluster.start >= n_contig || cluster.start > cluster.end {
@@ -846,6 +886,7 @@ fn annotate_cluster_with_known(
                 encoded,
                 cfg,
                 known_hits,
+                seed_cache,
             );
             if let Some(hit) = res {
                 let h_start = hit.start;
@@ -875,7 +916,12 @@ fn annotate_cluster_with_known(
 
 /// Annotate all clusters in a connected genomic shard largest-first, skipping tiny
 /// engulfed sub-clusters that cannot compete with an already-solved enclosing locus.
-fn annotate_shard(shard: &ClusterShard, encoded: &[i8], cfg: &ScanConfig) -> Vec<InternalHit> {
+fn annotate_shard(
+    shard: &ClusterShard,
+    encoded: &[i8],
+    cfg: &ScanConfig,
+    seed_cache: Option<&SeedDpCache>,
+) -> Vec<InternalHit> {
     let mut sorted = shard.clusters.clone();
     sorted.sort_by_key(|c| (Reverse(c.end.saturating_sub(c.start)), c.start));
 
@@ -916,8 +962,14 @@ fn annotate_shard(shard: &ClusterShard, encoded: &[i8], cfg: &ScanConfig) -> Vec
                 }
             }
         }
-        let chits =
-            annotate_cluster_with_known(cluster, encoded, cfg, &shard_hits, &mut tested_in_hit);
+        let chits = annotate_cluster_with_known(
+            cluster,
+            encoded,
+            cfg,
+            &shard_hits,
+            &mut tested_in_hit,
+            seed_cache,
+        );
         shard_hits.extend(chits);
     }
     shard_hits
@@ -930,7 +982,7 @@ fn annotate_cluster(
     cfg: &ScanConfig,
 ) -> Vec<InternalHit> {
     let mut tested = Vec::new();
-    annotate_cluster_with_known(cluster, encoded, cfg, &[], &mut tested)
+    annotate_cluster_with_known(cluster, encoded, cfg, &[], &mut tested, None)
 }
 
 #[inline]
@@ -1154,6 +1206,14 @@ fn nms_contig_hits(mut hits: Vec<InternalHit>, secondary: f64) -> Vec<InternalHi
 
 /// Execute the full VAMPIRE scan v2 pipeline in memory across a batch of `(chrom, seq)` records.
 pub fn scan_sequences_rs(sequences: &[(String, String)], cfg: &ScanConfig) -> (Vec<ScanHit>, ScanStats) {
+    scan_sequences_rs_checked(sequences, cfg).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Checked entry point returning `Err` cleanly when `--gpu-strict` fails.
+pub fn scan_sequences_rs_checked(
+    sequences: &[(String, String)],
+    cfg: &ScanConfig,
+) -> Result<(Vec<ScanHit>, ScanStats), String> {
     let n_contigs = sequences.len();
     let mut stats = ScanStats {
         n_raw_trs: 0,
@@ -1165,8 +1225,21 @@ pub fn scan_sequences_rs(sequences: &[(String, String)], cfg: &ScanConfig) -> (V
         },
     };
     if n_contigs == 0 {
-        return (Vec::new(), stats);
+        return Ok((Vec::new(), stats));
     }
+
+    let gpu_backend = if cfg.gpu {
+        match crate::cuda::try_get_backend(cfg.gpu_strict) {
+            Ok(b) => Some(b),
+            Err(e) if cfg.gpu_strict => return Err(e),
+            Err(e) => {
+                eprintln!("[vampire-gpu] warning: CUDA unavailable ({e}), falling back to CPU");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let pool = ThreadPoolBuilder::new()
         .num_threads(cfg.threads.max(1))
@@ -1287,11 +1360,136 @@ pub fn scan_sequences_rs(sequences: &[(String, String)], cfg: &ScanConfig) -> (V
         }
     }
 
+    // Optional Stage 4 pre-batch: offload seed-scoring 2-row cyclic forward DPs to GPU.
+    // Pack ONLY the unique compact `(abs_loc_s..abs_loc_e)` slices rather than full contigs so
+    // genome-scale scans (e.g. 150 MB+) never pay wasteful full-genome H2D PCIe transfers.
+    // When `VAMPIRE_GPU_MIN_CELLS` is unset, skip the unpruned seed pre-batch cleanly so
+    // `scan --gpu` avoids building massive HashMaps over candidates that `annotate_shard` prunes.
+    let mut seed_cache: Option<SeedDpCache> = None;
+    let seed_thresh = crate::cuda::gpu_min_cells(u64::MAX);
+    if let (Some(backend), true) = (gpu_backend.as_ref(), seed_thresh < u64::MAX) {
+        let mut unique_slice_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
+        let mut compact_slices: Vec<&[i8]> = Vec::new();
+        let mut unique_keys: HashMap<(usize, usize, usize, usize, usize), usize> = HashMap::new();
+        let mut motif_slices: Vec<&[i8]> = Vec::new();
+        let mut gpu_tasks: Vec<crate::cuda::ForwardGpuTask> = Vec::new();
+        let mut task_keys: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+        let mut total_cells: u64 = 0;
+
+        for shard in &shards {
+            let contig = &encoded_contigs[shard.contig_idx];
+            let n_contig = contig.len();
+            for cluster in &shard.clusters {
+                if n_contig == 0 || cluster.start >= n_contig || cluster.start > cluster.end {
+                    continue;
+                }
+                let cluster_end_excl = (cluster.end + 1).min(n_contig);
+                let cluster_span = cluster_end_excl - cluster.start;
+                let cand_periods = build_candidate_periods(&cluster.periods, cluster_span, cfg);
+                for &(p, _) in &cand_periods {
+                    if p == 0 || p > crate::cuda::MAX_GPU_MOTIF_LEN {
+                        continue;
+                    }
+                    let Some((core_start, core_end, seed_offsets, n_seeds)) =
+                        compute_seed_core_and_offsets(cluster.start, cluster_end_excl, p)
+                    else {
+                        continue;
+                    };
+                    let seed_bw = adaptive_band_width(p).unwrap_or(0);
+                    let core_len = core_end - core_start;
+                    for &off in &seed_offsets[..n_seeds] {
+                        let loc_s = off.saturating_sub(p);
+                        let loc_e = (off + 2 * p).min(core_len);
+                        if loc_e <= loc_s + p {
+                            continue;
+                        }
+                        let abs_loc_s = core_start + loc_s;
+                        let abs_loc_e = core_start + loc_e;
+                        let abs_cand = core_start + off;
+                        let key = (shard.contig_idx, abs_loc_s, abs_loc_e, abs_cand, p);
+                        if !unique_keys.contains_key(&key) {
+                            let s_idx = *unique_slice_map
+                                .entry((shard.contig_idx, abs_loc_s, abs_loc_e))
+                                .or_insert_with(|| {
+                                    let idx = compact_slices.len();
+                                    compact_slices.push(&contig[abs_loc_s..abs_loc_e]);
+                                    idx
+                                });
+                            let m_idx = motif_slices.len();
+                            motif_slices.push(&contig[abs_cand..abs_cand + p]);
+                            unique_keys.insert(key, gpu_tasks.len());
+                            task_keys.push(key);
+                            total_cells = total_cells
+                                .saturating_add(((abs_loc_e - abs_loc_s) as u64) * (p as u64));
+                            gpu_tasks.push(crate::cuda::ForwardGpuTask {
+                                seq_idx: s_idx,
+                                start: 0,
+                                len: abs_loc_e - abs_loc_s,
+                                motif_idx: m_idx,
+                                band_half_width: seed_bw,
+                                reverse_seq: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if total_cells >= seed_thresh && !gpu_tasks.is_empty() {
+            match backend.forward_2row_batch(&compact_slices, &motif_slices, &gpu_tasks, &cfg.scoring) {
+                Ok(strict_res) => {
+                    let mut map: SeedDpCache = HashMap::with_capacity(strict_res.len() * 2);
+                    let lazy_strict_thresh = 0.8 * (cfg.scoring.match_score as f64);
+                    let mut rel_tasks: Vec<crate::cuda::ForwardGpuTask> = Vec::new();
+                    let mut rel_keys: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+
+                    for (ti, res) in strict_res.iter().enumerate() {
+                        let key = task_keys[ti];
+                        let (_, abs_loc_s, abs_loc_e, _, p) = key;
+                        map.insert((key.0, key.1, key.2, key.3, key.4, false), res.score);
+                        let tail_len = (abs_loc_e - abs_loc_s).saturating_sub(p);
+                        if tail_len > 0 {
+                            let self_strict = cfg.scoring.match_score * (p as i32);
+                            let ss = (res.score - self_strict) as f64 / (tail_len as f64);
+                            if ss < lazy_strict_thresh {
+                                rel_tasks.push(gpu_tasks[ti].clone());
+                                rel_keys.push(key);
+                            }
+                        }
+                    }
+
+                    if !rel_tasks.is_empty() {
+                        let relaxed = ScoringParams::relaxed_refine();
+                        if let Ok(rel_res) = backend.forward_2row_batch(
+                            &compact_slices,
+                            &motif_slices,
+                            &rel_tasks,
+                            &relaxed,
+                        ) {
+                            for (ri, rres) in rel_res.iter().enumerate() {
+                                let k = rel_keys[ri];
+                                map.insert((k.0, k.1, k.2, k.3, k.4, true), rres.score);
+                            }
+                        }
+                    }
+                    seed_cache = Some(map);
+                }
+                Err(e) => {
+                    if cfg.gpu_strict {
+                        return Err(e);
+                    }
+                    eprintln!("[vampire-gpu] warning: GPU scan DP failed ({e}), falling back to CPU");
+                }
+            }
+        }
+    }
+
     // Stage 4: Parallel sharded largest-first annotation per genomic shard.
+    let cache_ref = seed_cache.as_ref();
     let raw_hits: Vec<InternalHit> = pool.install(|| {
         shards
             .par_iter()
-            .flat_map_iter(|shard| annotate_shard(shard, &encoded_contigs[shard.contig_idx], cfg))
+            .flat_map_iter(|shard| annotate_shard(shard, &encoded_contigs[shard.contig_idx], cfg, cache_ref))
             .collect()
     });
 
@@ -1333,7 +1531,7 @@ pub fn scan_sequences_rs(sequences: &[(String, String)], cfg: &ScanConfig) -> (V
     // Sort deterministically by contig order? Contigs are already iterated in order `0..n_contigs`,
     // and each contig's `nms_contig_hits` is sorted by `(start, end, -score, period)`.
     let _ = Ordering::Equal;
-    (out_hits, stats)
+    Ok((out_hits, stats))
 }
 
 #[cfg(test)]
@@ -1399,6 +1597,8 @@ mod tests {
             skip_cigar: false,
             threads: 2,
             collect_stats: true,
+            gpu: false,
+            gpu_strict: false,
         }
     }
 

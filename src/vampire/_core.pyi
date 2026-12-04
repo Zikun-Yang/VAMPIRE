@@ -45,6 +45,8 @@ def scan_sequences(
     skip_cigar: bool = False,
     threads: int = 8,
     collect_stats: bool = True,
+    gpu: bool = False,
+    gpu_strict: bool = False,
 ) -> tuple[list[PyScanHit], PyScanStats]: ...
 
 class PyAnnoMotif:
@@ -88,11 +90,14 @@ class PyAnnoResult:
     concise: list[PyAnnoConciseRow]
     auto_ksize: int
 
+def cuda_info() -> dict[str, str]: ...
 def cyclic_edit_distance(a: str, b: str) -> tuple[int, int]: ...
 def phase_difference(a: str, b: str) -> int: ...
 def compute_motif_distances(
     motifs: list[tuple[str, float]],
     threads: int = 1,
+    gpu: bool = False,
+    gpu_strict: bool = False,
 ) -> list[PyAnnoDist]: ...
 def anno_sequences(
     sequences: list[tuple[str, str]],
@@ -116,4 +121,6 @@ def anno_sequences(
     gap_open_penalty: int = 7,
     gap_extend_penalty: int = 4,
     threads: int = 1,
+    gpu: bool = False,
+    gpu_strict: bool = False,
 ) -> PyAnnoResult: ...

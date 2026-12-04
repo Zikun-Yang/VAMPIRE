@@ -13,24 +13,20 @@ def _parse_int_list(s: str) -> List[int]:
 
 
 def _add_gpu_options(parser_: argparse.ArgumentParser) -> None:
-    """Register the ``--gpu`` switch shared by scan/anno.
-
-    The CUDA kernels land in WP5.5; until then the flags are accepted, recorded
-    in ``cfg`` and reported to the user so scripts can already pass them.
-    """
-    gpu_group = parser_.add_argument_group("GPU Options (reserved)")
+    """Register the ``--gpu`` and ``--gpu-strict`` CUDA flags shared by scan/anno."""
+    gpu_group = parser_.add_argument_group("GPU Options")
     gpu_group.add_argument(
         "--gpu",
         action="store_true",
         default=False,
-        help="Use CUDA acceleration (reserved for WP5.5; currently a no-op) [False]",
+        help="Use dynamic CUDA acceleration for batched cyclic DP when available [False]",
     )
     gpu_group.add_argument(
         "--gpu-strict",
         dest="gpu_strict",
         action="store_true",
         default=False,
-        help="Fail instead of falling back to CPU when CUDA is unavailable (reserved for WP5.5) [False]",
+        help="Fail instead of falling back to CPU when CUDA is unavailable [False]",
     )
 
 
@@ -48,17 +44,34 @@ def _default_job_dir() -> str:
     )
 
 
-def _warn_gpu_placeholder(cfg: dict[str, Any]) -> None:
-    """Tell the user that --gpu is accepted but not yet wired to a kernel."""
-    if not cfg.get("gpu", False):
-        return
+def _init_gpu_logging(cfg: dict[str, Any], parser: argparse.ArgumentParser) -> None:
+    """Lazily probe CUDA ONLY when ``--gpu`` is enabled; enforce ``--gpu-strict``."""
     logger = logging.getLogger(__name__)
-    logger.warning(
-        "--gpu was requested but GPU kernels are not enabled in this build; "
-        "running on CPU (CUDA support arrives in WP5.5)."
-    )
+    if not cfg.get("gpu", False):
+        if cfg.get("gpu_strict", False):
+            logger.warning("--gpu-strict has no effect unless --gpu is also specified.")
+        return
+
+    from vampire._core import cuda_info
+
+    info = cuda_info()
+    if info.get("available") == "true":
+        logger.info(
+            "CUDA GPU active: %s (CC %s, driver %s, VRAM %s/%s MB, mode=%s)",
+            info.get("name", "NVIDIA GPU"),
+            info.get("compute_capability", "?"),
+            info.get("driver_version", "?"),
+            info.get("free_vram_mb", "?"),
+            info.get("total_vram_mb", "?"),
+            info.get("compiler_mode", "?"),
+        )
+        return
+
+    err = info.get("error", "unknown CUDA error")
     if cfg.get("gpu_strict", False):
-        logger.warning("--gpu-strict has no effect until GPU kernels are available.")
+        logger.error("CUDA unavailable under --gpu-strict: %s", err)
+        parser.exit(1, f"ERROR: CUDA acceleration requested with --gpu-strict but unavailable: {err}\n")
+    logger.warning("--gpu requested but CUDA is unavailable (%s); falling back to CPU.", err)
 
 def main():
     parser = argparse.ArgumentParser(
@@ -322,7 +335,7 @@ def main():
         )
     logger = logging.getLogger(__name__)
     logger.info(f"Created job directory: {JOB_DIR}")
-    _warn_gpu_placeholder(cfg)
+    _init_gpu_logging(cfg, parser)
 
     match cfg.get("command"):
         case "scan":

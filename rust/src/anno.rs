@@ -41,6 +41,8 @@ pub struct AnnoConfig {
     pub finding_min_similarity: f64,
     pub scoring: ScoringParams,
     pub threads: usize,
+    pub gpu: bool,
+    pub gpu_strict: bool,
 }
 
 impl Default for AnnoConfig {
@@ -62,6 +64,8 @@ impl Default for AnnoConfig {
             finding_min_similarity: 0.5,
             scoring: ScoringParams::anno_default(),
             threads: 1,
+            gpu: false,
+            gpu_strict: false,
         }
     }
 }
@@ -149,44 +153,10 @@ pub fn levenshtein_bytes(a: &[u8], b: &[u8]) -> usize {
     prev[sl]
 }
 
-/// Cyclic rotation-invariant edit distance `(min_distance, best_phase_shift)`.
-/// Tests all cyclic rotations of `a` for short motifs (`la < 36`), and uses 5-mer offset
-/// candidate pruning for long motifs (`la >= 36`) so pairwise comparisons of 300–1200bp motifs stay < 1ms.
-pub fn cyclic_edit_distance(a: &str, b: &str) -> (usize, usize) {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let la = ab.len();
-    let lb = bb.len();
-    if la == 0 {
-        return (lb, 0);
-    }
-    if lb == 0 {
-        return (la, 0);
-    }
-    if ab == bb {
-        return (0, 0);
-    }
-
-    // Build doubled `aa` so `aa[r..r+la]` is zero-alloc rotation by `r`
-    let mut aa = Vec::with_capacity(la * 2);
-    aa.extend_from_slice(ab);
-    aa.extend_from_slice(ab);
-
+/// Compute candidate cyclic rotation shifts of `a` (using doubled `aa`) against `b`.
+fn cyclic_candidate_shifts(aa: &[u8], la: usize, bb: &[u8], lb: usize) -> Vec<usize> {
     if la < 36 {
-        let mut best_dist = usize::MAX;
-        let mut best_shift = 0usize;
-        for r in 0..la {
-            let rot = &aa[r..r + la];
-            let d = levenshtein_bytes(rot, bb);
-            if d < best_dist {
-                best_dist = d;
-                best_shift = r;
-                if d == 0 {
-                    break;
-                }
-            }
-        }
-        return (best_dist, best_shift);
+        return (0..la).collect();
     }
 
     // Fast 5-mer diagonal offset histogram for la >= 36
@@ -214,7 +184,7 @@ pub fn cyclic_edit_distance(a: &str, b: &str) -> (usize, usize) {
     }
     let mut votes = vec![0u32; la];
     for i in 0..la {
-        if let Some(k) = encode5(&aa, i) {
+        if let Some(k) = encode5(aa, i) {
             for &j in &b_pos[k] {
                 let shift = (i + la - (j % la)) % la;
                 votes[shift] = votes[shift].saturating_add(1);
@@ -242,7 +212,33 @@ pub fn cyclic_edit_distance(a: &str, b: &str) -> (usize, usize) {
             }
         }
     }
+    cand_r
+}
 
+/// Cyclic rotation-invariant edit distance `(min_distance, best_phase_shift)`.
+/// Tests all cyclic rotations of `a` for short motifs (`la < 36`), and uses 5-mer offset
+/// candidate pruning for long motifs (`la >= 36`) so pairwise comparisons of 300–1200bp motifs stay < 1ms.
+pub fn cyclic_edit_distance(a: &str, b: &str) -> (usize, usize) {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let la = ab.len();
+    let lb = bb.len();
+    if la == 0 {
+        return (lb, 0);
+    }
+    if lb == 0 {
+        return (la, 0);
+    }
+    if ab == bb {
+        return (0, 0);
+    }
+
+    // Build doubled `aa` so `aa[r..r+la]` is zero-alloc rotation by `r`
+    let mut aa = Vec::with_capacity(la * 2);
+    aa.extend_from_slice(ab);
+    aa.extend_from_slice(ab);
+
+    let cand_r = cyclic_candidate_shifts(&aa, la, bb, lb);
     let mut best_dist = usize::MAX;
     let mut best_shift = 0usize;
     for r in cand_r {
@@ -282,6 +278,14 @@ pub fn phase_difference(m1: &str, m2: &str) -> usize {
 
 /// Compute pairwise distance table sorted by `(distance ASC, sum_copyNumber ASC, target ASC, query ASC)`.
 pub fn compute_motif_distances_rs(motifs: &[AnnoMotif], threads: usize) -> Vec<AnnoDist> {
+    compute_motif_distances_rs_with_gpu(motifs, threads, None)
+}
+
+pub fn compute_motif_distances_rs_with_gpu(
+    motifs: &[AnnoMotif],
+    threads: usize,
+    gpu_backend: Option<&crate::cuda::CudaBackend>,
+) -> Vec<AnnoDist> {
     let n = motifs.len();
     if n == 0 {
         return Vec::new();
@@ -296,25 +300,136 @@ pub fn compute_motif_distances_rs(motifs: &[AnnoMotif], threads: usize) -> Vec<A
     }
 
     let rc_motifs: Vec<String> = motifs.iter().map(|m| reverse_complement(&m.motif)).collect();
-    let calc_pair = |(i, j, is_rc): &(usize, usize, bool)| -> AnnoDist {
-        let q = if *is_rc {
-            rc_motifs[*j].as_str()
-        } else {
-            motifs[*j].motif.as_str()
-        };
-        let (d, _) = cyclic_edit_distance(&motifs[*i].motif, q);
-        AnnoDist {
-            target: *i,
-            query: *j,
-            distance: d,
-            is_rc: *is_rc,
-        }
-    };
+    let mut out_opt: Option<Vec<AnnoDist>> = None;
 
-    let mut out: Vec<AnnoDist> = if threads > 1 && pairs.len() > 16 {
-        pairs.par_iter().map(calc_pair).collect()
+    if let Some(backend) = gpu_backend {
+        let mut raw_buf: Vec<u8> = Vec::new();
+        let mut a_offs: Vec<(u32, u32)> = Vec::with_capacity(n); // (off_doubled, la)
+        for m in motifs {
+            let ab = m.motif.as_bytes();
+            let off = raw_buf.len() as u32;
+            raw_buf.extend_from_slice(ab);
+            raw_buf.extend_from_slice(ab);
+            a_offs.push((off, ab.len() as u32));
+        }
+        let mut b_fwd_offs: Vec<(u32, u32)> = Vec::with_capacity(n);
+        for m in motifs {
+            let bb = m.motif.as_bytes();
+            let off = raw_buf.len() as u32;
+            raw_buf.extend_from_slice(bb);
+            b_fwd_offs.push((off, bb.len() as u32));
+        }
+        let mut b_rc_offs: Vec<(u32, u32)> = Vec::with_capacity(n);
+        for rc_s in &rc_motifs {
+            let rb = rc_s.as_bytes();
+            let off = raw_buf.len() as u32;
+            raw_buf.extend_from_slice(rb);
+            b_rc_offs.push((off, rb.len() as u32));
+        }
+
+        let per_pair: Vec<(usize, Vec<usize>, u64)> = pairs
+            .par_iter()
+            .map(|&(i, j, is_rc)| {
+                let ab = motifs[i].motif.as_bytes();
+                let bb = if is_rc {
+                    rc_motifs[j].as_bytes()
+                } else {
+                    motifs[j].motif.as_bytes()
+                };
+                if ab.is_empty() || bb.is_empty() || ab == bb || bb.len() > crate::cuda::MAX_GPU_EDIT_LEN {
+                    return (0, Vec::new(), 0);
+                }
+                let aa_off = a_offs[i].0 as usize;
+                let aa = &raw_buf[aa_off..aa_off + ab.len() * 2];
+                let shifts = cyclic_candidate_shifts(aa, ab.len(), bb, bb.len());
+                let work = (ab.len() as u64) * (bb.len() as u64) * (shifts.len() as u64);
+                (bb.len(), shifts, work)
+            })
+            .collect();
+
+        let total_work: u64 = per_pair.iter().map(|x| x.2).sum();
+        if total_work >= crate::cuda::gpu_min_cells(5_000_000) {
+            let mut cands: Vec<crate::cuda::EditDistCandidateGpu> = Vec::new();
+            let mut gpu_pair_indices: Vec<usize> = Vec::new();
+            let mut max_lb = 0usize;
+            for (pidx, (lb, shifts, _)) in per_pair.iter().enumerate() {
+                if shifts.is_empty() {
+                    continue;
+                }
+                let (i, j, is_rc) = pairs[pidx];
+                let (a_off, la) = a_offs[i];
+                let (b_off, lb_u) = if is_rc { b_rc_offs[j] } else { b_fwd_offs[j] };
+                let gpu_pi = gpu_pair_indices.len() as u32;
+                gpu_pair_indices.push(pidx);
+                max_lb = max_lb.max(*lb);
+                for &r in shifts {
+                    cands.push(crate::cuda::EditDistCandidateGpu {
+                        pair_idx: gpu_pi,
+                        a_off,
+                        la,
+                        b_off,
+                        lb: lb_u,
+                        shift_r: r as u32,
+                    });
+                }
+            }
+            if let Ok(gpu_dists) =
+                backend.cyclic_edit_dist_batch(&raw_buf, &cands, gpu_pair_indices.len(), max_lb)
+            {
+                let mut map_dist = vec![usize::MAX; pairs.len()];
+                for (gi, &pidx) in gpu_pair_indices.iter().enumerate() {
+                    map_dist[pidx] = gpu_dists[gi];
+                }
+                let built: Vec<AnnoDist> = pairs
+                    .par_iter()
+                    .enumerate()
+                    .map(|(pidx, &(i, j, is_rc))| {
+                        let d = if map_dist[pidx] != usize::MAX {
+                            map_dist[pidx]
+                        } else {
+                            let q = if is_rc {
+                                rc_motifs[j].as_str()
+                            } else {
+                                motifs[j].motif.as_str()
+                            };
+                            cyclic_edit_distance(&motifs[i].motif, q).0
+                        };
+                        AnnoDist {
+                            target: i,
+                            query: j,
+                            distance: d,
+                            is_rc,
+                        }
+                    })
+                    .collect();
+                out_opt = Some(built);
+            }
+        }
+    }
+
+    let mut out: Vec<AnnoDist> = if let Some(v) = out_opt {
+        v
     } else {
-        pairs.iter().map(calc_pair).collect()
+        let calc_pair = |(i, j, is_rc): &(usize, usize, bool)| -> AnnoDist {
+            let q = if *is_rc {
+                rc_motifs[*j].as_str()
+            } else {
+                motifs[*j].motif.as_str()
+            };
+            let (d, _) = cyclic_edit_distance(&motifs[*i].motif, q);
+            AnnoDist {
+                target: *i,
+                query: *j,
+                distance: d,
+                is_rc: *is_rc,
+            }
+        };
+
+        if threads > 1 && pairs.len() > 16 {
+            pairs.par_iter().map(calc_pair).collect()
+        } else {
+            pairs.iter().map(calc_pair).collect()
+        }
     };
 
     out.sort_unstable_by(|a, b| {
@@ -573,16 +688,16 @@ fn is_exact_concatemer(seq: &str, pool: &[String], reverse: bool) -> bool {
 }
 
 #[derive(Clone, Debug)]
-struct LocalSegment {
-    start: usize,   // 0-based inclusive in window
-    start_j: usize, // initial motif phase at seg.start
-    ops: Vec<u8>,
+pub(crate) struct LocalSegment {
+    pub(crate) start: usize,   // 0-based inclusive in window
+    pub(crate) start_j: usize, // initial motif phase at seg.start
+    pub(crate) ops: Vec<u8>,
 }
 
 /// Segment initiation threshold preventing clustered SNVs/indels in 15%-20% diverged TRs from
 /// splitting into micro-gaps, while breaking cleanly on non-repetitive TEs/flanks and >=2-copy inversions.
 #[inline]
-fn segment_open_cost(m: usize, params: &ScoringParams) -> i32 {
+pub(crate) fn segment_open_cost(m: usize, params: &ScoringParams) -> i32 {
     let base = if m <= 8 {
         16
     } else if m < 20 {
@@ -649,7 +764,7 @@ fn motif_matches_7mer_screen(seq: &[i8], motif: &[i8], min_hits: usize) -> bool 
 /// B-state local-entry cyclic roll-motif Viterbi DP.
 /// Extracts all disjoint local TR alignment segments along `seq[0..n]`, costing 0/bp in `B` background
 /// so random flanking sequence or TE/inversion interruptions never force bleed-through alignments.
-fn align_motif_with_bg(
+pub(crate) fn align_motif_with_bg(
     seq: &[i8],
     go: &[i32],
     ge: &[i32],
@@ -1528,6 +1643,16 @@ pub fn anno_sequences_rs(
     ref_motifs: &[(String, String)],
     cfg: &AnnoConfig,
 ) -> AnnoResult {
+    anno_sequences_rs_checked(sequences, ref_motifs, cfg)
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Checked end-to-end annotation entry point returning `Err` cleanly when `--gpu-strict` fails.
+pub fn anno_sequences_rs_checked(
+    sequences: &[(String, String)],
+    ref_motifs: &[(String, String)],
+    cfg: &AnnoConfig,
+) -> Result<AnnoResult, String> {
     let pool = ThreadPoolBuilder::new()
         .num_threads(cfg.threads.max(1))
         .build();
@@ -1541,10 +1666,23 @@ fn anno_sequences_inner(
     sequences: &[(String, String)],
     ref_motifs: &[(String, String)],
     cfg: &AnnoConfig,
-) -> AnnoResult {
+) -> Result<AnnoResult, String> {
     if sequences.is_empty() {
-        return AnnoResult::default();
+        return Ok(AnnoResult::default());
     }
+
+    let gpu_backend = if cfg.gpu {
+        match crate::cuda::try_get_backend(cfg.gpu_strict) {
+            Ok(b) => Some(b),
+            Err(e) if cfg.gpu_strict => return Err(e),
+            Err(e) => {
+                eprintln!("[vampire-gpu] warning: CUDA unavailable ({e}), falling back to CPU");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let prepared: Vec<PreparedSeq> = sequences
         .par_iter()
@@ -1658,7 +1796,7 @@ fn anno_sequences_inner(
     let pool = polish_candidate_motifs(discovered, ref_motifs, cfg);
     if pool.is_empty() {
         // Still emit unannotated `.` rows if no motifs exist
-        return build_empty_motif_result(&prepared, effective_k);
+        return Ok(build_empty_motif_result(&prepared, effective_k));
     }
 
     let motif_fwd: Vec<Vec<i8>> = pool
@@ -1700,16 +1838,163 @@ fn anno_sequences_inner(
         seq_win_counts[si] = wi;
     }
 
-    // Parallel B-state + run_dp annotation across all windows
-    let win_outputs: Vec<(usize, usize, usize, usize, Vec<CopySpan>)> = win_jobs
-        .par_iter()
-        .map(|&(si, wi, ws, we)| {
-            let enc_slice = &prepared[si].valid_enc[ws..we];
-            let spans =
-                annotate_one_window(enc_slice, &motif_fwd, &motif_rev, cfg.reverse, &cfg.scoring);
-            (si, wi, ws, we, spans)
-        })
-        .collect();
+    // Parallel B-state + run_dp annotation across all windows (optional Mega-Batch GPU offload)
+    let n_motifs = motif_fwd.len();
+    let use_screen = n_motifs >= 4;
+    let mut gpu_win_spans: Option<Vec<Vec<CopySpan>>> = None;
+
+    if let Some(ref backend) = gpu_backend {
+        let win_slices: Vec<&[i8]> = win_jobs
+            .iter()
+            .map(|&(si, _, ws, we)| &prepared[si].valid_enc[ws..we])
+            .collect();
+        let mut oriented_motifs: Vec<&[i8]> = Vec::with_capacity(n_motifs * if cfg.reverse { 2 } else { 1 });
+        for mf in &motif_fwd {
+            oriented_motifs.push(mf.as_slice());
+        }
+        if cfg.reverse {
+            for mr in &motif_rev {
+                oriented_motifs.push(mr.as_slice());
+            }
+        }
+
+        // Pre-filter active `(win_idx, mid, is_rev)` pairs in parallel using identical 7-mer screen
+        let per_win_pairs: Vec<Vec<(usize, bool, usize)>> = (0..win_jobs.len())
+            .into_par_iter()
+            .map(|widx| {
+                let win_enc = win_slices[widx];
+                let mut list = Vec::new();
+                for mid in 0..n_motifs {
+                    let mf = &motif_fwd[mid];
+                    let m = mf.len();
+                    if m == 0 {
+                        continue;
+                    }
+                    if !use_screen || m < 100 || motif_matches_7mer_screen(win_enc, mf, 2) {
+                        list.push((mid, false, mid));
+                    }
+                    if cfg.reverse {
+                        let mr = &motif_rev[mid];
+                        if mr != mf && (!use_screen || m < 100 || motif_matches_7mer_screen(win_enc, mr, 2)) {
+                            list.push((mid, true, n_motifs + mid));
+                        }
+                    }
+                }
+                list
+            })
+            .collect();
+
+        let mut total_gpu_cells: u64 = 0;
+        let mut gpu_tasks: Vec<crate::cuda::BStateGpuTask> = Vec::new();
+        let mut gpu_task_map: Vec<(usize, usize)> = Vec::new(); // (widx, local_pair_idx)
+        let mut cpu_extra_map: Vec<(usize, usize)> = Vec::new();
+
+        for (widx, plist) in per_win_pairs.iter().enumerate() {
+            let wl = win_slices[widx].len() as u64;
+            for (pidx, &(_mid, _is_rev, omid)) in plist.iter().enumerate() {
+                let m = oriented_motifs[omid].len();
+                if m <= crate::cuda::MAX_GPU_MOTIF_LEN {
+                    total_gpu_cells = total_gpu_cells.saturating_add(wl * (m as u64));
+                    gpu_tasks.push(crate::cuda::BStateGpuTask {
+                        win_idx: widx,
+                        motif_idx: omid,
+                        seg_open: segment_open_cost(m, &cfg.scoring),
+                    });
+                    gpu_task_map.push((widx, pidx));
+                } else {
+                    cpu_extra_map.push((widx, pidx));
+                }
+            }
+        }
+
+        if total_gpu_cells >= crate::cuda::gpu_min_cells(2_000_000) && !gpu_tasks.is_empty() {
+            match backend.bstate_cyclic_dp_batch(&win_slices, &oriented_motifs, &gpu_tasks, &cfg.scoring) {
+                Ok((mut gpu_segs, overflow_indices)) => {
+                    // Run any oversized (`m > 1024`) or trace-overflowed tasks cleanly on CPU
+                    let mut fallback_indices: Vec<(usize, usize)> = cpu_extra_map;
+                    for ovf_tidx in overflow_indices {
+                        fallback_indices.push(gpu_task_map[ovf_tidx]);
+                    }
+                    let fallback_segs: Vec<((usize, usize), Vec<LocalSegment>)> = fallback_indices
+                        .into_par_iter()
+                        .map(|(widx, pidx)| {
+                            let win_enc = win_slices[widx];
+                            let (go, ge) = compute_scaled_gaps(win_enc, &cfg.scoring);
+                            let (_mid, _is_rev, omid) = per_win_pairs[widx][pidx];
+                            let segs = align_motif_with_bg(win_enc, &go, &ge, oriented_motifs[omid], &cfg.scoring);
+                            ((widx, pidx), segs)
+                        })
+                        .collect();
+
+                    let mut per_win_segs: Vec<Vec<Vec<LocalSegment>>> = per_win_pairs
+                        .iter()
+                        .map(|plist| vec![Vec::new(); plist.len()])
+                        .collect();
+
+                    for (tidx, segs) in gpu_segs.drain(..).enumerate() {
+                        if !segs.is_empty() {
+                            let (widx, pidx) = gpu_task_map[tidx];
+                            per_win_segs[widx][pidx] = segs
+                                .into_iter()
+                                .map(|gs| LocalSegment {
+                                    start: gs.start,
+                                    start_j: gs.start_j,
+                                    ops: gs.ops,
+                                })
+                                .collect();
+                        }
+                    }
+                    for ((widx, pidx), segs) in fallback_segs {
+                        per_win_segs[widx][pidx] = segs;
+                    }
+
+                    let spans_by_win: Vec<Vec<CopySpan>> = (0..win_jobs.len())
+                        .into_par_iter()
+                        .map(|widx| {
+                            let win_enc = win_slices[widx];
+                            let (go, ge) = compute_scaled_gaps(win_enc, &cfg.scoring);
+                            let mut all_spans = Vec::new();
+                            for (pidx, &(mid, is_rev, omid)) in per_win_pairs[widx].iter().enumerate() {
+                                let m = oriented_motifs[omid].len();
+                                for seg in &per_win_segs[widx][pidx] {
+                                    all_spans.extend(split_segment_to_copy_spans(
+                                        seg, m, mid, is_rev, &go, &ge, &cfg.scoring,
+                                    ));
+                                }
+                            }
+                            run_dp_window(win_enc.len(), all_spans)
+                        })
+                        .collect();
+
+                    gpu_win_spans = Some(spans_by_win);
+                }
+                Err(e) => {
+                    if cfg.gpu_strict {
+                        return Err(e);
+                    }
+                    eprintln!("[vampire-gpu] warning: GPU anno DP failed ({e}), falling back to CPU");
+                }
+            }
+        }
+    }
+
+    let win_outputs: Vec<(usize, usize, usize, usize, Vec<CopySpan>)> = if let Some(spans_vec) = gpu_win_spans {
+        win_jobs
+            .iter()
+            .zip(spans_vec)
+            .map(|(&(si, wi, ws, we), spans)| (si, wi, ws, we, spans))
+            .collect()
+    } else {
+        win_jobs
+            .par_iter()
+            .map(|&(si, wi, ws, we)| {
+                let enc_slice = &prepared[si].valid_enc[ws..we];
+                let spans =
+                    annotate_one_window(enc_slice, &motif_fwd, &motif_rev, cfg.reverse, &cfg.scoring);
+                (si, wi, ws, we, spans)
+            })
+            .collect()
+    };
 
     // Group windows back per sequence
     let mut per_seq_wins: Vec<Vec<(usize, usize, Vec<CopySpan>)>> =
@@ -1775,7 +2060,7 @@ fn anno_sequences_inner(
     });
 
     if active_indices.is_empty() {
-        return build_empty_motif_result(&prepared, effective_k);
+        return Ok(build_empty_motif_result(&prepared, effective_k));
     }
 
     // If a motif was predominantly observed on `-` strand (under `--reverse`), normalize motif sequence
@@ -1808,7 +2093,8 @@ fn anno_sequences_inner(
         });
     }
 
-    let distances = compute_motif_distances_rs(&final_motifs, cfg.threads);
+    let distances =
+        compute_motif_distances_rs_with_gpu(&final_motifs, cfg.threads, gpu_backend.as_deref());
 
     // Emit final `annotation` and `concise` rows with full leading/internal/trailing `.` gaps
     let mut annotations: Vec<AnnoRow> = Vec::new();
@@ -1949,13 +2235,13 @@ fn anno_sequences_inner(
         annotations.extend(seq_rows);
     }
 
-    AnnoResult {
+    Ok(AnnoResult {
         motifs: final_motifs,
         distances,
         annotations,
         concise,
         auto_ksize: effective_k,
-    }
+    })
 }
 
 fn build_empty_motif_result(prepared: &[PreparedSeq], effective_k: usize) -> AnnoResult {

@@ -1,6 +1,9 @@
+use std::collections::HashMap;
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 pub mod anno;
+pub mod cuda;
 pub mod dbg;
 pub mod dp;
 pub mod scan;
@@ -100,7 +103,9 @@ struct PyScanStats {
     secondary = 1.0,
     skip_cigar = false,
     threads = 8,
-    collect_stats = true
+    collect_stats = true,
+    gpu = false,
+    gpu_strict = false
 ))]
 fn scan_sequences(
     py: Python<'_>,
@@ -121,7 +126,9 @@ fn scan_sequences(
     skip_cigar: bool,
     threads: usize,
     collect_stats: bool,
-) -> (Vec<PyScanHit>, PyScanStats) {
+    gpu: bool,
+    gpu_strict: bool,
+) -> PyResult<(Vec<PyScanHit>, PyScanStats)> {
     let cfg = scan::ScanConfig {
         ksizes,
         max_period,
@@ -143,9 +150,13 @@ fn scan_sequences(
         skip_cigar,
         threads,
         collect_stats,
+        gpu,
+        gpu_strict,
     };
 
-    let (hits, stats) = py.allow_threads(move || scan::scan_sequences_rs(&sequences, &cfg));
+    let (hits, stats) = py
+        .allow_threads(move || scan::scan_sequences_rs_checked(&sequences, &cfg))
+        .map_err(PyRuntimeError::new_err)?;
     let py_hits = hits
         .into_iter()
         .map(|h| PyScanHit {
@@ -170,7 +181,7 @@ fn scan_sequences(
         n_polished_trs: stats.n_polished_trs,
         smoothness_histograms: stats.smoothness_histograms,
     };
-    (py_hits, py_stats)
+    Ok((py_hits, py_stats))
 }
 
 #[pyclass(get_all)]
@@ -240,12 +251,27 @@ fn phase_difference(a: &str, b: &str) -> usize {
 }
 
 #[pyfunction]
-#[pyo3(signature = (motifs, threads = 1))]
+fn cuda_info() -> HashMap<String, String> {
+    match cuda::cuda_info() {
+        Ok(info) => info.to_map(),
+        Err(err) => {
+            let mut m = HashMap::new();
+            m.insert("available".to_string(), "false".to_string());
+            m.insert("error".to_string(), err);
+            m
+        }
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (motifs, threads = 1, gpu = false, gpu_strict = false))]
 fn compute_motif_distances(
     py: Python<'_>,
     motifs: Vec<(String, f64)>,
     threads: usize,
-) -> Vec<PyAnnoDist> {
+    gpu: bool,
+    gpu_strict: bool,
+) -> PyResult<Vec<PyAnnoDist>> {
     let inputs: Vec<anno::AnnoMotif> = motifs
         .into_iter()
         .enumerate()
@@ -256,8 +282,19 @@ fn compute_motif_distances(
             label: "UNKNOWN".to_string(),
         })
         .collect();
-    let dists = py.allow_threads(move || anno::compute_motif_distances_rs(&inputs, threads));
-    dists
+    let backend = if gpu {
+        match cuda::try_get_backend(gpu_strict) {
+            Ok(b) => Some(b),
+            Err(e) if gpu_strict => return Err(PyRuntimeError::new_err(e)),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let dists = py.allow_threads(move || {
+        anno::compute_motif_distances_rs_with_gpu(&inputs, threads, backend.as_deref())
+    });
+    Ok(dists
         .into_iter()
         .map(|d| PyAnnoDist {
             target: d.target,
@@ -265,7 +302,7 @@ fn compute_motif_distances(
             distance: d.distance,
             is_rc: d.is_rc,
         })
-        .collect()
+        .collect())
 }
 
 #[pyfunction]
@@ -291,7 +328,9 @@ fn compute_motif_distances(
     mismatch_penalty = 4,
     gap_open_penalty = 7,
     gap_extend_penalty = 4,
-    threads = 1
+    threads = 1,
+    gpu = false,
+    gpu_strict = false
 ))]
 fn anno_sequences(
     py: Python<'_>,
@@ -316,7 +355,9 @@ fn anno_sequences(
     gap_open_penalty: i32,
     gap_extend_penalty: i32,
     threads: usize,
-) -> PyAnnoResult {
+    gpu: bool,
+    gpu_strict: bool,
+) -> PyResult<PyAnnoResult> {
     let cfg = anno::AnnoConfig {
         ksize,
         motifnum,
@@ -341,10 +382,14 @@ fn anno_sequences(
             homopolymer_min_scale: 0.5,
         },
         threads,
+        gpu,
+        gpu_strict,
     };
 
-    let res = py.allow_threads(move || anno::anno_sequences_rs(&sequences, &ref_motifs, &cfg));
-    PyAnnoResult {
+    let res = py
+        .allow_threads(move || anno::anno_sequences_rs_checked(&sequences, &ref_motifs, &cfg))
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(PyAnnoResult {
         motifs: res
             .motifs
             .into_iter()
@@ -396,7 +441,7 @@ fn anno_sequences(
             })
             .collect(),
         auto_ksize: res.auto_ksize,
-    }
+    })
 }
 
 #[pymodule]
@@ -414,6 +459,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cyclic_edit_distance, m)?)?;
     m.add_function(wrap_pyfunction!(phase_difference, m)?)?;
     m.add_function(wrap_pyfunction!(compute_motif_distances, m)?)?;
+    m.add_function(wrap_pyfunction!(cuda_info, m)?)?;
     m.add_class::<PyScanHit>()?;
     m.add_class::<PyScanStats>()?;
     m.add_class::<PyAnnoMotif>()?;

@@ -528,6 +528,8 @@ def run_anno(cfg: dict[str, Any]) -> None:
             gap_open_penalty=GAP_OPEN_PENALTY,
             gap_extend_penalty=GAP_EXTEND_PENALTY,
             threads=THREADS,
+            gpu=bool(cfg.get("gpu", False)),
+            gpu_strict=bool(cfg.get("gpu_strict", False)),
         )
 
         motif_df = pl.DataFrame(

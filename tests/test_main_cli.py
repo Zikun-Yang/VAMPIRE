@@ -20,9 +20,11 @@ SRC = ROOT / "src"
 DATA_DIR = Path(__file__).parent / "anno" / "data"
 
 
-def _run_cli(argv, cwd):
+def _run_cli(argv, cwd, extra_env=None):
     env = dict(os.environ)
     env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [sys.executable, "-m", "vampire.main", *argv],
         cwd=str(cwd),
@@ -170,8 +172,8 @@ class TestDefaultJobDir:
         assert (job_dir / "log.log").exists()
 
 
-class TestGpuPlaceholder:
-    def test_anno_accepts_gpu_and_warns(self, tmp_path):
+class TestGpuCli:
+    def test_anno_accepts_gpu_and_logs(self, tmp_path):
         input_fa = DATA_DIR / "002-5bp_perfect.fa"
         prefix = tmp_path / "anno_gpu"
         proc = _run_cli(
@@ -193,4 +195,51 @@ class TestGpuPlaceholder:
         )
         assert proc.returncode == 0, proc.stderr
         log = (tmp_path / "job" / "log.log").read_text()
-        assert "GPU kernels are not enabled" in log
+        assert "CUDA GPU active" in log or "falling back to CPU" in log
+
+    def test_anno_gpu_missing_lib_falls_back_cleanly(self, tmp_path):
+        input_fa = DATA_DIR / "002-5bp_perfect.fa"
+        prefix = tmp_path / "anno_gpu_fb"
+        proc = _run_cli(
+            [
+                "anno",
+                "-k",
+                "5",
+                "--gpu",
+                "--skip-report",
+                "--skip-h5ad",
+                "--debug",
+                "-j",
+                str(tmp_path / "job_fb"),
+                str(input_fa),
+                str(prefix),
+            ],
+            tmp_path,
+            extra_env={"VAMPIRE_CUDA_LIB": "/nonexistent/libcuda.so.1"},
+        )
+        assert proc.returncode == 0, proc.stderr
+        log = (tmp_path / "job_fb" / "log.log").read_text()
+        assert "falling back to CPU" in log
+
+    def test_anno_gpu_strict_fails_when_cuda_missing(self, tmp_path):
+        input_fa = DATA_DIR / "002-5bp_perfect.fa"
+        prefix = tmp_path / "anno_gpu_strict"
+        proc = _run_cli(
+            [
+                "anno",
+                "-k",
+                "5",
+                "--gpu",
+                "--gpu-strict",
+                "--skip-report",
+                "--skip-h5ad",
+                "-j",
+                str(tmp_path / "job_strict"),
+                str(input_fa),
+                str(prefix),
+            ],
+            tmp_path,
+            extra_env={"VAMPIRE_CUDA_LIB": "/nonexistent/libcuda.so.1"},
+        )
+        assert proc.returncode != 0
+        assert "--gpu-strict" in proc.stderr

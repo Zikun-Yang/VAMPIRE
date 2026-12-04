@@ -1183,6 +1183,8 @@ pub fn discover_motifs_track_b(
         skip_cigar: false,
         threads: cfg.threads.max(1),
         collect_stats: false,
+        gpu: false,
+        gpu_strict: false,
     };
     // For short loci (<100 bp, e.g. 001/004/005), smaller rolling window improves sensitivity
     if max_len < 200 {

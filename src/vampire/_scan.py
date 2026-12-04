@@ -305,6 +305,8 @@ def run_scan(cfg: dict[str, Any]) -> None:
                     skip_cigar=bool(cfg["skip_cigar"]),
                     threads=int(cfg["threads"]),
                     collect_stats=collect_stats,
+                    gpu=bool(cfg.get("gpu", False)),
+                    gpu_strict=bool(cfg.get("gpu_strict", False)),
                 )
 
                 total_raw_trs += stats.n_raw_trs
