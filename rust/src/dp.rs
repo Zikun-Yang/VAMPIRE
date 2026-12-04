@@ -3,7 +3,7 @@
 
 use crate::seq::is_periodic_seq;
 
-const NEG_INF: i32 = -1_000_000_000;
+pub(crate) const NEG_INF: i32 = -1_000_000_000;
 const BAND_WARMUP_ROWS: usize = 24;
 const MAX_UNBANDED_LOCK_ROWS: usize = 160;
 
@@ -82,7 +82,7 @@ pub struct AlignmentResult {
 /// Compute homopolymer-scaled `(gap_open, gap_extend)` for a single sequence position
 /// given the homopolymer `run_len` ending at that position.
 #[inline]
-fn scaled_gap_at(run_len: i32, params: &ScoringParams) -> (i32, i32) {
+pub(crate) fn scaled_gap_at(run_len: i32, params: &ScoringParams) -> (i32, i32) {
     let raw_scale = 1.0_f32 / (1.0_f32 + params.homopolymer_alpha * ((run_len - 1) as f32));
     let scale = raw_scale.max(params.homopolymer_min_scale);
     (
@@ -93,7 +93,7 @@ fn scaled_gap_at(run_len: i32, params: &ScoringParams) -> (i32, i32) {
 
 /// Precompute homopolymer run-length scaled gap penalties per sequence position.
 #[inline]
-fn compute_scaled_gaps(seq: &[i8], params: &ScoringParams) -> (Vec<i32>, Vec<i32>) {
+pub(crate) fn compute_scaled_gaps(seq: &[i8], params: &ScoringParams) -> (Vec<i32>, Vec<i32>) {
     let n = seq.len();
     let mut go = Vec::with_capacity(n);
     let mut ge = Vec::with_capacity(n);
@@ -115,7 +115,7 @@ fn compute_scaled_gaps(seq: &[i8], params: &ScoringParams) -> (Vec<i32>, Vec<i32
 }
 
 #[inline]
-fn base_score(si: i8, mj: i8, params: &ScoringParams) -> i32 {
+pub(crate) fn base_score(si: i8, mj: i8, params: &ScoringParams) -> i32 {
     // 'N' or invalid bases (< 0) never earn a match bonus.
     if si >= 0 && mj >= 0 && si == mj {
         params.match_score

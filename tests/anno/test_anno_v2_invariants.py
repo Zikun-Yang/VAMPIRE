@@ -272,10 +272,6 @@ def test_zero_mutation_inversion_l67(tmp_path) -> None:
         assert coverage(run.rows, *interval, strand_is("+")) >= 0.8, label
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="WP5 target: a 2-copy inverted block inside a forward array is not annotated on the minus strand",
-)
 def test_short_inversion_is_detected(tmp_path) -> None:
     """1-3 inverted copies flanked by forward copies must still yield minus-strand calls."""
     unit = "AACCGGTTAC"  # 10 bp
@@ -301,13 +297,6 @@ def test_short_inversion_is_detected(tmp_path) -> None:
 # ===========================================================================
 # Zero background: non-TR DNA must stay unannotated
 # ===========================================================================
-@pytest.mark.xfail(
-    strict=False,
-    reason=(
-        "WP5 target: 0-error hard delete removed, so random flanks and "
-        "inserts are force-annotated instead of motif='.'"
-    ),
-)
 def test_zero_background_does_not_pass_through_non_repetitive_dna(tmp_path) -> None:
     """Flanking DNA and a TE insertion must keep ``motif='.'``.
 
@@ -343,10 +332,6 @@ def test_zero_background_does_not_pass_through_non_repetitive_dna(tmp_path) -> N
 # ===========================================================================
 # Period fidelity and bounded runtime on a long divergent motif
 # ===========================================================================
-@pytest.mark.xfail(
-    strict=False,
-    reason="WP4/WP5 target: L=300 mr=15% cn=30 breaks the graph / picks a 24 bp period instead of 300",
-)
 def test_high_divergence_long_motif_period_and_runtime(tmp_path) -> None:
     """L=300, 15% mutations, 30 copies: period within +-15% of 300, in under 15 s.
 

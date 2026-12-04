@@ -133,8 +133,11 @@ def make_stats(params: dict) -> dict:
         case "anno":
             import anndata as ad
             vp.anno.pl.set_default_plotstyle()
+            in_mem = params.get("_adata")
             h5ad_path = Path(f"{params['prefix']}.h5ad")
-            if h5ad_path.exists():
+            if in_mem is not None:
+                adata = in_mem
+            elif h5ad_path.exists():
                 adata = ad.read_h5ad(h5ad_path)
             else:
                 # `anno --skip-h5ad` (without `--skip-report`) must still produce

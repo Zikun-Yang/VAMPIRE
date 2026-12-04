@@ -46,3 +46,74 @@ def scan_sequences(
     threads: int = 8,
     collect_stats: bool = True,
 ) -> tuple[list[PyScanHit], PyScanStats]: ...
+
+class PyAnnoMotif:
+    id: int
+    motif: str
+    copy_number: float
+    label: str
+
+class PyAnnoDist:
+    target: int
+    query: int
+    distance: int
+    is_rc: bool
+
+class PyAnnoRow:
+    chrom: str
+    length: int
+    start: int
+    end: int
+    motif: str
+    orientation: str
+    sequence: str
+    score: int
+    cigar: str
+
+class PyAnnoConciseRow:
+    chrom: str
+    length: int
+    start: int
+    end: int
+    motif: str
+    orientation: str
+    copy_number: float
+    score: int
+    cigar: str
+
+class PyAnnoResult:
+    motifs: list[PyAnnoMotif]
+    distances: list[PyAnnoDist]
+    annotations: list[PyAnnoRow]
+    concise: list[PyAnnoConciseRow]
+    auto_ksize: int
+
+def cyclic_edit_distance(a: str, b: str) -> tuple[int, int]: ...
+def phase_difference(a: str, b: str) -> int: ...
+def compute_motif_distances(
+    motifs: list[tuple[str, float]],
+    threads: int = 1,
+) -> list[PyAnnoDist]: ...
+def anno_sequences(
+    sequences: list[tuple[str, str]],
+    ref_motifs: list[tuple[str, str]],
+    ksize: int = 9,
+    motifnum: int = 100,
+    kratio: float = 0.0,
+    kmin: int = 1,
+    lmin: int | None = None,
+    lmax: int | None = None,
+    seq_win_size: int = 5000,
+    seq_ovlp_size: int = 1000,
+    auto: bool = True,
+    no_denovo: bool = False,
+    force: bool = False,
+    reverse: bool = False,
+    annotation_min_similarity: float = 0.6,
+    finding_min_similarity: float = 0.5,
+    match_score: int = 2,
+    mismatch_penalty: int = 4,
+    gap_open_penalty: int = 7,
+    gap_extend_penalty: int = 4,
+    threads: int = 1,
+) -> PyAnnoResult: ...

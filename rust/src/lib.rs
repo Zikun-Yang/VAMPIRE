@@ -1,5 +1,7 @@
 use pyo3::prelude::*;
 
+pub mod anno;
+pub mod dbg;
 pub mod dp;
 pub mod scan;
 pub mod seed;
@@ -171,6 +173,232 @@ fn scan_sequences(
     (py_hits, py_stats)
 }
 
+#[pyclass(get_all)]
+#[derive(Clone, Debug)]
+pub struct PyAnnoMotif {
+    pub id: usize,
+    pub motif: String,
+    pub copy_number: f64,
+    pub label: String,
+}
+
+#[pyclass(get_all)]
+#[derive(Clone, Debug)]
+pub struct PyAnnoDist {
+    pub target: usize,
+    pub query: usize,
+    pub distance: usize,
+    pub is_rc: bool,
+}
+
+#[pyclass(get_all)]
+#[derive(Clone, Debug)]
+pub struct PyAnnoRow {
+    pub chrom: String,
+    pub length: usize,
+    pub start: usize,
+    pub end: usize,
+    pub motif: String,
+    pub orientation: String,
+    pub sequence: String,
+    pub score: i32,
+    pub cigar: String,
+}
+
+#[pyclass(get_all)]
+#[derive(Clone, Debug)]
+pub struct PyAnnoConciseRow {
+    pub chrom: String,
+    pub length: usize,
+    pub start: usize,
+    pub end: usize,
+    pub motif: String,
+    pub orientation: String,
+    pub copy_number: f64,
+    pub score: i32,
+    pub cigar: String,
+}
+
+#[pyclass(get_all)]
+#[derive(Clone, Debug)]
+pub struct PyAnnoResult {
+    pub motifs: Vec<PyAnnoMotif>,
+    pub distances: Vec<PyAnnoDist>,
+    pub annotations: Vec<PyAnnoRow>,
+    pub concise: Vec<PyAnnoConciseRow>,
+    pub auto_ksize: usize,
+}
+
+#[pyfunction]
+fn cyclic_edit_distance(a: &str, b: &str) -> (usize, usize) {
+    anno::cyclic_edit_distance(a, b)
+}
+
+#[pyfunction]
+fn phase_difference(a: &str, b: &str) -> usize {
+    anno::phase_difference(a, b)
+}
+
+#[pyfunction]
+#[pyo3(signature = (motifs, threads = 1))]
+fn compute_motif_distances(
+    py: Python<'_>,
+    motifs: Vec<(String, f64)>,
+    threads: usize,
+) -> Vec<PyAnnoDist> {
+    let inputs: Vec<anno::AnnoMotif> = motifs
+        .into_iter()
+        .enumerate()
+        .map(|(id, (motif, copy_number))| anno::AnnoMotif {
+            id,
+            motif,
+            copy_number,
+            label: "UNKNOWN".to_string(),
+        })
+        .collect();
+    let dists = py.allow_threads(move || anno::compute_motif_distances_rs(&inputs, threads));
+    dists
+        .into_iter()
+        .map(|d| PyAnnoDist {
+            target: d.target,
+            query: d.query,
+            distance: d.distance,
+            is_rc: d.is_rc,
+        })
+        .collect()
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    sequences,
+    ref_motifs,
+    ksize = 9,
+    motifnum = 100,
+    kratio = 0.0,
+    kmin = 1,
+    lmin = None,
+    lmax = None,
+    seq_win_size = 5000,
+    seq_ovlp_size = 1000,
+    auto = true,
+    no_denovo = false,
+    force = false,
+    reverse = false,
+    annotation_min_similarity = 0.6,
+    finding_min_similarity = 0.5,
+    match_score = 2,
+    mismatch_penalty = 4,
+    gap_open_penalty = 7,
+    gap_extend_penalty = 4,
+    threads = 1
+))]
+fn anno_sequences(
+    py: Python<'_>,
+    sequences: Vec<(String, String)>,
+    ref_motifs: Vec<(String, String)>,
+    ksize: usize,
+    motifnum: usize,
+    kratio: f64,
+    kmin: usize,
+    lmin: Option<usize>,
+    lmax: Option<usize>,
+    seq_win_size: usize,
+    seq_ovlp_size: usize,
+    auto: bool,
+    no_denovo: bool,
+    force: bool,
+    reverse: bool,
+    annotation_min_similarity: f64,
+    finding_min_similarity: f64,
+    match_score: i32,
+    mismatch_penalty: i32,
+    gap_open_penalty: i32,
+    gap_extend_penalty: i32,
+    threads: usize,
+) -> PyAnnoResult {
+    let cfg = anno::AnnoConfig {
+        ksize,
+        motifnum,
+        kratio,
+        kmin,
+        lmin,
+        lmax,
+        seq_win_size,
+        seq_ovlp_size,
+        auto,
+        no_denovo,
+        force,
+        reverse,
+        annotation_min_similarity,
+        finding_min_similarity,
+        scoring: dp::ScoringParams {
+            match_score,
+            mismatch_penalty,
+            gap_open_penalty,
+            gap_extend_penalty,
+            homopolymer_alpha: 0.5,
+            homopolymer_min_scale: 0.5,
+        },
+        threads,
+    };
+
+    let res = py.allow_threads(move || anno::anno_sequences_rs(&sequences, &ref_motifs, &cfg));
+    PyAnnoResult {
+        motifs: res
+            .motifs
+            .into_iter()
+            .map(|m| PyAnnoMotif {
+                id: m.id,
+                motif: m.motif,
+                copy_number: m.copy_number,
+                label: m.label,
+            })
+            .collect(),
+        distances: res
+            .distances
+            .into_iter()
+            .map(|d| PyAnnoDist {
+                target: d.target,
+                query: d.query,
+                distance: d.distance,
+                is_rc: d.is_rc,
+            })
+            .collect(),
+        annotations: res
+            .annotations
+            .into_iter()
+            .map(|r| PyAnnoRow {
+                chrom: r.chrom,
+                length: r.length,
+                start: r.start,
+                end: r.end,
+                motif: r.motif,
+                orientation: r.orientation,
+                sequence: r.sequence,
+                score: r.score,
+                cigar: r.cigar,
+            })
+            .collect(),
+        concise: res
+            .concise
+            .into_iter()
+            .map(|c| PyAnnoConciseRow {
+                chrom: c.chrom,
+                length: c.length,
+                start: c.start,
+                end: c.end,
+                motif: c.motif,
+                orientation: c.orientation,
+                copy_number: c.copy_number,
+                score: c.score,
+                cigar: c.cigar,
+            })
+            .collect(),
+        auto_ksize: res.auto_ksize,
+    }
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(core_version, m)?)?;
@@ -182,7 +410,16 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(is_periodic_seq, m)?)?;
     m.add_function(wrap_pyfunction!(compressed_distance_array, m)?)?;
     m.add_function(wrap_pyfunction!(scan_sequences, m)?)?;
+    m.add_function(wrap_pyfunction!(anno_sequences, m)?)?;
+    m.add_function(wrap_pyfunction!(cyclic_edit_distance, m)?)?;
+    m.add_function(wrap_pyfunction!(phase_difference, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_motif_distances, m)?)?;
     m.add_class::<PyScanHit>()?;
     m.add_class::<PyScanStats>()?;
+    m.add_class::<PyAnnoMotif>()?;
+    m.add_class::<PyAnnoDist>()?;
+    m.add_class::<PyAnnoRow>()?;
+    m.add_class::<PyAnnoConciseRow>()?;
+    m.add_class::<PyAnnoResult>()?;
     Ok(())
 }
