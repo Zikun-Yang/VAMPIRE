@@ -396,10 +396,6 @@ def test_multi_window_stitching_is_seamless(tmp_path) -> None:
 # ===========================================================================
 # Output switches
 # ===========================================================================
-@pytest.mark.xfail(
-    strict=False,
-    reason="WP1/WP5 target: --skip-h5ad without --skip-report raises FileNotFoundError on the missing .h5ad",
-)
 def test_skip_h5ad_without_skip_report(tmp_path) -> None:
     """``--skip-h5ad`` alone must exit cleanly and still write the text outputs."""
     seq = random_dna(100, seed=20) + tandem("ATTGG", 40) + random_dna(100, seed=21)

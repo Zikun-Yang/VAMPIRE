@@ -45,9 +45,13 @@ def get_representative_motifs(df: pl.DataFrame) -> pl.DataFrame:
     Output:
         df: pl.DataFrame
     """
-   
-    df = df.with_columns(pl.col("motif").map_elements(canonicalize_motif, return_dtype=pl.Utf8).alias("canonical_motif"))
-    return df
+    if df.height == 0:
+        return df.with_columns(pl.lit("", dtype=pl.Utf8).alias("canonical_motif"))
+    unique_motifs = df["motif"].unique().to_list()
+    mapping = {m: canonicalize_motif(m) for m in unique_motifs if m is not None}
+    return df.with_columns(
+        pl.col("motif").replace_strict(mapping, default="", return_dtype=pl.Utf8).alias("canonical_motif")
+    )
 
 def make_fasta_metainfo(fasta_filepath: str) -> dict:
     """

@@ -317,12 +317,8 @@ def test_min_copy_filter_is_applied(perfect_str: ScanRun, tmp_path) -> None:
 # ===========================================================================
 # Section B - v2 targets (violated by v0.4.3, xfail until WP2/WP3)
 # ===========================================================================
-@pytest.mark.xfail(
-    strict=False,
-    reason="WP2 target: 'N' bases are silently rewritten to 'T' by the array<->string LUT",
-)
 def test_n_bases_are_preserved(tmp_path) -> None:
-    """``'N'`` in the input must survive into the reported sequence/motif."""
+    """``'N'`` in the input must survive verbatim in the reported sequence (never become ``'T'``)."""
     array = tandem("ATTGG", 40)
     n_offset = 100 + 20  # 0-based position of the injected N inside the array
     seq = random_dna(100, seed=7) + array[:20] + "N" + array[21:] + random_dna(100, seed=8)
@@ -332,19 +328,18 @@ def test_n_bases_are_preserved(tmp_path) -> None:
     n_pos = n_offset + 1  # 1-based
     rows = overlapping(run.rows, n_pos, n_pos)
     assert rows, f"the array containing an 'N' at {n_pos} was not called at all"
-    assert any("N" in row["sequence"] for row in rows), (
-        "no reported sequence keeps the input 'N' (N was rewritten, e.g. to 'T'): "
+    assert any(
+        row["sequence"][n_pos - int(row["start"])] == "N" for row in rows
+    ), (
+        "input 'N' at 1-based position "
+        f"{n_pos} did not survive verbatim (e.g. rewritten to 'T'): "
         f"{[row['sequence'][:30] for row in rows]}"
     )
-    assert any("N" in row["motif"] for row in rows), (
-        f"no reported motif keeps the input 'N': {[row['motif'] for row in rows]}"
+    assert any(is_rotation(row["motif"], "ATTGG") for row in rows), (
+        f"expected clean consensus rotation of 'ATTGG', got {[row['motif'] for row in rows]}"
     )
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="WP2 target: a window with zero candidate regions raises FileNotFoundError on the missing final_results.tsv",
-)
 def test_zero_tr_input_is_safe(tmp_path) -> None:
     """A sequence without any TR must produce an empty, header-only table - no crash.
 
@@ -373,10 +368,6 @@ def test_zero_tr_input_is_safe(tmp_path) -> None:
     )
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="WP2 target: --format brief crashes the HTML report (ColumnNotFoundError: entropy)",
-)
 def test_brief_format_supports_report_generation(tmp_path) -> None:
     """Every output format must be able to produce the HTML report."""
     seq = random_dna(100, seed=5) + tandem("ATTGG", 20) + random_dna(100, seed=6)
@@ -388,10 +379,6 @@ def test_brief_format_supports_report_generation(tmp_path) -> None:
     assert Path(f"{run.prefix}.web_summary.html").exists()
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="WP2 target: --format bed emits blockSizes=end-start and itemRgb='.', i.e. invalid BED12",
-)
 def test_bed12_output_is_valid(tmp_path) -> None:
     """``--format bed`` must be valid BED12 in a ``.bed`` file."""
     seq = random_dna(100, seed=10) + tandem("ATTGG", 20) + random_dna(100, seed=11)
@@ -449,10 +436,6 @@ def test_skip_cigar_keeps_other_fields(tmp_path) -> None:
     assert max(float(r["copyNumber"]) for r in rows) >= 35
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="WP3 target: --secondary is inert - no sub-optimal harmonic annotation is ever emitted",
-)
 def test_secondary_annotation_is_reported(tmp_path) -> None:
     """A near-dimer repeat must also report its period-5 (secondary) reading.
 
@@ -479,13 +462,6 @@ def test_secondary_annotation_is_reported(tmp_path) -> None:
         )
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason=(
-        "WP2 target: scoring parameters do not reach the DP/score "
-        "(reported score unchanged for --mismatch-penalty 2 vs 9)"
-    ),
-)
 def test_scoring_parameters_change_the_score(tmp_path) -> None:
     """``--mismatch-penalty`` must change the reported score of the same input."""
     seq = random_dna(100, seed=17) + tandem("ATTGG", 40, 0.12, seed=18) + random_dna(100, seed=19)
@@ -528,10 +504,6 @@ def test_low_copy_short_tr_is_recalled(tmp_path) -> None:
         )
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="WP3 target: P=60 cn=1.8 mr=5% is only partially recalled (69% coverage; the array start is truncated)",
-)
 def test_low_copy_medium_tr_is_recalled(tmp_path) -> None:
     """P=60, cn=1.8, 5% mutations, random flanks: must be recalled (coverage >= 0.7)."""
     unit = random_dna(60, seed=88)  # non-periodic: 60 bp minimal period
@@ -550,10 +522,6 @@ def test_low_copy_medium_tr_is_recalled(tmp_path) -> None:
         )
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="WP3 target: P=200 cn=20 mr=15% is truncated to a few percent of the locus (0.5% length truncation)",
-)
 def test_high_divergence_long_motif_p200(tmp_path) -> None:
     """P=200, cn=20, 15% mutations: locus coverage >= 0.8."""
     unit = random_dna(200, seed=25)
@@ -567,10 +535,6 @@ def test_high_divergence_long_motif_p200(tmp_path) -> None:
     )
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="WP3 target: P=600 cn=15 mr=15% is truncated to a few percent of the locus",
-)
 def test_high_divergence_long_motif_p600(tmp_path) -> None:
     """P=600, cn=15, 15% mutations: locus coverage >= 0.8."""
     unit = random_dna(600, seed=29)
@@ -584,13 +548,6 @@ def test_high_divergence_long_motif_p600(tmp_path) -> None:
     )
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason=(
-        "WP3 target: X-drop absent - two TR blocks are merged across a "
-        "400 bp random insert (nested TE pass-through)"
-    ),
-)
 def test_nested_element_is_not_passed_through(tmp_path) -> None:
     """Two 2 kb arrays separated by 400 bp of random DNA must not merge into one call."""
     seq = tandem("ATTGG", 400) + random_dna(400, seed=33) + tandem("ATTGG", 400)

@@ -3,6 +3,53 @@
 //! and indel-tolerant region chaining.
 
 use crate::seq::compress_homopolymers;
+use std::cell::RefCell;
+
+struct ScratchLut {
+    prev_pos: Vec<i32>,
+    tags: Vec<u64>,
+    epochs: Vec<u32>,
+    cur_epoch: u32,
+}
+
+impl ScratchLut {
+    fn new() -> Self {
+        Self {
+            prev_pos: Vec::new(),
+            tags: Vec::new(),
+            epochs: Vec::new(),
+            cur_epoch: 0,
+        }
+    }
+
+    #[inline]
+    fn prepare_direct(&mut self, table_size: usize) -> u32 {
+        if self.epochs.len() < table_size {
+            self.prev_pos.resize(table_size, -1);
+            self.epochs.resize(table_size, 0);
+            self.epochs.fill(0);
+            self.cur_epoch = 1;
+        } else if self.cur_epoch == u32::MAX {
+            self.epochs.fill(0);
+            self.cur_epoch = 1;
+        } else {
+            self.cur_epoch += 1;
+        }
+        self.cur_epoch
+    }
+
+    #[inline]
+    fn prepare_tagged(&mut self, table_size: usize) -> u32 {
+        if self.tags.len() < table_size {
+            self.tags.resize(table_size, u64::MAX);
+        }
+        self.prepare_direct(table_size)
+    }
+}
+
+thread_local! {
+    static LUT_SCRATCH: RefCell<ScratchLut> = RefCell::new(ScratchLut::new());
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawRegion {
@@ -49,6 +96,7 @@ pub fn largest_confident_period_compressed(k: usize, alpha: f64) -> usize {
 
 /// Compute contiguous k-mer recurrence distance array (`0` = missing or contains 'N'/`-1`).
 /// Length of returned Vec equals `encoded.len().saturating_sub(k - 1)`.
+/// Uses thread-local generation-stamped LUTs for zero-allocation / zero-memset calls.
 pub fn calculate_recurrence_distance(encoded: &[i8], k: usize, max_dist: usize) -> Vec<i32> {
     let n = encoded.len();
     if k == 0 || k > 31 || n < k || max_dist == 0 {
@@ -57,102 +105,108 @@ pub fn calculate_recurrence_distance(encoded: &[i8], k: usize, max_dist: usize) 
     let n_pos = n - k + 1;
     let mut distances = vec![0i32; n_pos];
 
-    if k <= 10 {
-        // Direct collision-free LUT (4^10 = 1M entries -> 4 MB; 4^7 = 16K -> 64 KB L2!).
-        let table_size = 1usize << (2 * k);
-        let mask = (table_size - 1) as u64;
-        let mut prev_pos = vec![-1i32; table_size];
+    LUT_SCRATCH.with(|cell| {
+        let mut lut = cell.borrow_mut();
+        if k <= 8 || (k <= 10 && n_pos >= (1usize << (2 * k - 2))) {
+            let table_size = 1usize << (2 * k);
+            let mask = (table_size - 1) as u64;
+            let epoch = lut.prepare_direct(table_size);
 
-        let mut code: u64 = 0;
-        let mut n_count: usize = 0;
-        for &b in &encoded[..k] {
-            if b < 0 || b > 3 {
-                n_count += 1;
-                code <<= 2;
-            } else {
-                code = (code << 2) | (b as u64);
-            }
-        }
-        code &= mask;
-
-        for i in 0..n_pos {
-            if n_count == 0 {
-                let idx = code as usize;
-                let prev = prev_pos[idx];
-                if prev >= 0 {
-                    let dist = i - (prev as usize);
-                    if dist <= max_dist {
-                        distances[i] = dist as i32;
-                    }
-                }
-                prev_pos[idx] = i as i32;
-            }
-            if i + k < n {
-                let old_b = encoded[i];
-                let new_b = encoded[i + k];
-                if old_b < 0 || old_b > 3 {
-                    n_count -= 1;
-                }
-                if new_b < 0 || new_b > 3 {
+            let mut code: u64 = 0;
+            let mut n_count: usize = 0;
+            for &b in &encoded[..k] {
+                if b < 0 || b > 3 {
                     n_count += 1;
+                    code <<= 2;
+                } else {
+                    code = (code << 2) | (b as u64);
                 }
-                let nb = if (0..=3).contains(&new_b) { new_b as u64 } else { 0 };
-                code = ((code << 2) | nb) & mask;
             }
-        }
-    } else {
-        // Open-addressing / 1-slot tagged hash table matching original _scan.py layout.
-        let table_size = 1usize << 20;
-        let mask = (table_size - 1) as u64;
-        let bit_mask: u64 = if k == 31 {
-            (1u64 << 62) - 1
-        } else {
-            (1u64 << (2 * k)) - 1
-        };
-        let mut prev_pos = vec![-1i32; table_size];
-        let mut tags = vec![u64::MAX; table_size];
+            code &= mask;
 
-        let mut code: u64 = 0;
-        let mut n_count: usize = 0;
-        for &b in &encoded[..k] {
-            if b < 0 || b > 3 {
-                n_count += 1;
-                code <<= 2;
-            } else {
-                code = (code << 2) | (b as u64);
-            }
-        }
-        code &= bit_mask;
-
-        for i in 0..n_pos {
-            if n_count == 0 {
-                let h = ((code ^ (code >> 16) ^ (code >> 31)) & mask) as usize;
-                if tags[h] == code {
-                    let prev = prev_pos[h];
-                    if prev >= 0 {
-                        let dist = i - (prev as usize);
-                        if dist <= max_dist {
-                            distances[i] = dist as i32;
+            for i in 0..n_pos {
+                if n_count == 0 {
+                    let idx = code as usize;
+                    if lut.epochs[idx] == epoch {
+                        let prev = lut.prev_pos[idx];
+                        if prev >= 0 {
+                            let dist = i - (prev as usize);
+                            if dist <= max_dist {
+                                distances[i] = dist as i32;
+                            }
                         }
+                    } else {
+                        lut.epochs[idx] = epoch;
                     }
+                    lut.prev_pos[idx] = i as i32;
                 }
-                tags[h] = code;
-                prev_pos[h] = i as i32;
+                if i + k < n {
+                    let old_b = encoded[i];
+                    let new_b = encoded[i + k];
+                    if old_b < 0 || old_b > 3 {
+                        n_count -= 1;
+                    }
+                    if new_b < 0 || new_b > 3 {
+                        n_count += 1;
+                    }
+                    let nb = if (0..=3).contains(&new_b) { new_b as u64 } else { 0 };
+                    code = ((code << 2) | nb) & mask;
+                }
             }
-            if i + k < n {
-                let old_b = encoded[i];
-                let new_b = encoded[i + k];
-                if old_b < 0 || old_b > 3 {
-                    n_count -= 1;
-                }
-                if new_b < 0 || new_b > 3 {
+        } else {
+            let table_size = (n_pos.saturating_mul(4)).next_power_of_two().clamp(1024, 1 << 20);
+            let mask = (table_size - 1) as u64;
+            let bit_mask: u64 = if k == 31 {
+                (1u64 << 62) - 1
+            } else {
+                (1u64 << (2 * k)) - 1
+            };
+            let epoch = lut.prepare_tagged(table_size);
+
+            let mut code: u64 = 0;
+            let mut n_count: usize = 0;
+            for &b in &encoded[..k] {
+                if b < 0 || b > 3 {
                     n_count += 1;
+                    code <<= 2;
+                } else {
+                    code = (code << 2) | (b as u64);
                 }
-                let nb = if (0..=3).contains(&new_b) { new_b as u64 } else { 0 };
-                code = ((code << 2) | nb) & bit_mask;
+            }
+            code &= bit_mask;
+
+            for i in 0..n_pos {
+                if n_count == 0 {
+                    let h = ((code ^ (code >> 16) ^ (code >> 31)) & mask) as usize;
+                    if lut.epochs[h] == epoch && lut.tags[h] == code {
+                        let prev = lut.prev_pos[h];
+                        if prev >= 0 {
+                            let dist = i - (prev as usize);
+                            if dist <= max_dist {
+                                distances[i] = dist as i32;
+                            }
+                        }
+                    } else {
+                        lut.epochs[h] = epoch;
+                    }
+                    lut.tags[h] = code;
+                    lut.prev_pos[h] = i as i32;
+                }
+                if i + k < n {
+                    let old_b = encoded[i];
+                    let new_b = encoded[i + k];
+                    if old_b < 0 || old_b > 3 {
+                        n_count -= 1;
+                    }
+                    if new_b < 0 || new_b > 3 {
+                        n_count += 1;
+                    }
+                    let nb = if (0..=3).contains(&new_b) { new_b as u64 } else { 0 };
+                    code = ((code << 2) | nb) & bit_mask;
+                }
             }
         }
-    }
+    });
 
     distances
 }
@@ -173,31 +227,71 @@ pub fn calculate_gapped_recurrence_distance(
     let n_pos = n - span + 1;
     let mut distances = vec![0i32; n_pos];
 
-    let table_size = 1usize << (2 * weight);
-    let mut prev_pos = vec![-1i32; table_size];
-
-    for i in 0..n_pos {
-        let mut code: usize = 0;
-        let mut valid = true;
-        for &off in care_offsets {
-            let b = encoded[i + off];
-            if b < 0 || b > 3 {
-                valid = false;
-                break;
-            }
-            code = (code << 2) | (b as usize);
-        }
-        if valid {
-            let prev = prev_pos[code];
-            if prev >= 0 {
-                let dist = i - (prev as usize);
-                if dist <= max_dist {
-                    distances[i] = dist as i32;
+    LUT_SCRATCH.with(|cell| {
+        let mut lut = cell.borrow_mut();
+        if weight <= 8 || n_pos >= (1usize << (2 * weight - 2)) {
+            let table_size = 1usize << (2 * weight);
+            let epoch = lut.prepare_direct(table_size);
+            for i in 0..n_pos {
+                let mut code: usize = 0;
+                let mut valid = true;
+                for &off in care_offsets {
+                    let b = encoded[i + off];
+                    if b < 0 || b > 3 {
+                        valid = false;
+                        break;
+                    }
+                    code = (code << 2) | (b as usize);
+                }
+                if valid {
+                    if lut.epochs[code] == epoch {
+                        let prev = lut.prev_pos[code];
+                        if prev >= 0 {
+                            let dist = i - (prev as usize);
+                            if dist <= max_dist {
+                                distances[i] = dist as i32;
+                            }
+                        }
+                    } else {
+                        lut.epochs[code] = epoch;
+                    }
+                    lut.prev_pos[code] = i as i32;
                 }
             }
-            prev_pos[code] = i as i32;
+        } else {
+            let table_size = (n_pos.saturating_mul(4)).next_power_of_two().clamp(1024, 1 << 20);
+            let mask = (table_size - 1) as u64;
+            let epoch = lut.prepare_tagged(table_size);
+            for i in 0..n_pos {
+                let mut code: u64 = 0;
+                let mut valid = true;
+                for &off in care_offsets {
+                    let b = encoded[i + off];
+                    if b < 0 || b > 3 {
+                        valid = false;
+                        break;
+                    }
+                    code = (code << 2) | (b as u64);
+                }
+                if valid {
+                    let h = ((code ^ (code >> 7)) & mask) as usize;
+                    if lut.epochs[h] == epoch && lut.tags[h] == code {
+                        let prev = lut.prev_pos[h];
+                        if prev >= 0 {
+                            let dist = i - (prev as usize);
+                            if dist <= max_dist {
+                                distances[i] = dist as i32;
+                            }
+                        }
+                    } else {
+                        lut.epochs[h] = epoch;
+                    }
+                    lut.tags[h] = code;
+                    lut.prev_pos[h] = i as i32;
+                }
+            }
         }
-    }
+    });
 
     distances
 }
@@ -205,7 +299,7 @@ pub fn calculate_gapped_recurrence_distance(
 /// Evaluate VAMPIRE harmonic-folded smoothness on a slice of positive distances.
 /// Tests candidate fundamental periods `p_cand = d / c` (`c in 1..=4`) derived
 /// from the window's distances, folds harmonics within `tol = max(2.0, 0.05 * p_cand)`,
-/// and returns `(smoothness_0_100, best_fundamental_period, best_inliers)`.
+/// and returns `(smoothness_0_100, best_fundamental_period, best_inliers, first_inlier_idx, last_inlier_idx)`.
 #[inline]
 fn eval_harmonic_window(
     dists: &[i32],
@@ -213,18 +307,28 @@ fn eval_harmonic_window(
     alpha: f64,
     min_inliers: usize,
     scratch: &mut Vec<f64>,
-) -> (i32, usize, usize) {
+) -> (i32, usize, usize, usize, usize) {
     let k_hits = dists.len();
     if k_hits == 0 {
-        return (0, 0, 0);
+        return (0, 0, 0, 0, 0);
     }
 
     let mut best_inliers = 0usize;
     let mut best_has_c1 = false;
     let mut best_p = 0.0_f64;
     let mut best_smooth = 0i32;
+    let mut best_lo = 0usize;
+    let mut best_hi = 0usize;
 
-    for &d_raw in dists {
+    // By the pigeonhole principle, if at most 1 outlier is allowed in `k_hits`
+    // (`min_inliers + 1 >= k_hits`), at least one of `dists[0..2]` must be an inlier.
+    let gen_slice = if min_inliers + 1 >= k_hits && k_hits > 2 {
+        &dists[..2]
+    } else {
+        dists
+    };
+
+    for &d_raw in gen_slice {
         let d = d_raw as f64;
         for c in 1..=4 {
             let p_cand = d / (c as f64);
@@ -234,7 +338,9 @@ fn eval_harmonic_window(
             let tol = (0.05 * p_cand).max(2.0);
             scratch.clear();
             let mut c1_hits = 0usize;
-            for &x_raw in dists {
+            let mut cand_lo = usize::MAX;
+            let mut cand_hi = 0usize;
+            for (wi, &x_raw) in dists.iter().enumerate() {
                 let x = x_raw as f64;
                 let mut best_folded = None;
                 let mut min_err = f64::MAX;
@@ -250,6 +356,10 @@ fn eval_harmonic_window(
                 }
                 if let Some(xf) = best_folded {
                     scratch.push(xf);
+                    if cand_lo == usize::MAX {
+                        cand_lo = wi;
+                    }
+                    cand_hi = wi;
                     if best_m == 1 {
                         c1_hits += 1;
                     }
@@ -315,11 +425,19 @@ fn eval_harmonic_window(
                 best_has_c1 = has_c1;
                 best_smooth = smooth;
                 best_p = p_cand;
+                best_lo = cand_lo;
+                best_hi = cand_hi;
             }
         }
     }
 
-    (best_smooth, best_p.round() as usize, best_inliers)
+    (
+        best_smooth,
+        best_p.round() as usize,
+        best_inliers,
+        best_lo,
+        best_hi,
+    )
 }
 
 /// Call and chain smooth harmonic regions from a distance array `dist`.
@@ -353,21 +471,62 @@ pub fn call_harmonic_regions(
 
     let mut cur_active: Option<RawRegion> = None;
 
-    for idx in 0..=hits.len() - hw {
-        let first_pos = hits[idx].0;
-        let last_pos = hits[idx + hw - 1].0;
-        let span = last_pos - first_pos + 1;
+    const LN_FACT: [f64; 13] = [
+        0.0,
+        0.0,
+        0.6931471806,
+        1.7917594692,
+        3.1780538303,
+        4.7874917428,
+        6.5792512120,
+        8.5251613611,
+        10.6046029027,
+        12.8018274801,
+        15.1044125731,
+        17.5023078459,
+        19.9872144957,
+    ];
 
-        win_dists.clear();
-        for h in &hits[idx..idx + hw] {
-            win_dists.push(h.1);
+    for idx in 0..=hits.len() - hw {
+        let raw_span = hits[idx + hw - 1].0 - hits[idx].0 + 1;
+        if raw_span > 150 {
+            continue;
         }
 
-        let (smooth, period, inliers) =
-            eval_harmonic_window(&win_dists, max_period, alpha, min_inliers, &mut scratch);
+        let mut d_min = i32::MAX;
+        let mut d_max = i32::MIN;
+        win_dists.clear();
+        for h in &hits[idx..idx + hw] {
+            let d = h.1;
+            if d < d_min {
+                d_min = d;
+            }
+            if d > d_max {
+                d_max = d;
+            }
+            win_dists.push(d);
+        }
+
+        // O(1) uniform-distance fast path when all distances agree within 5% (>= 2 bp).
+        let (smooth, period, inliers, inlier_lo, inlier_hi) = if d_min > 0
+            && (d_max as usize) <= max_period
+            && ((d_max - d_min) as usize) <= ((d_min as usize) / 20).max(2)
+        {
+            let p_est = ((d_min + d_max) / 2) as usize;
+            let sm = if d_min == d_max { 100 } else { 90 };
+            (sm, p_est, hw, 0usize, hw - 1)
+        } else {
+            eval_harmonic_window(&win_dists, max_period, alpha, min_inliers, &mut scratch)
+        };
         if period == 0 || smooth <= min_smoothness {
             continue;
         }
+
+        // Trim window endpoints to actual inlier hits so a leading/trailing outlier
+        // cannot drag RawRegion bounds 50-150 bp into non-repetitive flanking DNA.
+        let first_pos = hits[idx + inlier_lo].0;
+        let last_pos = hits[idx + inlier_hi].0;
+        let span = last_pos - first_pos + 1;
 
         // Guard against sparse random hits: short periods require tight hit spans;
         // long periods allow moderate sparse spans across mutated gaps.
@@ -387,8 +546,13 @@ pub fn call_harmonic_regions(
         let band_total = max_harm * (2.0 * tol_est + 1.0);
         let q_rand = (band_total / space_size.max(1.0)).min(0.5);
         let expected_rand = (span as f64) * q_rand;
-        if (inliers as f64) < (4.0 * expected_rand) && span > hw + 2 {
-            continue;
+        if span > hw + 2 {
+            let m = inliers.saturating_sub(1).min(12);
+            let lam = expected_rand.max(1e-12);
+            let ln_p = (m as f64) * lam.ln() - LN_FACT[m];
+            if lam >= (m as f64) || ln_p > -8.5 {
+                continue;
+            }
         }
 
         match &mut cur_active {
@@ -475,19 +639,61 @@ pub fn merge_compatible_regions(mut rgns: Vec<RawRegion>) -> Vec<RawRegion> {
     merged
 }
 
-/// Run VAMPIRE v2 multi-scale + harmonic + gapped-mask candidate scan on one encoded window.
-/// Runs `compress_homopolymers` ONCE and scans both compressed and raw domains.
-pub fn scan_window_candidates(
+/// Fast O(n) homopolymer run detector for pure 1-bp repeats of length >= `min_len`.
+pub fn find_homopolymer_runs(encoded: &[i8], min_len: usize) -> Vec<RawRegion> {
+    let n = encoded.len();
+    let thresh = min_len.max(2);
+    if n < thresh {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut run_start = 0usize;
+    while run_start < n {
+        let b = encoded[run_start];
+        if !(0..=3).contains(&b) {
+            run_start += 1;
+            continue;
+        }
+        let mut run_end = run_start + 1;
+        while run_end < n && encoded[run_end] == b {
+            run_end += 1;
+        }
+        let run_len = run_end - run_start;
+        if run_len >= thresh {
+            out.push(RawRegion {
+                start: run_start,
+                end: run_end - 1,
+                ksize: 1,
+                smoothness: 100,
+                period: 1,
+                support_len: run_len,
+            });
+        }
+        run_start = run_end;
+    }
+    out
+}
+
+/// Run VAMPIRE v2 multi-scale + harmonic + gapped-mask candidate scan on one encoded window,
+/// optionally collecting per-ksize 101-bin (`0..=100`) smoothness histograms in memory.
+pub fn scan_window_candidates_with_stats(
     encoded: &[i8],
     ksizes: &[usize],
     max_period: usize,
     min_smoothness: i32,
-) -> Vec<RawRegion> {
+    collect_stats: bool,
+) -> (Vec<RawRegion>, Vec<(usize, Vec<u64>)>) {
     if encoded.is_empty() {
-        return Vec::new();
+        let empty_stats = if collect_stats {
+            ksizes.iter().map(|&k| (k, vec![0u64; 101])).collect()
+        } else {
+            Vec::new()
+        };
+        return (Vec::new(), empty_stats);
     }
-    let mut all_rgns: Vec<RawRegion> = Vec::new();
+    let mut all_rgns: Vec<RawRegion> = find_homopolymer_runs(encoded, 8);
     let max_dist_cap = max_period.saturating_mul(4);
+    let mut hist_out: Vec<(usize, Vec<u64>)> = Vec::new();
 
     // 1. Homopolymer-compressed domain (computed ONCE!)
     let (comp_seq, comp_counts) = compress_homopolymers(encoded);
@@ -502,9 +708,20 @@ pub fn scan_window_candidates(
     }
 
     for &k in ksizes {
+        let mut hist = if collect_stats {
+            vec![0u64; 101]
+        } else {
+            Vec::new()
+        };
+        let mut covered_bases: u64 = 0;
+
         let conf_max = largest_confident_period(k, 0.1);
         let max_d = conf_max.min(max_dist_cap);
         if max_d == 0 {
+            if collect_stats {
+                hist[0] = encoded.len() as u64;
+                hist_out.push((k, hist));
+            }
             continue;
         }
         let hit_win = if k <= 3 { 6 } else { 5 };
@@ -524,12 +741,21 @@ pub fn scan_window_candidates(
             0.1,
             min_smoothness,
         );
+        if collect_stats {
+            for r in &raw_rgns {
+                let s = r.smoothness.clamp(0, 100) as usize;
+                let span = (r.end - r.start + 1) as u64;
+                let take = span.min((encoded.len() as u64).saturating_sub(covered_bases));
+                hist[s] += take;
+                covered_bases += take;
+            }
+        }
         all_rgns.extend(raw_rgns);
 
         let mut raw_ps: Vec<usize> = Vec::new();
         // Compressed domain (mapped back accurately to raw coordinates & raw period,
         // using true compressed k-mer cardinality 4 * 3^(k-1))
-        let conf_comp = largest_confident_period_compressed(k, 0.1);
+        let conf_comp = largest_confident_period_compressed(k, 0.02);
         let max_d_comp = conf_comp.min(max_dist_cap);
         if comp_seq.len() >= k && max_d_comp >= 3 {
             let comp_space = 4.0_f64 * 3.0_f64.powi((k - 1).min(15) as i32);
@@ -564,17 +790,29 @@ pub fn scan_window_candidates(
                         r.start = rs;
                         r.end = re_clamped;
                         r.period = raw_p;
+                        if collect_stats {
+                            let s = r.smoothness.clamp(0, 100) as usize;
+                            let span = (r.end - r.start + 1) as u64;
+                            let take = span.min((encoded.len() as u64).saturating_sub(covered_bases));
+                            hist[s] += take;
+                            covered_bases += take;
+                        }
                         all_rgns.push(r);
                     }
                 }
             }
         }
+        if collect_stats {
+            let rem = (encoded.len() as u64).saturating_sub(covered_bases);
+            hist[0] += rem;
+            hist_out.push((k, hist));
+        }
     }
 
     // 2. Gapped recurrence masks for low-copy / high-divergence long TRs (P > 30)
     let gapped_masks: [(&[usize], usize, usize); 2] = [
-        // weight-7, span-10: 1101101101
-        (&[0, 1, 3, 4, 6, 7, 9], 10, 7),
+        // weight-8, span-11: 11011011011
+        (&[0, 1, 3, 4, 6, 7, 9, 10], 11, 8),
         // weight-8, span-12: 110111010111
         (&[0, 1, 3, 4, 5, 7, 9, 10, 11], 12, 9),
     ];
@@ -588,13 +826,16 @@ pub fn scan_window_candidates(
             g_space,
             max_d,
             max_period,
-            6,
             5,
+            4,
             0.1,
             min_smoothness,
         );
-        for r in g_rgns {
-            if r.period > 40 {
+        let g_filtered: Vec<RawRegion> = g_rgns.into_iter().filter(|r| r.period > 40).collect();
+        let g_merged = merge_compatible_regions(g_filtered);
+        for r in g_merged {
+            let min_g_span = (r.period / 8).clamp(20, 60);
+            if (r.end - r.start + 1) >= min_g_span {
                 all_rgns.push(r);
             }
         }
@@ -610,7 +851,17 @@ pub fn scan_window_candidates(
             span >= (r.period / 5).min(30) && r.support_len >= 8
         }
     });
-    merged
+    (merged, hist_out)
+}
+
+/// Run VAMPIRE v2 multi-scale + harmonic + gapped-mask candidate scan on one encoded window.
+pub fn scan_window_candidates(
+    encoded: &[i8],
+    ksizes: &[usize],
+    max_period: usize,
+    min_smoothness: i32,
+) -> Vec<RawRegion> {
+    scan_window_candidates_with_stats(encoded, ksizes, max_period, min_smoothness, false).0
 }
 
 #[cfg(test)]
@@ -809,5 +1060,23 @@ mod tests {
             surviving_fp,
             rgns.len()
         );
+    }
+
+    #[test]
+    fn test_call_harmonic_regions_trims_leading_outlier() {
+        let mut dist = vec![0i32; 300];
+        dist[50] = 1; // leading outlier 90 bp upstream
+        dist[140] = 164;
+        dist[141] = 164;
+        dist[142] = 164;
+        dist[143] = 164;
+        let rgns = call_harmonic_regions(&dist, 8, 65536.0, 2000, 1000, 5, 4, 0.1, 60);
+        assert_eq!(rgns.len(), 1, "expected 1 region, got {:?}", rgns);
+        assert_eq!(rgns[0].period, 164);
+        assert_eq!(
+            rgns[0].start, 140,
+            "leading outlier at pos 50 must not bloat region start"
+        );
+        assert_eq!(rgns[0].end, 143);
     }
 }

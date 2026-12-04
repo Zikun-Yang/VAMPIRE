@@ -7,6 +7,7 @@ composition, the zero-length alignment guard, the duplicated first row of
 ``anno --skip-h5ad`` (without ``--skip-report``) report path.
 """
 
+import time
 from pathlib import Path
 
 import polars as pl
@@ -14,7 +15,14 @@ import pytest
 
 import vampire._report_utils as report_utils
 from vampire._report_utils import _stats_cigar, _stats_seq
-from vampire._report_utils._plot import plot_enriched_motifs_by_copy_number
+from vampire._report_utils._plot import (
+    plot_enriched_motifs_by_copy_number,
+    plot_tr_distribution,
+)
+from vampire._report_utils._stats_basic import (
+    calculate_window_stats,
+    get_representative_motifs,
+)
 from vampire.anno.pp._read import BED_COLS, read_indexed_bed
 
 ROOT_DATA_DIR = Path(__file__).parent
@@ -161,3 +169,69 @@ class TestSkipH5adReport:
         # placeholders are substituted, and the h5ad-derived numbers are present
         assert "$NUMBER_OF_SAMPLES$" not in html
         assert "$WATERFALL_PLOT$" not in html
+
+
+class TestScanReportScalability:
+    def test_plot_tr_distribution_matches_exact_window_stats(self):
+        df = pl.DataFrame(
+            {
+                "chrom": ["chr1", "chr1", "chr1", "chr2"],
+                "start": [10, 25, 110, 50],
+                "end": [30, 45, 140, 80],
+                "period": [5, 10, 6, 4],
+                "copyNumber": [4.0, 2.0, 5.0, 7.5],
+                "motif": ["ACGTG", "ACGTACGTAC", "AAAATT", "ACGT"],
+            }
+        )
+        fasta_metainfo = {"chr1": 200, "chr2": 150}
+        fig = plot_tr_distribution(df, fasta_metainfo, resolution=10)
+        assert len(fig.data) == 3
+
+        # Verify trace values match calculate_window_stats window-by-window
+        win_len = max(10, 200 // 10)  # 20
+        df_len = df.with_columns((pl.col("end") - pl.col("start") + 1).alias("length"))
+        expected_tr_frac = []
+        expected_med_len = []
+        expected_med_period = []
+        for chrom, chr_len in fasta_metainfo.items():
+            chrom_df = df_len.filter(pl.col("chrom") == chrom)
+            for i in range(int(chr_len / win_len) + 1):
+                w_start = i * win_len
+                w_end = min((i + 1) * win_len - 1, chr_len - 1)
+                if w_end < w_start:
+                    continue
+                frac, med_l, med_p = calculate_window_stats(chrom_df, w_start, w_end)
+                if frac:
+                    expected_tr_frac.append(frac * 100.0)
+                if med_l:
+                    expected_med_len.append(med_l)
+                if med_p:
+                    expected_med_period.append(med_p)
+
+        assert list(fig.data[0].marker.color) == pytest.approx(expected_tr_frac)
+        assert list(fig.data[1].marker.color) == pytest.approx(expected_med_len)
+        assert list(fig.data[2].marker.color) == pytest.approx(expected_med_period)
+
+    def test_10000_contigs_plot_and_canonicalize_under_2s(self):
+        n_contigs = 10_000
+        n_calls = 20_000
+        fasta_metainfo = {f"ctg{i}": 2000 + (i % 500) for i in range(n_contigs)}
+        df = pl.DataFrame(
+            {
+                "chrom": [f"ctg{i % n_contigs}" for i in range(n_calls)],
+                "start": [100 + (i % 3) * 300 for i in range(n_calls)],
+                "end": [220 + (i % 3) * 300 for i in range(n_calls)],
+                "period": [6 + (i % 5) for i in range(n_calls)],
+                "copyNumber": [5.0] * n_calls,
+                "motif": ["GCTAGC" if i % 2 == 0 else "TTTTAA" for i in range(n_calls)],
+            }
+        )
+        t0 = time.monotonic()
+        rep_df = get_representative_motifs(df)
+        fig = plot_tr_distribution(rep_df, fasta_metainfo, resolution=100)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0
+        assert len(fig.data) == 3
+        assert len(fig.layout.shapes) <= 50
+        assert rep_df["canonical_motif"][0] == "AGCGCT"
+        assert rep_df["canonical_motif"][1] == "AATTTT"
