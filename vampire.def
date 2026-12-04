@@ -42,10 +42,10 @@ From: ubuntu:22.04
     locale-gen en_US.UTF-8
     update-locale LANG=en_US.UTF-8
 
-    # Install Miniconda
-    wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -O /tmp/miniconda.sh
-    bash /tmp/miniconda.sh -b -p /opt/conda
-    rm /tmp/miniconda.sh
+    # Install Miniforge (pinned Python 3.12 matching Dockerfile & requires-python <3.13)
+    wget -q https://github.com/conda-forge/miniforge/releases/download/25.3.1-0/Miniforge3-Linux-x86_64.sh -O /tmp/miniforge.sh
+    bash /tmp/miniforge.sh -b -p /opt/conda
+    rm /tmp/miniforge.sh
     export PATH="/opt/conda/bin:$PATH"
 
     # Configure conda + pip channels with optional mirror support

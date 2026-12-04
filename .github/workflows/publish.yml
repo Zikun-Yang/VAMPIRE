@@ -10,34 +10,66 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  linux-wheels:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+
+      - name: Build manylinux wheel (${{ matrix.target }})
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --out dist
+          manylinux: auto
+
+      - name: Check wheel with twine
+        run: |
+          python -m pip install --upgrade pip twine
+          twine check dist/*
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+
+  sdist:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
         with:
-          python-version: "3.12"
+          command: sdist
+          args: --out dist
 
-      - name: Install build dependencies
+      - name: Check sdist with twine
         run: |
-          python -m pip install --upgrade pip
-          pip install build twine
+          python -m pip install --upgrade pip twine
+          twine check dist/*
 
-      - name: Build package
-        run: python -m build
-
-      - name: Check package with twine
-        run: twine check dist/*
-
-      - name: Upload build artifacts
+      - name: Upload sdist artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dist
+          name: dist-sdist
           path: dist/
 
   publish:
-    needs: build
+    needs: [linux-wheels, sdist]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -48,7 +80,8 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
-          name: dist
+          pattern: dist-*
+          merge-multiple: true
           path: dist/
 
       - name: Publish to PyPI
