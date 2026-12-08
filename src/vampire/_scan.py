@@ -13,6 +13,7 @@ from typing import Any, Iterator
 import numpy as np
 from Bio import SeqIO
 
+from vampire._color import motif_to_rgb_str
 from vampire._core import (
     compressed_distance_array as _rust_compressed_distance_array,
     scan_sequences as _rust_scan_sequences,
@@ -20,7 +21,8 @@ from vampire._core import (
 
 logger = logging.getLogger(__name__)
 
-_BATCH_TARGET_BASES = 128 * 1024 * 1024  # ~128 MB decoded DNA per Rayon batch
+_BATCH_TARGET_BASES = 256 * 1024 * 1024  # ~256 MB decoded DNA per Rayon batch
+_GPU_BATCH_TARGET_BASES = 512 * 1024 * 1024  # ~512 MB decoded DNA per GPU batch
 
 _HEADERS: dict[str, list[str]] = {
     "brief": ["chrom", "start", "end", "period", "copyNumber", "score", "motif"],
@@ -70,6 +72,25 @@ _HEADERS: dict[str, list[str]] = {
         "cigar",
     ],
 }
+
+_BED12_PLUS1_AUTOSQL = """table vampireTrBed12Plus1
+"VAMPIRE tandem repeat annotation (BED12+1 with full motif)"
+    (
+    string chrom;      "Reference sequence chromosome or scaffold"
+    uint   chromStart; "Start position in chromosome (0-based)"
+    uint   chromEnd;   "End position in chromosome"
+    string name;       "Compact display label: motif_summary|periodbp|copyNumber"
+    uint   score;      "Clamped alignment score (0-1000)"
+    char[1] strand;    "Not applicable (.)"
+    uint   thickStart; "Start position (same as chromStart)"
+    uint   thickEnd;   "End position (same as chromEnd)"
+    uint   itemRgb;    "RGB color derived from circular multi-scale k-mer embedding"
+    int    blockCount; "Number of blocks (1)"
+    int[blockCount] blockSizes;  "Block span lengths"
+    int[blockCount] chromStarts; "Block start offsets relative to chromStart (0)"
+    lstring motif;     "Full untruncated tandem repeat motif sequence"
+    )
+"""
 
 
 def _open_fasta_text(fasta_path: str):
@@ -141,17 +162,17 @@ def _format_hit_row(hit: Any, fmt: str) -> list[Any]:
         case "bed":
             span = hit.end - hit.start + 1
             pseudo_score = min(1000, max(0, int(hit.score)))
-            thick_start = hit.start - 1
+            bed_start = hit.start - 1
             return [
                 hit.chrom,
-                hit.start,
+                bed_start,
                 hit.end,
                 hit.motif,
                 pseudo_score,
                 ".",
-                thick_start,
+                bed_start,
                 hit.end,
-                "0,0,0",
+                motif_to_rgb_str(hit.motif),
                 1,
                 span,
                 0,
@@ -175,7 +196,10 @@ def _format_hit_row(hit: Any, fmt: str) -> list[Any]:
 def _format_bed12_row(hit: Any) -> list[Any]:
     span = hit.end - hit.start + 1
     bed_start = hit.start - 1
-    name = f"{hit.motif}|{hit.period}bp|{hit.copy_number:.2f}"
+    motif_disp = (
+        f"{hit.motif[:6]}...{hit.motif[-6:]}" if len(hit.motif) > 10 else hit.motif
+    )
+    name = f"{motif_disp}|{hit.period}bp|{hit.copy_number:.2f}"
     pseudo_score = min(1000, max(0, int(hit.score)))
     return [
         hit.chrom,
@@ -186,10 +210,11 @@ def _format_bed12_row(hit: Any) -> list[Any]:
         ".",
         bed_start,
         hit.end,
-        "0,0,0",
+        motif_to_rgb_str(hit.motif),
         1,
         span,
         0,
+        hit.motif,
     ]
 
 
@@ -197,7 +222,7 @@ def run_scan(cfg: dict[str, Any]) -> None:
     """Run VAMPIRE scan v2 in memory via Rust/Rayon with zero intermediate TSVs.
 
     Generates:
-        - ``<prefix>.tsv`` (and ``<prefix>.bed`` when ``--format bed``)
+        - ``<prefix>.tsv`` (and ``<prefix>.bed`` + ``<prefix>.as`` when ``--format bed``)
         - ``<prefix>.web_summary.html`` (when ``--skip-report`` is False and hits > 0)
         - ``<prefix>.log``
     """
@@ -248,6 +273,7 @@ def run_scan(cfg: dict[str, Any]) -> None:
     prefix_path.parent.mkdir(parents=True, exist_ok=True)
     final_results_dst = f"{cfg['prefix']}.tsv"
     bed_dst = f"{cfg['prefix']}.bed"
+    as_dst = f"{cfg['prefix']}.as"
 
     total_hits = 0
     total_raw_trs = 0
@@ -271,8 +297,16 @@ def run_scan(cfg: dict[str, Any]) -> None:
                 else None
             )
 
+            batch_mb_env = os.getenv("VAMPIRE_SCAN_BATCH_MB")
+            if batch_mb_env and batch_mb_env.isdigit() and int(batch_mb_env) > 0:
+                batch_target_bases = int(batch_mb_env) * 1024 * 1024
+            elif bool(cfg.get("gpu", False)):
+                batch_target_bases = _GPU_BATCH_TARGET_BASES
+            else:
+                batch_target_bases = _BATCH_TARGET_BASES
+
             for batch_idx, batch in enumerate(
-                _iter_fasta_batches(cfg["input"], _BATCH_TARGET_BASES), start=1
+                _iter_fasta_batches(cfg["input"], batch_target_bases), start=1
             ):
                 if save_distance and distance_dir is not None:
                     for chrom, seq_str in batch:
@@ -340,7 +374,9 @@ def run_scan(cfg: dict[str, Any]) -> None:
         f"Generated final annotation: {final_results_dst} ({total_hits} calls)"
     )
     if fmt == "bed":
+        Path(as_dst).write_text(_BED12_PLUS1_AUTOSQL, encoding="utf-8")
         logger.info(f"Generated bed file: {bed_dst}")
+        logger.info(f"Generated AutoSql schema: {as_dst}")
 
     time_used = round(time.time() - start_time, 2)
     logger.info(f"Time used: {time_used:.2f} seconds")

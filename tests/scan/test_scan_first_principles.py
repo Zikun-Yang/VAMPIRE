@@ -380,8 +380,14 @@ def test_brief_format_supports_report_generation(tmp_path) -> None:
 
 
 def test_bed12_output_is_valid(tmp_path) -> None:
-    """``--format bed`` must be valid BED12 in a ``.bed`` file."""
-    seq = random_dna(100, seed=10) + tandem("ATTGG", 20) + random_dna(100, seed=11)
+    """``--format bed`` must produce valid BED12+1 in ``.bed`` with compact name and full motif."""
+    seq = (
+        random_dna(100, seed=10)
+        + tandem("ATTGG", 20)
+        + random_dna(100, seed=11)
+        + tandem("ACGTAGCTAAGTCGA", 10)
+        + random_dna(100, seed=12)
+    )
     run = scan_run(tmp_path, seq, ["--format", "bed"], name="bed")
     assert_succeeded(run)
 
@@ -392,13 +398,17 @@ def test_bed12_output_is_valid(tmp_path) -> None:
     )
 
     lines = [ln for ln in bed_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert lines, "the perfect ATTGG x 20 array produced no BED line"
+    assert len(lines) >= 2, f"expected both 5bp and 15bp arrays, got {len(lines)} BED lines"
+    from vampire._color import motif_to_rgb_str
+
+    saw_truncated = False
     for line in lines:
         fields = line.split("\t")
-        assert len(fields) == 12, f"BED line has {len(fields)} columns: {line}"
+        assert len(fields) == 13, f"BED12+1 line has {len(fields)} columns: {line}"
         chrom, start, end, name, score, strand, thick_start, thick_end, \
-            item_rgb, block_count, block_sizes, block_starts = fields
-        assert chrom and name
+            item_rgb, block_count, block_sizes, block_starts, full_motif = fields
+        assert chrom and name and full_motif
+        assert len(name) <= 255, f"name exceeds BigBed 255-char limit: {len(name)}"
         start, end = int(start), int(end)
         thick_start, thick_end = int(thick_start), int(thick_end)
         assert int(score) >= 0
@@ -417,9 +427,38 @@ def test_bed12_output_is_valid(tmp_path) -> None:
         assert len(parts) == 3 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts), (
             f"itemRgb {item_rgb!r} is not a valid RGB triple (BED12 requires e.g. 0,0,0)"
         )
+        assert item_rgb == motif_to_rgb_str(full_motif)
+        if len(full_motif) > 10:
+            assert "..." in name.split("|")[0]
+            saw_truncated = True
+        else:
+            assert name.split("|")[0] == full_motif
         assert int(block_count) == len(sizes)
         offsets = [int(x) for x in block_starts.split(",") if x]
         assert len(offsets) == len(sizes) and offsets[0] == 0
+    assert saw_truncated, "expected >10bp motif to be truncated with '...' in BED name column"
+
+    tsv_path = Path(f"{run.prefix}.tsv")
+    tsv_lines = [ln for ln in tsv_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(tsv_lines) == len(lines) + 1
+    for tline in tsv_lines[1:]:
+        tf = tline.split("\t")
+        t_start, t_end, t_motif = int(tf[1]), int(tf[2]), tf[3]
+        t_thick_s, t_thick_e, t_rgb = int(tf[6]), int(tf[7]), tf[8]
+        t_sizes = [int(x) for x in tf[10].split(",") if x]
+        assert t_start == t_thick_s and t_end == t_thick_e
+        assert sum(t_sizes) == t_end - t_start
+        assert t_rgb == motif_to_rgb_str(t_motif)
+
+    as_path = Path(f"{run.prefix}.as")
+    assert as_path.exists(), "expected AutoSql .as schema file next to .bed when --format bed"
+    as_text = as_path.read_text(encoding="utf-8")
+    assert "table vampireTrBed12Plus1" in as_text
+    assert "uint   itemRgb;" in as_text
+    assert "lstring motif;" in as_text
+    # Verify 13 field declarations inside parentheses match the 13-column BED12+1 rows.
+    as_fields = [ln.strip() for ln in as_text.splitlines() if ";" in ln]
+    assert len(as_fields) == 13
 
 
 def test_skip_cigar_keeps_other_fields(tmp_path) -> None:
