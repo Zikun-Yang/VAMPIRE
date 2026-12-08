@@ -157,26 +157,41 @@ def test_anno_gpu_embedded_ptx_fallback_byte_identical(tmp_path: Path):
 
 @pytest.mark.skipif(not _CUDA_AVAILABLE, reason="No NVIDIA CUDA device on runner")
 def test_scan_gpu_byte_identical(tmp_path: Path):
-    """vampire scan --gpu produces byte-identical TSV output vs CPU."""
+    """vampire scan --gpu produces byte-identical TSV output vs CPU (default, PTX, constrained VRAM)."""
     rng = random.Random(99)
     flank = "".join(rng.choice("ACGT") for _ in range(300))
     tr1 = _mutate_seq("GATTACAGATTACACCCGG" * 40, 0.08, 21)
     tr2 = _mutate_seq("AATCGATCG" * 60, 0.12, 22)
+    # Larger ~20 kb divergent satellite array (m=180) to exercise GPU refine, extend, & checkpoint Phase 3
+    sat_unit = "".join(rng.choice("ACGT") for _ in range(180))
+    tr3 = _mutate_seq(sat_unit * 120, 0.10, 23)
     fa = tmp_path / "scan_loci.fa"
-    fa.write_text(f">chrA\n{flank}{tr1}{flank}{tr2}{flank}\n", encoding="utf-8")
+    fa.write_text(
+        f">chrA\n{flank}{tr1}{flank}{tr2}{flank}\n"
+        f">chrB\n{flank}{tr3}{flank}\n",
+        encoding="utf-8",
+    )
 
     cpu_pre = tmp_path / "scan_cpu"
-    gpu_pre = tmp_path / "scan_gpu"
     base = ["scan", "-t", "4", "--skip-report"]
 
     p_cpu = _run_cli([*base, str(fa), str(cpu_pre)], tmp_path)
     assert p_cpu.returncode == 0, p_cpu.stderr
+    expected_tsv = Path(f"{cpu_pre}.tsv").read_text(encoding="utf-8")
 
-    p_gpu = _run_cli(
-        [*base, "--gpu", "--gpu-strict", str(fa), str(gpu_pre)],
-        tmp_path,
-        extra_env={"VAMPIRE_GPU_MIN_CELLS": "1"},
-    )
-    assert p_gpu.returncode == 0, p_gpu.stderr
-
-    assert Path(f"{gpu_pre}.tsv").read_text() == Path(f"{cpu_pre}.tsv").read_text()
+    for tag, env_ov in (
+        ("default", {}),
+        ("ptx75", {"VAMPIRE_CUDA_FORCE_PTX": "1"}),
+        ("vram512", {"VAMPIRE_GPU_VRAM_LIMIT_MB": "512"}),
+        ("forced_wave", {"VAMPIRE_GPU_MIN_WAVE_SHARDS": "1"}),
+    ):
+        gpu_pre = tmp_path / f"scan_gpu_{tag}"
+        p_gpu = _run_cli(
+            [*base, "--gpu", "--gpu-strict", str(fa), str(gpu_pre)],
+            tmp_path,
+            extra_env=env_ov,
+        )
+        assert p_gpu.returncode == 0, f"{tag}: {p_gpu.stderr}"
+        assert Path(f"{gpu_pre}.tsv").read_text(encoding="utf-8") == expected_tsv, (
+            f"CPU vs GPU mismatch under {tag}"
+        )

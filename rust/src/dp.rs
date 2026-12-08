@@ -629,6 +629,293 @@ pub fn extend_border_xdrop_rev(
     }
 }
 
+/// Resume X-drop extension from an arbitrary `start_row` given the exact DP row buffers
+/// `(prev_m, prev_i, prev_d)` and scalar state exported by GPU Wave 0+.
+#[allow(clippy::too_many_arguments)]
+pub fn extend_border_xdrop_resume(
+    slice: &[i8],
+    reverse_seq: bool,
+    motif: &[i8],
+    confirmed_end: usize,
+    params: &ScoringParams,
+    x_drop: i32,
+    max_stagnant: usize,
+    band_half_width: Option<usize>,
+    start_row: usize,
+    mut prev_m: Vec<i32>,
+    mut prev_i: Vec<i32>,
+    mut prev_d: Vec<i32>,
+    mut cur_s: i32,
+    mut min_s: i32,
+    mut row_best_j: usize,
+    mut locked: bool,
+    mut anchor_score: i32,
+    mut peak_score: i32,
+    mut peak_pos: usize,
+    mut min_after: i32,
+    mut run_len: i32,
+    mut prev_b: i8,
+) -> ExtendResult {
+    let n = slice.len();
+    let m = motif.len();
+    if n == 0 || m == 0 {
+        return ExtendResult {
+            extend_len: 0,
+            peak_score: 0,
+            anchor_score: 0,
+            min_score_after_anchor: 0,
+        };
+    }
+    let anchor_end = confirmed_end.min(n);
+
+    let mut curr_m = vec![NEG_INF; m];
+    let mut curr_i = vec![NEG_INF; m];
+    let mut curr_d = vec![NEG_INF; m];
+
+    for i in start_row..n {
+        let si = if reverse_seq { slice[n - 1 - i] } else { slice[i] };
+        if i > 0 && si == prev_b && si >= 0 {
+            run_len += 1;
+        } else {
+            run_len = 1;
+        }
+        prev_b = si;
+        let (go_i, ge_i) = scaled_gap_at(run_len, params);
+        if !locked
+            && i >= BAND_WARMUP_ROWS
+            && (cur_s - min_s >= 20 || i >= MAX_UNBANDED_LOCK_ROWS)
+        {
+            locked = true;
+        }
+        let bw = if locked { band_half_width } else { None };
+        let center = (row_best_j + 1) % m;
+        let (rs, rj, _) = step_dp_row(
+            si,
+            go_i,
+            ge_i,
+            motif,
+            params,
+            &prev_m,
+            &prev_i,
+            &prev_d,
+            &mut curr_m,
+            &mut curr_i,
+            &mut curr_d,
+            center,
+            bw,
+        );
+        cur_s = rs;
+        if rs < min_s {
+            min_s = rs;
+        }
+        row_best_j = rj;
+        let pos_1based = i + 1;
+
+        if pos_1based == anchor_end {
+            anchor_score = rs;
+            peak_score = rs;
+            peak_pos = anchor_end;
+            min_after = rs;
+        } else if pos_1based > anchor_end {
+            if rs < min_after {
+                min_after = rs;
+            }
+            if rs > peak_score {
+                peak_score = rs;
+                peak_pos = pos_1based;
+            } else if peak_score - rs > x_drop || (pos_1based - peak_pos) > max_stagnant {
+                break;
+            }
+        }
+
+        std::mem::swap(&mut prev_m, &mut curr_m);
+        std::mem::swap(&mut prev_i, &mut curr_i);
+        std::mem::swap(&mut prev_d, &mut curr_d);
+    }
+
+    if anchor_end == 0 {
+        peak_score = peak_score.max(0);
+    }
+    if min_after == i32::MAX {
+        min_after = anchor_score;
+    }
+
+    ExtendResult {
+        extend_len: peak_pos,
+        peak_score,
+        anchor_score,
+        min_score_after_anchor: min_after,
+    }
+}
+
+/// Snapshot of in-flight X-drop DP state suspended after running `start_row` prefix rows.
+#[derive(Clone, Debug)]
+pub struct ExtendSuspendedState {
+    pub start_row: usize,
+    pub prev_m: Vec<i32>,
+    pub prev_i: Vec<i32>,
+    pub prev_d: Vec<i32>,
+    pub cur_s: i32,
+    pub min_s: i32,
+    pub row_best_j: usize,
+    pub locked: bool,
+    pub anchor_score: i32,
+    pub peak_score: i32,
+    pub peak_pos: usize,
+    pub min_after: i32,
+    pub run_len: i32,
+    pub prev_b: i8,
+}
+
+/// Outcome of running up to `max_rows` X-drop prefix rows in L1 cache.
+#[derive(Clone, Debug)]
+pub enum ExtendPrefixOutcome {
+    Done(ExtendResult),
+    Suspended(ExtendSuspendedState),
+}
+
+/// Run X-drop extension on CPU up to `max_rows` rows. If X-drop terminates or the slice ends
+/// within `max_rows`, returns `Done(ExtendResult)`; otherwise freezes exact DP rows + scalar state
+/// in `Suspended(ExtendSuspendedState)` for GPU multi-wave resumption.
+#[allow(clippy::too_many_arguments)]
+pub fn extend_border_xdrop_prefix(
+    slice: &[i8],
+    reverse_seq: bool,
+    motif: &[i8],
+    confirmed_end: usize,
+    params: &ScoringParams,
+    x_drop: i32,
+    max_stagnant: usize,
+    band_half_width: Option<usize>,
+    max_rows: usize,
+) -> ExtendPrefixOutcome {
+    let n = slice.len();
+    let m = motif.len();
+    if n == 0 || m == 0 {
+        return ExtendPrefixOutcome::Done(ExtendResult {
+            extend_len: 0,
+            peak_score: 0,
+            anchor_score: 0,
+            min_score_after_anchor: 0,
+        });
+    }
+    let anchor_end = confirmed_end.min(n);
+
+    let mut prev_m = vec![0i32; m];
+    let mut prev_i = vec![NEG_INF; m];
+    let mut prev_d = vec![NEG_INF; m];
+    let mut curr_m = vec![NEG_INF; m];
+    let mut curr_i = vec![NEG_INF; m];
+    let mut curr_d = vec![NEG_INF; m];
+
+    let mut row_best_j = 0usize;
+    let mut cur_s = 0i32;
+    let mut min_s = 0i32;
+    let mut locked = band_half_width.is_none();
+    let mut anchor_score = 0i32;
+    let mut peak_score = NEG_INF;
+    let mut peak_pos = anchor_end;
+    let mut min_after = i32::MAX;
+    let mut run_len = 1i32;
+    let mut prev_b = -2i8;
+    let mut stopped_early = false;
+
+    let prefix_rows = n.min(max_rows);
+    for i in 0..prefix_rows {
+        let si = if reverse_seq { slice[n - 1 - i] } else { slice[i] };
+        if i > 0 && si == prev_b && si >= 0 {
+            run_len += 1;
+        } else {
+            run_len = 1;
+        }
+        prev_b = si;
+        let (go_i, ge_i) = scaled_gap_at(run_len, params);
+        if !locked
+            && i >= BAND_WARMUP_ROWS
+            && (cur_s - min_s >= 20 || i >= MAX_UNBANDED_LOCK_ROWS)
+        {
+            locked = true;
+        }
+        let bw = if locked { band_half_width } else { None };
+        let center = (row_best_j + 1) % m;
+        let (rs, rj, _) = step_dp_row(
+            si,
+            go_i,
+            ge_i,
+            motif,
+            params,
+            &prev_m,
+            &prev_i,
+            &prev_d,
+            &mut curr_m,
+            &mut curr_i,
+            &mut curr_d,
+            center,
+            bw,
+        );
+        cur_s = rs;
+        if rs < min_s {
+            min_s = rs;
+        }
+        row_best_j = rj;
+        let pos_1based = i + 1;
+
+        if pos_1based == anchor_end {
+            anchor_score = rs;
+            peak_score = rs;
+            peak_pos = anchor_end;
+            min_after = rs;
+        } else if pos_1based > anchor_end {
+            if rs < min_after {
+                min_after = rs;
+            }
+            if rs > peak_score {
+                peak_score = rs;
+                peak_pos = pos_1based;
+            } else if peak_score - rs > x_drop || (pos_1based - peak_pos) > max_stagnant {
+                stopped_early = true;
+                break;
+            }
+        }
+
+        std::mem::swap(&mut prev_m, &mut curr_m);
+        std::mem::swap(&mut prev_i, &mut curr_i);
+        std::mem::swap(&mut prev_d, &mut curr_d);
+    }
+
+    if stopped_early || n <= max_rows {
+        if anchor_end == 0 {
+            peak_score = peak_score.max(0);
+        }
+        if min_after == i32::MAX {
+            min_after = anchor_score;
+        }
+        return ExtendPrefixOutcome::Done(ExtendResult {
+            extend_len: peak_pos,
+            peak_score,
+            anchor_score,
+            min_score_after_anchor: min_after,
+        });
+    }
+
+    ExtendPrefixOutcome::Suspended(ExtendSuspendedState {
+        start_row: prefix_rows,
+        prev_m,
+        prev_i,
+        prev_d,
+        cur_s,
+        min_s,
+        row_best_j,
+        locked,
+        anchor_score,
+        peak_score,
+        peak_pos,
+        min_after,
+        run_len,
+        prev_b,
+    })
+}
+
 /// Refine a candidate motif by running `iters` rounds of cyclic DP traceback
 /// on a representative window of `seq` (typically with relaxed scoring `+2/-2/-3`),
 /// preserving exact I/D traceback states, ignoring 'N' bases, recovering majority
@@ -1027,39 +1314,31 @@ pub fn refine_motif_cyclic(
     refine_motif_cyclic_opts(seq, init_motif, params, iters, true)
 }
 
-/// Linear-space checkpointed cyclic DP alignment + exact traceback + native CIGAR & metrics,
-/// supporting optional adaptive banding (`band_half_width`) while keeping row-by-row phase exact.
-/// Uses O(n * m / block_size + block_size * m) RAM and 0 bytes of disk!
-pub fn cyclic_dp_align_checkpointed_banded(
+/// Pass-1 forward checkpointed DP outputs laid out cleanly for both CPU block replay
+/// and GPU `checkpoint_block_trace_kernel` hybrid offload.
+pub struct CheckpointedPass1 {
+    pub checkpoints: Vec<i32>, // num_blocks * 3 * m (m, i, d per block)
+    pub row_centers: Vec<u16>, // len n
+    pub locked_row: usize,
+    pub best_score: i32,
+    pub end_j: usize,
+    pub end_state: u8,
+}
+
+fn cyclic_dp_pass1_with_gaps(
     seq: &[i8],
     motif: &[i8],
     params: &ScoringParams,
     block_size: usize,
     band_half_width: Option<usize>,
-) -> AlignmentResult {
+) -> (CheckpointedPass1, Vec<i32>, Vec<i32>) {
     let n = seq.len();
     let m = motif.len();
-    if n == 0 || m == 0 {
-        return AlignmentResult {
-            score: 0,
-            start_j: 0,
-            ops: Vec::new(),
-            cigar: String::new(),
-            copy_number: 0.0,
-            pct_matches: 0,
-            pct_indels: 0,
-        };
-    }
     let bsize = block_size.max(1);
     let (go, ge) = compute_scaled_gaps(seq, params);
-
-    // 1. Forward 2-row pass storing only checkpoints at i = 0, bsize, 2*bsize, ...
-    //    and row band centers so backward block recomputation replays the exact same band.
     let num_blocks = n.div_ceil(bsize);
-    let mut ckpt_m: Vec<Vec<i32>> = Vec::with_capacity(num_blocks);
-    let mut ckpt_i: Vec<Vec<i32>> = Vec::with_capacity(num_blocks);
-    let mut ckpt_d: Vec<Vec<i32>> = Vec::with_capacity(num_blocks);
-    let mut row_centers: Vec<usize> = Vec::with_capacity(n);
+    let mut checkpoints = vec![0i32; num_blocks * 3 * m];
+    let mut row_centers = Vec::with_capacity(n);
 
     let mut prev_m = vec![0i32; m];
     let mut prev_i = vec![NEG_INF; m];
@@ -1076,9 +1355,11 @@ pub fn cyclic_dp_align_checkpointed_banded(
 
     for i in 0..n {
         if i % bsize == 0 {
-            ckpt_m.push(prev_m.clone());
-            ckpt_i.push(prev_i.clone());
-            ckpt_d.push(prev_d.clone());
+            let blk = i / bsize;
+            let off = blk * 3 * m;
+            checkpoints[off..off + m].copy_from_slice(&prev_m);
+            checkpoints[off + m..off + 2 * m].copy_from_slice(&prev_i);
+            checkpoints[off + 2 * m..off + 3 * m].copy_from_slice(&prev_d);
         }
         if band_half_width.is_some()
             && locked_row == n
@@ -1093,7 +1374,7 @@ pub fn cyclic_dp_align_checkpointed_banded(
             band_half_width
         };
         let center = (best_j + 1) % m;
-        row_centers.push(center);
+        row_centers.push(center as u16);
         let (rs, rj, rst) = step_dp_row(
             seq[i],
             go[i],
@@ -1120,10 +1401,132 @@ pub fn cyclic_dp_align_checkpointed_banded(
         std::mem::swap(&mut prev_d, &mut curr_d);
     }
 
+    (
+        CheckpointedPass1 {
+            checkpoints,
+            row_centers,
+            locked_row,
+            best_score: best_s,
+            end_j: best_j,
+            end_state: best_st,
+        },
+        go,
+        ge,
+    )
+}
+
+/// Public Pass-1 checkpoint + band-center computation for GPU hybrid Pass-2 alignment.
+pub fn cyclic_dp_pass1_checkpoints_banded(
+    seq: &[i8],
+    motif: &[i8],
+    params: &ScoringParams,
+    block_size: usize,
+    band_half_width: Option<usize>,
+) -> CheckpointedPass1 {
+    if seq.is_empty() || motif.is_empty() {
+        return CheckpointedPass1 {
+            checkpoints: Vec::new(),
+            row_centers: Vec::new(),
+            locked_row: 0,
+            best_score: 0,
+            end_j: 0,
+            end_state: 0,
+        };
+    }
+    cyclic_dp_pass1_with_gaps(seq, motif, params, block_size, band_half_width).0
+}
+
+/// Traceback one completed block from GPU `checkpoint_block_trace_kernel` packed trace bytes
+/// into `ops_rev`, matching `checkpoint_traceback_kernel` and CPU traceback bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+pub fn traceback_block_trace_into(
+    seq_blk: &[i8],
+    motif: &[i8],
+    centers_blk: &[u16],
+    tr_blk: &[u8],
+    row_stride: usize,
+    is_banded_blk: bool,
+    bw: usize,
+    cur_j: &mut usize,
+    cur_st: &mut u8,
+    ops_rev: &mut Vec<u8>,
+) {
+    let m = motif.len();
+    let mut li = seq_blk.len();
+    while li > 0 {
+        let row_tr = &tr_blk[(li - 1) * row_stride..];
+        let tr = if is_banded_blk {
+            let rc = centers_blk[li - 1] as usize;
+            let start_j = if rc >= bw { rc - bw } else { rc + m - bw };
+            let step = (*cur_j + m - start_j) % m;
+            row_tr[step]
+        } else {
+            row_tr[*cur_j]
+        };
+        if *cur_st == 0 {
+            let sb = seq_blk[li - 1];
+            let mb = motif[*cur_j];
+            let op = if sb >= 0 && mb >= 0 && sb == mb {
+                b'='
+            } else {
+                b'X'
+            };
+            ops_rev.push(op);
+            li -= 1;
+            *cur_j = if *cur_j == 0 { m - 1 } else { *cur_j - 1 };
+            *cur_st = tr & 3;
+        } else if *cur_st == 1 {
+            ops_rev.push(b'I');
+            li -= 1;
+            *cur_st = (tr >> 2) & 1;
+        } else {
+            ops_rev.push(b'D');
+            *cur_j = if *cur_j == 0 { m - 1 } else { *cur_j - 1 };
+            *cur_st = if ((tr >> 3) & 1) != 0 { 2 } else { 0 };
+        }
+    }
+}
+
+/// Linear-space checkpointed cyclic DP alignment + exact traceback + native CIGAR & metrics,
+/// supporting optional adaptive banding (`band_half_width`) while keeping row-by-row phase exact.
+/// Uses O(n * m / block_size + block_size * m) RAM and 0 bytes of disk!
+pub fn cyclic_dp_align_checkpointed_banded(
+    seq: &[i8],
+    motif: &[i8],
+    params: &ScoringParams,
+    block_size: usize,
+    band_half_width: Option<usize>,
+) -> AlignmentResult {
+    let n = seq.len();
+    let m = motif.len();
+    if n == 0 || m == 0 {
+        return AlignmentResult {
+            score: 0,
+            start_j: 0,
+            ops: Vec::new(),
+            cigar: String::new(),
+            copy_number: 0.0,
+            pct_matches: 0,
+            pct_indels: 0,
+        };
+    }
+    let bsize = block_size.max(1);
+    let num_blocks = n.div_ceil(bsize);
+    let (pass1, go, ge) = cyclic_dp_pass1_with_gaps(seq, motif, params, bsize, band_half_width);
+    let locked_row = pass1.locked_row;
+    let best_s = pass1.best_score;
+
+    let mut prev_m = vec![0i32; m];
+    let mut prev_i = vec![NEG_INF; m];
+    let mut prev_d = vec![NEG_INF; m];
+    let mut curr_m = vec![NEG_INF; m];
+    let mut curr_i = vec![NEG_INF; m];
+    let mut curr_d = vec![NEG_INF; m];
+
     // 2. Backward block-by-block recomputation + exact chained traceback.
     let mut ops_rev: Vec<u8> = Vec::with_capacity(n + n / m + 16);
-    let mut cur_j = best_j;
-    let mut cur_st = best_st;
+    let mut cur_j = pass1.end_j;
+    let mut cur_st = pass1.end_state;
 
     let max_blen = bsize.min(n);
     let mut trace_m = vec![0u8; max_blen * m];
@@ -1135,9 +1538,10 @@ pub fn cyclic_dp_align_checkpointed_banded(
         let row_end = ((blk + 1) * bsize).min(n);
         let blen = row_end - row_start;
 
-        prev_m.copy_from_slice(&ckpt_m[blk]);
-        prev_i.copy_from_slice(&ckpt_i[blk]);
-        prev_d.copy_from_slice(&ckpt_d[blk]);
+        let ck_off = blk * 3 * m;
+        prev_m.copy_from_slice(&pass1.checkpoints[ck_off..ck_off + m]);
+        prev_i.copy_from_slice(&pass1.checkpoints[ck_off + m..ck_off + 2 * m]);
+        prev_d.copy_from_slice(&pass1.checkpoints[ck_off + 2 * m..ck_off + 3 * m]);
 
         for li in 0..blen {
             let gi = row_start + li;
@@ -1236,7 +1640,7 @@ pub fn cyclic_dp_align_checkpointed_banded(
             } else {
                 let w = row_bw.unwrap();
                 let width = 2 * w + 1;
-                let rc = row_centers[gi];
+                let rc = pass1.row_centers[gi] as usize;
                 let start_j = if rc >= w { rc - w } else { rc + m - w };
 
                 curr_m.fill(NEG_INF);
@@ -1439,6 +1843,55 @@ pub fn compute_alignment_metrics(ops: &[u8], seq_len: usize) -> (i32, i32) {
     (pm, pi)
 }
 
+/// Zero-allocation streaming tracker for homopolymer-scaled gap penalties along `ops` replay.
+struct StreamingGapTracker<'a> {
+    seq: &'a [i8],
+    params: &'a ScoringParams,
+    seq_pos: usize,
+    prev_run: i32,
+}
+
+impl<'a> StreamingGapTracker<'a> {
+    #[inline]
+    fn new(seq: &'a [i8], params: &'a ScoringParams) -> Self {
+        Self {
+            seq,
+            params,
+            seq_pos: 0,
+            prev_run: 1,
+        }
+    }
+
+    /// Consume the next sequence position (`b'='`, `b'X'`, or `b'I'`) and return the
+    /// homopolymer-scaled `(gap_open, gap_extend)` at `row = old_pos.min(seq.len() - 1)`.
+    #[inline]
+    fn step_consuming(&mut self, need_gaps: bool) -> (i32, i32) {
+        let n = self.seq.len();
+        if self.seq_pos < n {
+            if self.seq_pos > 0
+                && self.seq[self.seq_pos] == self.seq[self.seq_pos - 1]
+                && self.seq[self.seq_pos] >= 0
+            {
+                self.prev_run += 1;
+            } else {
+                self.prev_run = 1;
+            }
+            self.seq_pos += 1;
+        }
+        if need_gaps {
+            scaled_gap_at(self.prev_run, self.params)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Query scaled `(gap_open, gap_extend)` for a `b'D'` op at `seq_pos.saturating_sub(1).min(n - 1)`.
+    #[inline]
+    fn deletion_gaps(&self) -> (i32, i32) {
+        scaled_gap_at(self.prev_run, self.params)
+    }
+}
+
 /// Replay `ops` against `seq` using homopolymer-scaled gap penalties and split the
 /// exact alignment score into `(copy1_score, tail_score)`, where Copy 1 covers the
 /// first `m` motif-advancing ops (`=`, `X`, `D`) plus any interleaved insertions.
@@ -1452,9 +1905,7 @@ pub fn split_copy1_and_tail_score(
     if seq.is_empty() || ops.is_empty() || m == 0 {
         return (0, 0);
     }
-    let (go, ge) = compute_scaled_gaps(seq, params);
-    let n = seq.len();
-    let mut seq_pos: usize = 0;
+    let mut tracker = StreamingGapTracker::new(seq, params);
     let mut motif_adv: usize = 0;
     let mut prev_st: u8 = 0; // 0=M, 1=I, 2=D
     let mut copy1_score: i32 = 0;
@@ -1463,27 +1914,26 @@ pub fn split_copy1_and_tail_score(
     for &op in ops {
         let (delta, advances_motif) = match op {
             b'=' => {
-                seq_pos += 1;
+                tracker.step_consuming(false);
                 prev_st = 0;
                 (params.match_score, true)
             }
             b'X' => {
-                seq_pos += 1;
+                tracker.step_consuming(false);
                 prev_st = 0;
                 (-params.mismatch_penalty, true)
             }
             b'I' => {
-                let row = seq_pos.min(n - 1);
-                seq_pos += 1;
-                let pen = if prev_st == 1 { ge[row] } else { go[row] };
+                let (go, ge) = tracker.step_consuming(true);
+                let pen = if prev_st == 1 { ge } else { go };
                 prev_st = 1;
                 (-pen, false)
             }
             b'D' => {
-                let row = seq_pos.saturating_sub(1).min(n - 1);
-                let pen = if prev_st == 2 { ge[row] } else { go[row] };
+                let (go, ge) = tracker.deletion_gaps();
+                let pen = if prev_st == 2 { ge } else { go };
                 prev_st = 2;
-                ( -pen, true )
+                (-pen, true)
             }
             _ => (0, false),
         };
@@ -1512,68 +1962,118 @@ pub fn trim_negative_flanks_from_ops(
     if n == 0 || ops.is_empty() {
         return (0, n);
     }
-    let (go, ge) = compute_scaled_gaps(seq, params);
-    let mut cum: Vec<i32> = Vec::with_capacity(n + 1);
-    cum.push(0);
-
-    let mut seq_pos: usize = 0;
+    let mut tracker = StreamingGapTracker::new(seq, params);
     let mut prev_st: u8 = 0;
     let mut running: i32 = 0;
+
+    let mut cur_idx = 0usize;
+    let mut pending_val = 0i32;
+    let mut min_val = 0i32;
+    let mut min_idx = 0usize;
+    let mut best_gain = i32::MIN;
+    let mut best_l = 0usize;
+    let mut best_r = 0usize;
+
+    #[inline]
+    fn commit_kadane(
+        cur_idx: usize,
+        val: i32,
+        min_val: &mut i32,
+        min_idx: &mut usize,
+        best_gain: &mut i32,
+        best_l: &mut usize,
+        best_r: &mut usize,
+    ) {
+        if cur_idx == 0 {
+            *min_val = val;
+            *min_idx = 0;
+        } else {
+            let gain = val - *min_val;
+            if gain > *best_gain {
+                *best_gain = gain;
+                *best_l = *min_idx;
+                *best_r = cur_idx;
+            }
+            if val < *min_val {
+                *min_val = val;
+                *min_idx = cur_idx;
+            }
+        }
+    }
 
     for &op in ops {
         match op {
             b'=' => {
+                commit_kadane(
+                    cur_idx,
+                    pending_val,
+                    &mut min_val,
+                    &mut min_idx,
+                    &mut best_gain,
+                    &mut best_l,
+                    &mut best_r,
+                );
+                cur_idx += 1;
                 running += params.match_score;
-                seq_pos += 1;
+                tracker.step_consuming(false);
                 prev_st = 0;
-                cum.push(running);
+                pending_val = running;
             }
             b'X' => {
+                commit_kadane(
+                    cur_idx,
+                    pending_val,
+                    &mut min_val,
+                    &mut min_idx,
+                    &mut best_gain,
+                    &mut best_l,
+                    &mut best_r,
+                );
+                cur_idx += 1;
                 running -= params.mismatch_penalty;
-                seq_pos += 1;
+                tracker.step_consuming(false);
                 prev_st = 0;
-                cum.push(running);
+                pending_val = running;
             }
             b'I' => {
-                let row = seq_pos.min(n - 1);
-                let pen = if prev_st == 1 { ge[row] } else { go[row] };
+                commit_kadane(
+                    cur_idx,
+                    pending_val,
+                    &mut min_val,
+                    &mut min_idx,
+                    &mut best_gain,
+                    &mut best_l,
+                    &mut best_r,
+                );
+                cur_idx += 1;
+                let (go, ge) = tracker.step_consuming(true);
+                let pen = if prev_st == 1 { ge } else { go };
                 running -= pen;
-                seq_pos += 1;
                 prev_st = 1;
-                cum.push(running);
+                pending_val = running;
             }
             b'D' => {
-                let row = seq_pos.saturating_sub(1).min(n - 1);
-                let pen = if prev_st == 2 { ge[row] } else { go[row] };
+                let (go, ge) = tracker.deletion_gaps();
+                let pen = if prev_st == 2 { ge } else { go };
                 running -= pen;
                 prev_st = 2;
-                // D consumes 0 sequence bases; update score at current seq position.
-                if let Some(last) = cum.last_mut() {
-                    *last = running;
-                }
+                pending_val = running;
             }
             _ => {}
         }
     }
-
-    // Kadane on `cum[0..=m_len]`: maximize `cum[r] - cum[l]`.
-    let m_len = cum.len() - 1;
-    let mut min_val = cum[0];
-    let mut min_idx = 0usize;
-    let mut best_gain = i32::MIN;
-    let mut best_l = 0usize;
-    let mut best_r = m_len;
-
-    for r in 1..=m_len {
-        let gain = cum[r] - min_val;
-        if gain > best_gain {
-            best_gain = gain;
-            best_l = min_idx;
-            best_r = r;
-        }
-        if cum[r] < min_val {
-            min_val = cum[r];
-            min_idx = r;
+    if cur_idx > 0 {
+        commit_kadane(
+            cur_idx,
+            pending_val,
+            &mut min_val,
+            &mut min_idx,
+            &mut best_gain,
+            &mut best_l,
+            &mut best_r,
+        );
+        if best_gain == i32::MIN {
+            best_r = cur_idx;
         }
     }
 
@@ -1594,6 +2094,30 @@ pub fn slice_alignment_ops(
     tr: usize,
     m: usize,
     params: &ScoringParams,
+) -> AlignmentResult {
+    slice_alignment_ops_with_cigar(seq, aln, tl, tr, m, params, true)
+}
+
+/// Same as `slice_alignment_ops`, optionally deferring `ops_to_cigar` until after quality filters pass.
+pub fn slice_alignment_ops_no_cigar(
+    seq: &[i8],
+    aln: &AlignmentResult,
+    tl: usize,
+    tr: usize,
+    m: usize,
+    params: &ScoringParams,
+) -> AlignmentResult {
+    slice_alignment_ops_with_cigar(seq, aln, tl, tr, m, params, false)
+}
+
+fn slice_alignment_ops_with_cigar(
+    seq: &[i8],
+    aln: &AlignmentResult,
+    tl: usize,
+    tr: usize,
+    m: usize,
+    params: &ScoringParams,
+    build_cigar: bool,
 ) -> AlignmentResult {
     let n = seq.len();
     let tr_clamped = tr.min(n);
@@ -1636,18 +2160,7 @@ pub fn slice_alignment_ops(
 
     let sub_seq = &seq[tl..tr_clamped];
     let sub_len = sub_seq.len();
-    let mut run_len = 1i32;
-    let mut run_lens: Vec<i32> = Vec::with_capacity(sub_len);
-    for i in 0..sub_len {
-        if i > 0 && sub_seq[i] == sub_seq[i - 1] && sub_seq[i] >= 0 {
-            run_len += 1;
-        } else {
-            run_len = 1;
-        }
-        run_lens.push(run_len);
-    }
-
-    let mut sub_pos: usize = 0;
+    let mut tracker = StreamingGapTracker::new(sub_seq, params);
     let mut prev_st: u8 = 0;
     let mut score: i32 = 0;
     for &op in &new_ops {
@@ -1655,24 +2168,21 @@ pub fn slice_alignment_ops(
             b'=' => {
                 score += params.match_score;
                 prev_st = 0;
-                sub_pos += 1;
+                tracker.step_consuming(false);
             }
             b'X' => {
                 score -= params.mismatch_penalty;
                 prev_st = 0;
-                sub_pos += 1;
+                tracker.step_consuming(false);
             }
             b'I' => {
-                let row = sub_pos.min(sub_len - 1);
-                let (go_i, ge_i) = scaled_gap_at(run_lens[row], params);
+                let (go_i, ge_i) = tracker.step_consuming(true);
                 let pen = if prev_st == 1 { ge_i } else { go_i };
                 score -= pen;
                 prev_st = 1;
-                sub_pos += 1;
             }
             b'D' => {
-                let row = sub_pos.saturating_sub(1).min(sub_len - 1);
-                let (go_d, ge_d) = scaled_gap_at(run_lens[row], params);
+                let (go_d, ge_d) = tracker.deletion_gaps();
                 let pen = if prev_st == 2 { ge_d } else { go_d };
                 score -= pen;
                 prev_st = 2;
@@ -1681,7 +2191,11 @@ pub fn slice_alignment_ops(
         }
     }
 
-    let cigar = ops_to_cigar(&new_ops, m);
+    let cigar = if build_cigar {
+        ops_to_cigar(&new_ops, m)
+    } else {
+        String::new()
+    };
     let copy_number = compute_copy_number_from_ops(&new_ops, m);
     let (pct_matches, pct_indels) = compute_alignment_metrics(&new_ops, sub_len);
 
@@ -2046,5 +2560,440 @@ mod tests {
         let ckpt = cyclic_dp_align_checkpointed_banded(&seq, &motif, &params, 128, bw);
         assert_eq!(banded.score, unbanded.score);
         assert_eq!(ckpt.score, unbanded.score);
+    }
+
+    #[test]
+    fn test_extend_border_xdrop_resume_matches_full() {
+        let mut rng = Rng(20261206);
+        let motif: Vec<i8> = (0..180).map(|_| (rng.next_u32() % 4) as i8).collect();
+        let mut seq = simulate_tr(&motif, 20, 0.08, 4242);
+        // Inject homopolymer run and 'N' bases near a split boundary, plus random middle flank,
+        // and trailing TR block so both forward and reverse traverse past split_row=300 and then drop.
+        seq.splice(250..250, [0i8; 9]);
+        seq[600] = 4; // N
+        let flank: Vec<i8> = (0..600).map(|_| (rng.next_u32() % 4) as i8).collect();
+        seq.extend_from_slice(&flank);
+        let rev_motif_seed: Vec<i8> = motif.iter().copied().rev().collect();
+        let tail_tr = simulate_tr(&motif, 6, 0.05, 5151);
+        seq.extend_from_slice(&tail_tr);
+
+        let params = ScoringParams::scan_default();
+        let bw = adaptive_band_width(motif.len());
+        let split_row = 300usize;
+
+        for reverse_seq in [false, true] {
+            let active_motif = if reverse_seq { &rev_motif_seed } else { &motif };
+            for &band in &[None, bw] {
+                for &anchor_end in &[0usize, 120usize] {
+                    let full = if reverse_seq {
+                        extend_border_xdrop_rev(
+                            &seq,
+                            seq.len(),
+                            active_motif,
+                            anchor_end,
+                            &params,
+                            240,
+                            360,
+                            band,
+                        )
+                    } else {
+                        extend_border_xdrop(
+                            &seq,
+                            active_motif,
+                            anchor_end,
+                            &params,
+                            240,
+                            360,
+                            band,
+                        )
+                    };
+
+                    // Run prefix [0..split_row) matching early X-drop exit.
+                    let n = seq.len();
+                    let m = active_motif.len();
+                    let mut prev_m = vec![0i32; m];
+                    let mut prev_i = vec![NEG_INF; m];
+                    let mut prev_d = vec![NEG_INF; m];
+                    let mut curr_m = vec![NEG_INF; m];
+                    let mut curr_i = vec![NEG_INF; m];
+                    let mut curr_d = vec![NEG_INF; m];
+                    let mut row_best_j = 0usize;
+                    let mut cur_s = 0i32;
+                    let mut min_s = 0i32;
+                    let mut locked = band.is_none();
+                    let mut anchor_score = 0i32;
+                    let mut peak_score = NEG_INF;
+                    let mut peak_pos = anchor_end.min(n);
+                    let mut min_after = i32::MAX;
+                    let mut run_len = 1i32;
+                    let mut prev_b = -2i8;
+                    let mut stopped_early = false;
+                    for i in 0..split_row {
+                        let si = if reverse_seq { seq[n - 1 - i] } else { seq[i] };
+                        if i > 0 && si == prev_b && si >= 0 {
+                            run_len += 1;
+                        } else {
+                            run_len = 1;
+                        }
+                        prev_b = si;
+                        let (go_i, ge_i) = scaled_gap_at(run_len, &params);
+                        if !locked
+                            && i >= BAND_WARMUP_ROWS
+                            && (cur_s - min_s >= 20 || i >= MAX_UNBANDED_LOCK_ROWS)
+                        {
+                            locked = true;
+                        }
+                        let row_bw = if locked { band } else { None };
+                        let center = (row_best_j + 1) % m;
+                        let (rs, rj, _) = step_dp_row(
+                            si,
+                            go_i,
+                            ge_i,
+                            active_motif,
+                            &params,
+                            &prev_m,
+                            &prev_i,
+                            &prev_d,
+                            &mut curr_m,
+                            &mut curr_i,
+                            &mut curr_d,
+                            center,
+                            row_bw,
+                        );
+                        cur_s = rs;
+                        if rs < min_s {
+                            min_s = rs;
+                        }
+                        row_best_j = rj;
+                        let pos_1based = i + 1;
+                        if pos_1based == anchor_end {
+                            anchor_score = rs;
+                            peak_score = rs;
+                            peak_pos = anchor_end;
+                            min_after = rs;
+                        } else if pos_1based > anchor_end {
+                            if rs < min_after {
+                                min_after = rs;
+                            }
+                            if rs > peak_score {
+                                peak_score = rs;
+                                peak_pos = pos_1based;
+                            } else if peak_score - rs > 240 || (pos_1based - peak_pos) > 360 {
+                                stopped_early = true;
+                                break;
+                            }
+                        }
+                        std::mem::swap(&mut prev_m, &mut curr_m);
+                        std::mem::swap(&mut prev_i, &mut curr_i);
+                        std::mem::swap(&mut prev_d, &mut curr_d);
+                    }
+                    assert!(
+                        !stopped_early,
+                        "test fixture should stay alive past split_row (rev={reverse_seq})"
+                    );
+                    let resumed = extend_border_xdrop_resume(
+                        &seq,
+                        reverse_seq,
+                        active_motif,
+                        anchor_end,
+                        &params,
+                        240,
+                        360,
+                        band,
+                        split_row,
+                        prev_m,
+                        prev_i,
+                        prev_d,
+                        cur_s,
+                        min_s,
+                        row_best_j,
+                        locked,
+                        anchor_score,
+                        peak_score,
+                        peak_pos,
+                        min_after,
+                        run_len,
+                        prev_b,
+                    );
+                    assert_eq!(
+                        resumed, full,
+                        "resume mismatch (rev={reverse_seq}, band={band:?}, anchor={anchor_end})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_extend_border_xdrop_prefix_then_resume_matches_full() {
+        let mut motif = simulate_tr(&[0, 1, 2, 3, 0, 2, 1, 3], 1, 0.0, 991);
+        while motif.len() < 140 {
+            motif.extend_from_slice(&[0, 0, 0, 1, 2, 3, 4 % 4, 1]);
+        }
+        motif.truncate(140);
+        // Repeat array + homopolymer + N bases + random flank
+        let mut seq = simulate_tr(&motif, 8, 0.04, 4242);
+        seq.extend_from_slice(&[0; 25]);
+        seq.extend_from_slice(&[-1; 5]);
+        let flank = simulate_tr(&[3, 2, 1, 0, 1, 3, 2], 400, 0.45, 7777);
+        seq.extend_from_slice(&flank);
+        let tail_tr = simulate_tr(&motif, 8, 0.04, 8888);
+        seq.extend_from_slice(&tail_tr);
+
+        let rev_motif: Vec<i8> = motif.iter().copied().rev().collect();
+        let params = ScoringParams::scan_default();
+        let bw = adaptive_band_width(motif.len());
+
+        for reverse_seq in [false, true] {
+            let active_motif = if reverse_seq { &rev_motif } else { &motif };
+            for &band in &[None, bw] {
+                for &anchor_end in &[0usize, 120usize] {
+                    let full = if reverse_seq {
+                        extend_border_xdrop_rev(
+                            &seq,
+                            seq.len(),
+                            active_motif,
+                            anchor_end,
+                            &params,
+                            240,
+                            360,
+                            band,
+                        )
+                    } else {
+                        extend_border_xdrop(
+                            &seq,
+                            active_motif,
+                            anchor_end,
+                            &params,
+                            240,
+                            360,
+                            band,
+                        )
+                    };
+                    // Test both early termination (max_rows > seq.len()) and mid-array suspension.
+                    for &max_rows in &[320usize, 1200usize, seq.len() + 64] {
+                        let got = match extend_border_xdrop_prefix(
+                            &seq,
+                            reverse_seq,
+                            active_motif,
+                            anchor_end,
+                            &params,
+                            240,
+                            360,
+                            band,
+                            max_rows,
+                        ) {
+                            ExtendPrefixOutcome::Done(r) => r,
+                            ExtendPrefixOutcome::Suspended(st) => extend_border_xdrop_resume(
+                                &seq,
+                                reverse_seq,
+                                active_motif,
+                                anchor_end,
+                                &params,
+                                240,
+                                360,
+                                band,
+                                st.start_row,
+                                st.prev_m,
+                                st.prev_i,
+                                st.prev_d,
+                                st.cur_s,
+                                st.min_s,
+                                st.row_best_j,
+                                st.locked,
+                                st.anchor_score,
+                                st.peak_score,
+                                st.peak_pos,
+                                st.min_after,
+                                st.run_len,
+                                st.prev_b,
+                            ),
+                        };
+                        assert_eq!(
+                            got, full,
+                            "prefix+resume mismatch (rev={reverse_seq}, band={band:?}, anchor={anchor_end}, max_rows={max_rows})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_streaming_phase3_helpers_match_reference() {
+        let params = ScoringParams::scan_default();
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_u32 = || -> u32 {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) >> 32) as u32
+        };
+
+        let ref_split = |seq: &[i8], ops: &[u8], m: usize| -> (i32, i32) {
+            if seq.is_empty() || ops.is_empty() || m == 0 {
+                return (0, 0);
+            }
+            let (go, ge) = compute_scaled_gaps(seq, &params);
+            let n = seq.len();
+            let mut seq_pos = 0usize;
+            let mut motif_adv = 0usize;
+            let mut prev_st = 0u8;
+            let mut c1 = 0i32;
+            let mut tail = 0i32;
+            for &op in ops {
+                let (delta, adv) = match op {
+                    b'=' => { seq_pos += 1; prev_st = 0; (params.match_score, true) }
+                    b'X' => { seq_pos += 1; prev_st = 0; (-params.mismatch_penalty, true) }
+                    b'I' => {
+                        let row = seq_pos.min(n - 1);
+                        seq_pos += 1;
+                        let pen = if prev_st == 1 { ge[row] } else { go[row] };
+                        prev_st = 1;
+                        (-pen, false)
+                    }
+                    b'D' => {
+                        let row = seq_pos.saturating_sub(1).min(n - 1);
+                        let pen = if prev_st == 2 { ge[row] } else { go[row] };
+                        prev_st = 2;
+                        (-pen, true)
+                    }
+                    _ => (0, false),
+                };
+                if motif_adv < m { c1 += delta; } else { tail += delta; }
+                if adv { motif_adv += 1; }
+            }
+            (c1, tail)
+        };
+
+        let ref_trim = |seq: &[i8], ops: &[u8]| -> (usize, usize) {
+            let n = seq.len();
+            if n == 0 || ops.is_empty() {
+                return (0, n);
+            }
+            let (go, ge) = compute_scaled_gaps(seq, &params);
+            let mut cum = vec![0i32];
+            let mut seq_pos = 0usize;
+            let mut prev_st = 0u8;
+            let mut running = 0i32;
+            for &op in ops {
+                match op {
+                    b'=' => { running += params.match_score; seq_pos += 1; prev_st = 0; cum.push(running); }
+                    b'X' => { running -= params.mismatch_penalty; seq_pos += 1; prev_st = 0; cum.push(running); }
+                    b'I' => {
+                        let row = seq_pos.min(n - 1);
+                        let pen = if prev_st == 1 { ge[row] } else { go[row] };
+                        running -= pen; seq_pos += 1; prev_st = 1; cum.push(running);
+                    }
+                    b'D' => {
+                        let row = seq_pos.saturating_sub(1).min(n - 1);
+                        let pen = if prev_st == 2 { ge[row] } else { go[row] };
+                        running -= pen; prev_st = 2;
+                        if let Some(last) = cum.last_mut() { *last = running; }
+                    }
+                    _ => {}
+                }
+            }
+            let m_len = cum.len() - 1;
+            let mut min_val = cum[0];
+            let mut min_idx = 0usize;
+            let mut best_gain = i32::MIN;
+            let mut best_l = 0usize;
+            let mut best_r = m_len;
+            for r in 1..=m_len {
+                let gain = cum[r] - min_val;
+                if gain > best_gain {
+                    best_gain = gain;
+                    best_l = min_idx;
+                    best_r = r;
+                }
+                if cum[r] < min_val {
+                    min_val = cum[r];
+                    min_idx = r;
+                }
+            }
+            if best_r <= best_l { (0, n) } else { (best_l, best_r.min(n)) }
+        };
+
+        for case in 0..500usize {
+            let n = 1 + (next_u32() as usize % 200);
+            let mut seq = Vec::with_capacity(n);
+            let mut i = 0usize;
+            while i < n {
+                let b = match next_u32() % 7 {
+                    0 => -1i8,
+                    _ => (next_u32() % 4) as i8,
+                };
+                let rep = if (next_u32() % 5) == 0 { 1 + (next_u32() as usize % 6) } else { 1 };
+                for _ in 0..rep {
+                    if seq.len() < n {
+                        seq.push(b);
+                    }
+                }
+                i += rep;
+            }
+            let mut ops = Vec::new();
+            // Inject leading deletions on even cases and only-deletion edge cases.
+            if case % 50 == 0 {
+                ops.extend_from_slice(&[b'D', b'D']);
+            } else if case % 2 == 0 {
+                ops.push(b'D');
+            }
+            if case % 50 != 0 {
+                let mut consumed = 0usize;
+                while consumed < n {
+                    let r = next_u32() % 20;
+                    if r < 11 {
+                        ops.push(b'=');
+                        consumed += 1;
+                    } else if r < 15 {
+                        ops.push(b'X');
+                        consumed += 1;
+                    } else if r < 17 {
+                        ops.push(b'I');
+                        consumed += 1;
+                    } else {
+                        ops.push(b'D');
+                        if next_u32() % 3 == 0 {
+                            ops.push(b'D');
+                        }
+                    }
+                }
+                if case % 3 == 0 {
+                    ops.extend_from_slice(&[b'D', b'D']);
+                }
+            }
+            let m = 1 + (next_u32() as usize % 30);
+            assert_eq!(
+                split_copy1_and_tail_score(&seq, &ops, m, &params),
+                ref_split(&seq, &ops, m),
+                "split mismatch on case {case}"
+            );
+            assert_eq!(
+                trim_negative_flanks_from_ops(&seq, &ops, &params),
+                ref_trim(&seq, &ops),
+                "trim mismatch on case {case}"
+            );
+            let full_aln = AlignmentResult {
+                score: 0,
+                start_j: (next_u32() as usize) % m,
+                ops: ops.clone(),
+                cigar: String::new(),
+                copy_number: 1.0,
+                pct_matches: 100,
+                pct_indels: 0,
+            };
+            let tl = (next_u32() as usize) % n;
+            let tr = tl + 1 + ((next_u32() as usize) % (n - tl));
+            let sliced = slice_alignment_ops_no_cigar(&seq, &full_aln, tl, tr, m, &params);
+            let sub = &seq[tl..tr];
+            let expected_s = ref_split(sub, &sliced.ops, usize::MAX);
+            assert_eq!(
+                sliced.score,
+                expected_s.0 + expected_s.1,
+                "slice score mismatch on case {case}"
+            );
+        }
     }
 }
