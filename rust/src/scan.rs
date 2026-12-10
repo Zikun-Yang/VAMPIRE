@@ -56,7 +56,6 @@ fn adv_prof_time<R>(counter: &std::sync::atomic::AtomicU64, f: impl FnOnce() -> 
 pub struct ScanConfig {
     pub ksizes: Vec<usize>,
     pub max_period: usize,
-    pub rolling_win_size: usize,
     pub min_smoothness: i32,
     pub seq_win_size: usize,
     pub seq_ovlp_size: usize,
@@ -8381,8 +8380,7 @@ mod tests {
         ScanConfig {
             ksizes: vec![17, 13, 9, 5, 3],
             max_period: 1000,
-            rolling_win_size: 5,
-            min_smoothness: 60,
+            min_smoothness: 50,
             seq_win_size: 5_000_000,
             seq_ovlp_size: 100_000,
             scoring: ScoringParams::scan_default(),

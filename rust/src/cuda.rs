@@ -6955,7 +6955,6 @@ mod tests {
         let strict_scan = ScanConfig {
             ksizes: vec![9, 5],
             max_period: 100,
-            rolling_win_size: 5,
             min_smoothness: 10,
             seq_win_size: 10_000,
             seq_ovlp_size: 1_000,

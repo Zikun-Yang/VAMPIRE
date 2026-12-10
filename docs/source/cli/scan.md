@@ -2,7 +2,7 @@
 
 Scan and annotate tandem repeats (TRs) across a genome or long sequences.
 
-This subcommand performs a genome-wide (or sequence-wide) scan to detect tandem repeat regions. It uses a multi-scale k-mer smoothness approach to identify candidate TR loci, followed by banded dynamic programming alignment to annotate period, copy number for each locus.
+`vampire scan` uses an in-memory Rust engine (with optional CUDA GPU acceleration) to detect TR regions by multi-scale k-mer periodicity and annotate each locus by cyclic dynamic programming, producing full repeat boundaries, consensus motifs, copy numbers, and CIGAR alignments.
 
 ## Usage
 
@@ -13,14 +13,19 @@ vampire scan [options] <input.fa> <output_prefix>
 ## Examples
 
 ```bash
-# Basic scan with 8 threads
+# Basic scan with 8 threads (supports plain .fa or gzipped .fa.gz)
 vampire scan -t 8 genome.fa genome_scan
+vampire scan -t 8 genome.fa.gz genome_scan
+
+# Scan with CUDA GPU acceleration (fails if CUDA is unavailable when --gpu-strict is set)
+vampire scan --gpu --gpu-strict -t 16 genome.fa genome_scan
 
 # Scan with custom alignment scoring parameters
-vampire scan --match-score 2 --mismatch-penalty 4 --gap-open-penalty 7 --gap-open-penalty 4 -s 40 genome.fa genome_scan
+vampire scan --match-score 2 --mismatch-penalty 4 --gap-open-penalty 7 --gap-extend-penalty 4 -s 40 genome.fa genome_scan
 
-# Output BED12 format with additional annotation columns
+# Output BED12+1 format + AutoSql schema for genome browsers / BigBed
 vampire scan --format bed genome.fa genome_scan
+bedToBigBed -type=bed12+1 -as=genome_scan.as genome_scan.bed chrom.sizes genome_scan.bb
 
 # Output secondary motifs when alignment score reaches 80% of the primary motif
 vampire scan --secondary 0.8 genome.fa genome_scan
@@ -53,21 +58,21 @@ This interactive HTML report contains three tabs: `Summary`, `Distribution` and 
 
 The `Summary` tab provides an overview of the tandem repeat (TR) scanning run, including the executed command, parameter settings, and key statistics. The "Smoothness Score" panel visualizes the distribution of k-mer smoothness scores across different k-mer sizes, indicating the proportion of genomic regions passing the periodicity threshold. The "Called Tandem Repeats" section reports the number of raw, polished, and final TR calls after successive filtering stages.
 
-![anno workflow](../_static/img/cli/scan_web_summary_p1.png) 
+![scan summary tab](../_static/img/cli/scan_web_summary_p1.png)
 
-The `Distribution` tab displays the genomic landscape of detected tandem repeats across all chromosomes. The interactive ideogram shows TR density as a fraction of each chromosome (TR Fraction), with red bars indicating repeat-rich regions, such as centromere regions. Users can toggle between different metrics (e.g., TR fration, median TR length, median motif length) to explore chromosome-specific TR distribution patterns.
+The `Distribution` tab displays the genomic landscape of detected tandem repeats across all chromosomes. The interactive ideogram shows TR density as a fraction of each chromosome (TR fraction), with red bars indicating repeat-rich regions, such as centromere regions. Users can toggle between different metrics (e.g., TR fraction, median TR length, median motif length) to explore chromosome-specific TR distribution patterns.
 
-![anno workflow](../_static/img/cli/scan_web_summary_p2.png) 
+![scan distribution tab](../_static/img/cli/scan_web_summary_p2.png)
 
 The `Motif` tab presents detailed characterization of the detected repeat motifs. Includes histograms of TR length/period and sequence entropy, bubble charts of enriched canonical motifs ranked by TR number or total copy number, and a sortable table of the largest tandem repeats by copy number.
 
-![anno workflow](../_static/img/cli/scan_web_summary_p3.png) 
+![scan motif tab](../_static/img/cli/scan_web_summary_p3.png)
 
 ## Arguments
 
 | Argument | Description |
 |----------|-------------|
-| `input` | Input FASTA file to scan for tandem repeats |
+| `input` | Input FASTA file to scan for tandem repeats (supports plain FASTA and gzipped `.fa.gz`) |
 | `prefix` | Output prefix for all result files |
 
 ## Options
@@ -76,18 +81,24 @@ The `Motif` tab presents detailed characterization of the detected repeat motifs
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-t, --thread, --threads` | `8` | Number of threads |
-| `--debug` | `False` | Output debug info and keep temporary files |
-| `--seq-win-size` | `5000000` | Window sequence size for scanning (bp) |
-| `--seq-ovlp-size` | `100000` | Overlap sequence size between consecutive windows (bp) |
-| `-j, --job` | `None` | Job directory for temporary files |
+| `-t, --thread, --threads` | `8` | Number of CPU threads (`>= 1`) |
+| `--debug` | `False` | Output debug logs and keep temporary files |
+| `--seq-win-size` | `5000000` | Window size for scanning (bp) |
+| `--seq-ovlp-size` | `100000` | Overlap between consecutive scanning windows (bp) |
+| `-j, --job` | `None` | Temporary job directory (existing directories at this path are cleared and reused) |
+
+### GPU Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--gpu` | `False` | Use CUDA GPU acceleration when available |
+| `--gpu-strict` | `False` | Fail instead of falling back to CPU when `--gpu` is set and CUDA is unavailable |
 
 ### Candidate Finding Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--ksize` | `17,13,9,5,3` | Comma-separated list of k-mer sizes for candidate detection. Smaller k-mer sizes improve sensitivity for long-period TRs. |
-| `--rolling-win-size` | `5` | Rolling window size to compute smoothness score |
+| `--ksize` | `17,13,9,5,3` | Comma-separated k-mer sizes. Larger `k` extends unambiguous detection for longer periods; smaller `k` improves sensitivity for short or diverged arrays. |
 | `--min-smoothness` | `50` | Minimum smoothness score to call a candidate region |
 
 ### Alignment Options
@@ -103,19 +114,23 @@ The `Motif` tab presents detailed characterization of the detected repeat motifs
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-p, --max-period` | `1000` | Maximum period (motif length) for output |
-| `-s, --min-score` | `50` | Minimum alignment score for output |
-| `-c, --min-copy` | `1.5` | Minimum copy number for output |
-| `--secondary` | `1.0` | Minimum secondary annotation score relative to primary. Set to `1.0` to disable secondary annotation. |
-| `--format` | `trf` | Output format (`brief`, `trf`, or `bed`) |
-| `--skip-cigar` | `False` | Skip CIGAR string in output |
+| `-p, --max-period` | `1000` | Maximum repeat period (motif length) to report (`>= 1`) |
+| `-s, --min-score` | `50` | Minimum alignment score to report (`>= 0`) |
+| `-c, --min-copy` | `1.5` | Minimum copy number to report (`>= 1.0`) |
+| `--secondary` | `1.0` | Minimum secondary hit score relative to the overlapping primary hit (`0.0–1.0`). Set to `1.0` to report only non-redundant primary hits. |
+| `--format` | `trf` | Output schema (`brief`, `trf`, or `bed`). With `bed`, also writes `<prefix>.bed` and `<prefix>.as`. |
+| `--skip-cigar` | `False` | Output `.` instead of CIGAR strings and skip CIGAR-level merging |
 | `--skip-report` | `False` | Skip HTML report generation |
 
 ## Output Files
 
 Results are written with the provided `<prefix>`:
 
-- `<prefix>.tsv` — Main annotation table (TRF-like format by default; columns depend on `--format` and `--skip-cigar`)
-- `<prefix>.bed` — BED-format annotation, generated only when `--format bed` is set
-- `<prefix>.web_summary.html` — Interactive HTML report (unless `--skip-report` is set or no repeats are detected)
-- `<prefix>.log` — Run log
+- **`<prefix>.tsv`** — Main annotation table (columns depend on `--format`):
+  - `trf` (default, 17 columns, 1-based closed coordinates): `chrom`, `start`, `end`, `period`, `copyNumber`, `consensusSize`, `percentMatches`, `percentIndels`, `score`, `A`, `C`, `G`, `T`, `entropy`, `motif`, `sequence`, `cigar`
+  - `brief` (7 columns, 1-based closed coordinates): `chrom`, `start`, `end`, `period`, `copyNumber`, `score`, `motif`
+  - `bed` (24 columns, 0-based `start` / 1-based `end`): BED12 columns (`chrom`, `start`, `end`, `motif`, `pseudoScore`, `strand`, `thickStart`, `thickEnd`, `itemRgb`, `blockCount`, `blockSizes`, `blockStarts`) followed by `period`, `copyNumber`, `percentMatches`, `percentIndels`, `score`, `A`, `C`, `G`, `T`, `entropy`, `sequence`, `cigar`
+- **`<prefix>.bed`** *(when `--format bed`)* — Headerless BED12+1 track sorted-ready for genome browsers: column 4 stores a compact label (`motif_summary|periodbp|copyNumber`), column 9 stores a batch-independent RGB color reflecting motif sequence and strand, and column 13 stores the full untruncated `motif`.
+- **`<prefix>.as`** *(when `--format bed`)* — UCSC AutoSql schema describing the BED12+1 format for BigBed conversion (`bedToBigBed -type=bed12+1 -as=<prefix>.as`).
+- **`<prefix>.web_summary.html`** — Interactive HTML report (omitted when `--skip-report` is set or no repeats are detected).
+- **`<prefix>.log`** — Run log.

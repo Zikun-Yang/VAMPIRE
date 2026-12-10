@@ -252,12 +252,46 @@ def run_scan(cfg: dict[str, Any]) -> None:
         logger.error(f"ERROR: {msg}")
         raise ValueError(msg)
 
+    threads = int(cfg["threads"])
+    if threads < 1:
+        msg = "Number of threads must be >= 1"
+        logger.error(f"ERROR: {msg}")
+        raise ValueError(msg)
+
+    max_period = int(cfg["max_period"])
+    if max_period < 1:
+        msg = "Maximum period must be >= 1"
+        logger.error(f"ERROR: {msg}")
+        raise ValueError(msg)
+
+    min_score = int(cfg["min_score"])
+    if min_score < 0:
+        msg = "Minimum alignment score must be >= 0"
+        logger.error(f"ERROR: {msg}")
+        raise ValueError(msg)
+
+    min_copy = float(cfg["min_copy"])
+    if min_copy < 1.0:
+        msg = "Minimum copy number must be >= 1.0"
+        logger.error(f"ERROR: {msg}")
+        raise ValueError(msg)
+
+    secondary = float(cfg["secondary"])
+    if not (0.0 <= secondary <= 1.0):
+        msg = "Secondary threshold must be between 0.0 and 1.0"
+        logger.error(f"ERROR: {msg}")
+        raise ValueError(msg)
+
     fmt = cfg["format"]
     if fmt not in _HEADERS:
         raise ValueError(f"Unsupported format {fmt!r}; expected one of {list(_HEADERS)}")
     header = _HEADERS[fmt]
 
     ksizes = [int(k) for k in cfg["ksize"]]
+    if not ksizes or any(k < 1 for k in ksizes):
+        msg = "k-mer sizes must be positive integers"
+        logger.error(f"ERROR: {msg}")
+        raise ValueError(msg)
     collect_stats = not bool(cfg.get("skip_report", False))
     save_distance = os.getenv("VAMPIRE_SAVE_DISTANCE") == "1"
     distance_dir: Path | None = None
@@ -324,8 +358,7 @@ def run_scan(cfg: dict[str, Any]) -> None:
                 hits, stats = _rust_scan_sequences(
                     batch,
                     ksizes=ksizes,
-                    max_period=int(cfg["max_period"]),
-                    rolling_win_size=int(cfg["rolling_win_size"]),
+                    max_period=max_period,
                     min_smoothness=int(cfg["min_smoothness"]),
                     seq_win_size=seq_win_size,
                     seq_ovlp_size=seq_ovlp_size,
@@ -333,11 +366,11 @@ def run_scan(cfg: dict[str, Any]) -> None:
                     mismatch_penalty=mismatch_penalty,
                     gap_open_penalty=gap_open_penalty,
                     gap_extend_penalty=gap_extend_penalty,
-                    min_score=int(cfg["min_score"]),
-                    min_copy=float(cfg["min_copy"]),
-                    secondary=float(cfg["secondary"]),
+                    min_score=min_score,
+                    min_copy=min_copy,
+                    secondary=secondary,
                     skip_cigar=bool(cfg["skip_cigar"]),
-                    threads=int(cfg["threads"]),
+                    threads=threads,
                     collect_stats=collect_stats,
                     gpu=bool(cfg.get("gpu", False)),
                     gpu_strict=bool(cfg.get("gpu_strict", False)),

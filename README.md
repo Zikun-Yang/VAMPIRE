@@ -53,7 +53,7 @@ Read [the documentation](https://vampire-tr.readthedocs.io/en/latest/index.html)
 
 - **Beyond Copy Number:** VAMPIRE uncovers not only copy number but also internal variation.
 - **Flexible and Comprehensive:** Its customizable parameters support the annotation of a wide range of TRs, from short tandem repeats (STRs) and variable number tandem repeats (VNTRs) to megabase-scale satellite arrays.
-- **Analysis Ecosytem:** VAMPIRE contains `vp.anno.pp`, `vp.anno.pl`, `vp.anno.tl` modules for analysis and plotting.
+- **Analysis Ecosystem:** VAMPIRE contains `vp.anno.pp`, `vp.anno.pl`, `vp.anno.tl` modules for analysis and plotting.
 
 ## <a name="install"></a>Installation
 
@@ -70,13 +70,16 @@ VAMPIRE contains several subcommands. Here we list `scan`, `anno`, `generator` a
 
 ### <a name="scan"></a>scan - Annotate TRs on genome
 
-VAMPIRE can scan genome assemblies or long sequences to detect tandem repeat (TR) loci. It uses a multi-scale k-mer smoothness approach to identify candidate regions, followed by banded alignment to annotate period and copy number for each locus.
+VAMPIRE scans genome assemblies or long sequences (plain `.fa` or gzipped `.fa.gz`) using an in-memory Rust engine with optional CUDA GPU acceleration to detect tandem repeat (TR) loci and annotate motifs, copy numbers, and CIGAR alignments.
 
 ```sh
 # Scan a genome with 8 threads
 vampire scan -t 8 genome.fa genome_scan
 
-# Output results in BED format
+# Accelerate scanning with CUDA GPU
+vampire scan --gpu -t 16 genome.fa.gz genome_scan
+
+# Export BED12+1 and AutoSql schema for genome browsers / BigBed
 vampire scan --format bed genome.fa genome_scan
 ```
 
@@ -128,7 +131,7 @@ For detailed description of options, please see [VAMPIRE Docs](https://vampire-t
 - TRs with very low copy numbers may be challenging to annotate accurately due to the limited availability of k-mers.
 -->
 
-## <a name="cite"></a>Citating VAMPIRE
+## <a name="cite"></a>Citing VAMPIRE
 
 If you use VAMPIRE in your work, please cite:
 > To be updated

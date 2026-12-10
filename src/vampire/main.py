@@ -109,7 +109,6 @@ def main():
     # Candidate Finding Options
     candidate_group = parser_scan.add_argument_group("Candidate Finding Options")
     candidate_group.add_argument("--ksize", type=_parse_int_list, default=[17, 13, 9, 5, 3], help="List of k-mer sizes for detect, e.g. --ksize 17,13,9,5,3 [17, 13, 9, 5, 3]")
-    candidate_group.add_argument("--rolling-win-size", type=int, default=5, help="Rolling window size to compute smoothness score [5]")
     candidate_group.add_argument("--min-smoothness", type=int, default=50, help="Minimum smoothness score to call candidates [50]")
 
     # Alignment Options
@@ -125,8 +124,8 @@ def main():
     output_group.add_argument("-s", "--min-score", dest="min_score", type=int, default=50, help="Minimum alignment score for output [50]")
     output_group.add_argument("-c", "--min-copy", dest="min_copy", type=float, default=1.5, help="Minimum copy number for output [1.5]")
     output_group.add_argument("--secondary", type=float, default=1.0, help="Minimum secondary annotation score compared with primary, set to 1 if no secondary annotation is needed [1.0]")
-    output_group.add_argument("--format", type=str, choices=["brief", "trf", "bed"], default="trf", help="Output format [trf]") # TODO
-    output_group.add_argument("--skip-cigar", action="store_true", default=False, help="Skip cigar string output [False]") # TODO
+    output_group.add_argument("--format", type=str, choices=["brief", "trf", "bed"], default="trf", help="Output format [trf]")
+    output_group.add_argument("--skip-cigar", action="store_true", default=False, help="Skip cigar string output [False]")
     output_group.add_argument("--skip-report", action="store_true", default=False, help="Skip HTML report generation [False]")
 
     # ------------------------------------------------------------

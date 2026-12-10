@@ -19,6 +19,15 @@ tocdepth: 0
 
 ### **Unreleased**
 
+#### New Features
+- Rebuilt `vampire scan` with an in-memory Rust/Rayon engine (`_core`) and optional CUDA GPU acceleration (`--gpu`, `--gpu-strict`), eliminating intermediate temporary TSV files.
+- Added streaming gzipped FASTA (`.fa.gz`) input support for `vampire scan`.
+- Added BED12+1 (`<prefix>.bed`) and matching AutoSql (`<prefix>.as`) export under `scan --format bed` with batch-independent, motif- and strand-aware RGB coloring for genome browsers and `bedToBigBed`.
+
+#### Improvements
+- Upgraded `scan` alignment and post-processing with dynamic band unlocking, score-driven diffusion X-drop extension, same-strand overlap splicing and contained patching, and higher-order repeat (HOR) periodicity detection for accurate centromere annotation.
+- Removed the unused `--rolling-win-size` option from `vampire scan` and aligned `min_smoothness = 50` between the CLI and Python/Rust APIs.
+
 #### Breaking changes
 - `anno.tl.haplotype_neighbor()` now combines the metrics in **distance space**
   before building the kNN graph, instead of converting each metric into a

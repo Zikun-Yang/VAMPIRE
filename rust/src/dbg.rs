@@ -1172,7 +1172,6 @@ pub fn discover_motifs_track_b(
     let mut scan_cfg = ScanConfig {
         ksizes: vec![17, 13, 9, 5, 3],
         max_period,
-        rolling_win_size: 100,
         min_smoothness: 3,
         seq_win_size: 50_000,
         seq_ovlp_size: 5_000,
@@ -1186,9 +1185,8 @@ pub fn discover_motifs_track_b(
         gpu: false,
         gpu_strict: false,
     };
-    // For short loci (<100 bp, e.g. 001/004/005), smaller rolling window improves sensitivity
+    // For short loci (<200 bp, e.g. 001/004/005), lower smoothness and score thresholds improve sensitivity
     if max_len < 200 {
-        scan_cfg.rolling_win_size = max_len.clamp(10, 100);
         scan_cfg.min_smoothness = 2;
         scan_cfg.min_score = 12;
     }

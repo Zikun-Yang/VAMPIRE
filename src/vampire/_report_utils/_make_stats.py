@@ -110,7 +110,6 @@ def make_stats(params: dict) -> dict:
             scan_extra = {
                 "KSIZES": ", ".join(map(str, params["ksize"])),
                 "MAX_PERIOD": params["max_period"],
-                "ROLLING_WINDOW_SIZE": params["rolling_win_size"],
                 "MIN_SMOOTHNESS_SCORE": params["min_smoothness"],
                 "ALIGNMENT_PARAMETERS": f"{params['match_score']}, {params['mismatch_penalty']}, {params['gap_open_penalty']}, {params['gap_extend_penalty']}",
                 "MIN_ALIGNMENT_SCORE": params["min_score"],
