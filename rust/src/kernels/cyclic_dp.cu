@@ -97,7 +97,11 @@ struct ExtendStateGpu {
     int prev_si;
     u32 locked;
     u32 stopped;
-    u32 _pad;
+    int band_peak_s;
+    u32 unlocked_rows;
+    u32 rows_done;
+    u32 _pad0;
+    u32 _pad1;
 };
 
 struct RefineTaskDesc {
@@ -1988,6 +1992,71 @@ __device__ __forceinline__ void warp_step_compact_band_reg_trace(
     load_compact_regs_from_smem(lane, width, tmp_bc_m, tmp_bc_i, tmp_bc_d, rm, ri, rd);
 }
 
+__device__ __forceinline__ void band_lock_thresholds_dev(
+    const ScoringParamsGpu& p,
+    int& lock_gain,
+    int& unlock_drop
+) {
+    int ms = (p.match_score > 1) ? p.match_score : 1;
+    int mm = (p.mismatch_penalty > 1) ? p.mismatch_penalty : 1;
+    int ge = (p.gap_extend_penalty > 1) ? p.gap_extend_penalty : 1;
+    lock_gain = 10 * ms;
+    int d_null_x4 = 3 * mm - ms;
+    if (4 * ge < d_null_x4) d_null_x4 = 4 * ge;
+    if (d_null_x4 < 2 * ms) d_null_x4 = 2 * ms;
+    unlock_drop = 5 * d_null_x4;
+    if (unlock_drop < lock_gain) unlock_drop = lock_gain;
+}
+
+__device__ __forceinline__ void warp_unpack_compact_to_full_smem(
+    int lane,
+    int m,
+    int width,
+    int prev_start_j,
+    bool& reg_active,
+    bool& prev_is_compact,
+    const int (&rm)[4],
+    const int (&ri)[4],
+    const int (&rd)[4],
+    int*& prev_m,
+    int*& prev_i,
+    int*& prev_d,
+    int*& curr_m,
+    int*& curr_i,
+    int*& curr_d,
+    int* bp_m,
+    int* bp_i,
+    int* bp_d
+) {
+    if (reg_active) {
+        save_compact_regs_to_row(lane, m, width, prev_start_j, rm, ri, rd, prev_m);
+        __syncwarp(0xffffffffu);
+        reg_active = false;
+        prev_is_compact = false;
+    } else if (prev_is_compact) {
+        int* dst_m = (bp_m == prev_m) ? curr_m : prev_m;
+        int* dst_i = dst_m + m;
+        int* dst_d = dst_i + m;
+        for (int j = lane; j < 3 * m; j += 32) {
+            dst_m[j] = VAMPIRE_NEG_INF;
+        }
+        __syncwarp(0xffffffffu);
+        for (int step = lane; step < width; step += 32) {
+            int j = prev_start_j + step;
+            if (j >= m) j -= m;
+            dst_m[j] = bp_m[step];
+            dst_i[j] = bp_i[step];
+            dst_d[j] = bp_d[step];
+        }
+        __syncwarp(0xffffffffu);
+        if (dst_m != prev_m) {
+            curr_m = prev_m; curr_i = prev_i; curr_d = prev_d;
+            prev_m = dst_m; prev_i = dst_i; prev_d = dst_d;
+        }
+        prev_is_compact = false;
+    }
+}
+
 __device__ __forceinline__ int warp_forward_2row_smem(
     int lane,
     const s8* seq,
@@ -2015,7 +2084,13 @@ __device__ __forceinline__ int warp_forward_2row_smem(
 
     int best_s = 0;
     int min_s = 0;
-    bool locked = (bw == 0);
+    int band_peak_s = 0;
+    u32 unlocked_rows = 0u;
+    int width = (bw > 0) ? (2 * bw + 1) : m;
+    bool band_enabled = (bw > 0) && (width < m);
+    bool locked = !band_enabled;
+    int lock_gain = 0, unlock_drop = 0;
+    band_lock_thresholds_dev(p, lock_gain, unlock_drop);
     int best_j = 0;
     int best_st = 0;
     int run_len = 0;
@@ -2024,7 +2099,7 @@ __device__ __forceinline__ int warp_forward_2row_smem(
     int prev2_start_j = -1;
     bool prev_is_compact = false;
     bool reg_active = false;
-    bool can_reg = (bw > 0 && bw <= 52 && (2 * bw + 1) < m);
+    bool can_reg = (bw > 0 && bw <= 52 && width < m);
     int rm[4], ri[4], rd[4];
     int prev_start_j = 0;
     int* bp_m = nullptr;
@@ -2033,7 +2108,6 @@ __device__ __forceinline__ int warp_forward_2row_smem(
     int* bc_m = nullptr;
     int* bc_i = nullptr;
     int* bc_d = nullptr;
-    int width = (bw > 0) ? (2 * bw + 1) : m;
 
     int cached_s = 0;
     for (u32 i = 0; i < n; ++i) {
@@ -2052,15 +2126,26 @@ __device__ __forceinline__ int warp_forward_2row_smem(
         int gap_open, gap_extend;
         scaled_gap_at_dev(run_len, p, gap_open, gap_extend);
 
-        if (!locked && (int)i >= BAND_WARMUP_ROWS && (best_s - min_s >= 20 || (int)i >= MAX_UNBANDED_LOCK_ROWS)) {
+        if (!locked && band_enabled && (int)unlocked_rows >= BAND_WARMUP_ROWS
+            && ((i64)best_s - (i64)min_s >= (i64)lock_gain || (int)unlocked_rows >= MAX_UNBANDED_LOCK_ROWS))
+        {
             locked = true;
+            band_peak_s = best_s;
         }
-        bool use_full = (bw == 0) || (!locked) || (width >= m);
+        bool use_full = (!band_enabled) || (!locked);
         int center_j = best_j + 1;
         if (center_j >= m) center_j = 0;
         int rs = 0, rj = 0, rst = 0, cur_sj = -1;
         bool need_sync = true;
         if (use_full) {
+            if (prev_is_compact) {
+                warp_unpack_compact_to_full_smem(
+                    lane, m, width, prev_start_j,
+                    reg_active, prev_is_compact, rm, ri, rd,
+                    prev_m, prev_i, prev_d, curr_m, curr_i, curr_d,
+                    bp_m, bp_i, bp_d
+                );
+            }
             warp_step_dp_row_notrace(
                 lane, si, m, gap_open, gap_extend, p, s_motif,
                 prev_m, prev_i, prev_d, curr_m, curr_i, curr_d,
@@ -2116,7 +2201,18 @@ __device__ __forceinline__ int warp_forward_2row_smem(
             prev_start_j = start_j;
         }
         best_s = rs;
-        if (rs < min_s) min_s = rs;
+        if (locked) {
+            if (rs > band_peak_s) {
+                band_peak_s = rs;
+            } else if (band_enabled && ((i64)band_peak_s - (i64)rs) >= (i64)unlock_drop) {
+                locked = false;
+                min_s = rs;
+                unlocked_rows = 0u;
+            }
+        } else {
+            unlocked_rows += 1u;
+            if (rs < min_s) min_s = rs;
+        }
         best_j = rj;
         best_st = rst;
         prev2_start_j = prev1_start_j;
@@ -2280,6 +2376,9 @@ extern "C" __global__ void extend_border_xdrop_batch_kernel(
     bool compact_smem = (desc.save_state & 2u) != 0u;
     int bw = (int)desc.band_half_width;
     int width = (bw > 0) ? (2 * bw + 1) : m;
+    bool band_enabled = (bw > 0) && (width < m);
+    int lock_gain = 0, unlock_drop = 0;
+    band_lock_thresholds_dev(p, lock_gain, unlock_drop);
 
     int* s_warp = smem + (u64)warp_id * (u64)smem_stride_ints;
     int* prev_m = s_warp;
@@ -2297,6 +2396,8 @@ extern "C" __global__ void extend_border_xdrop_batch_kernel(
     ExtendStateGpu st_local;
     if (desc.resume_flag) {
         st_local = states[t];
+        if (!band_enabled) st_local.locked = 1u;
+        st_local.rows_done = 0u;
         if (st_local.stopped) return;
         if (compact_smem) {
             for (int j = lane; j < m; j += 32) {
@@ -2320,9 +2421,13 @@ extern "C" __global__ void extend_border_xdrop_batch_kernel(
         st_local.row_best_j = 0;
         st_local.run_len = 1;
         st_local.prev_si = -128;
-        st_local.locked = (desc.band_half_width == 0u) ? 1u : 0u;
+        st_local.locked = band_enabled ? 0u : 1u;
         st_local.stopped = 0u;
-        st_local._pad = 0u;
+        st_local.band_peak_s = 0;
+        st_local.unlocked_rows = 0u;
+        st_local.rows_done = 0u;
+        st_local._pad0 = 0u;
+        st_local._pad1 = 0u;
         for (int j = lane; j < m; j += 32) {
             prev_m[j] = 0;
             prev_i[j] = VAMPIRE_NEG_INF;
@@ -2332,6 +2437,8 @@ extern "C" __global__ void extend_border_xdrop_batch_kernel(
     }
     __syncwarp(0xffffffffu);
 
+    bool unlocked_early = false;
+    u32 completed_rows = 0u;
     int prev1_start_j = -1;
     int prev2_start_j = -1;
     bool prev_is_compact = false;
@@ -2364,12 +2471,14 @@ extern "C" __global__ void extend_border_xdrop_batch_kernel(
         int gap_open, gap_extend;
         scaled_gap_at_dev(st_local.run_len, p, gap_open, gap_extend);
 
-        if (!st_local.locked && bw > 0 && (int)gi >= BAND_WARMUP_ROWS
-            && (st_local.cur_s - st_local.min_s >= 20 || (int)gi >= MAX_UNBANDED_LOCK_ROWS))
+        if (!st_local.locked && band_enabled && (int)st_local.unlocked_rows >= BAND_WARMUP_ROWS
+            && ((i64)st_local.cur_s - (i64)st_local.min_s >= (i64)lock_gain
+                || (int)st_local.unlocked_rows >= MAX_UNBANDED_LOCK_ROWS))
         {
             st_local.locked = 1u;
+            st_local.band_peak_s = st_local.cur_s;
         }
-        bool use_full = (!compact_smem) && ((bw == 0) || (!st_local.locked) || (width >= m));
+        bool use_full = (!compact_smem) && ((!band_enabled) || (!st_local.locked));
         int center = st_local.row_best_j + 1;
         if (center >= m) center = 0;
 
@@ -2377,6 +2486,14 @@ extern "C" __global__ void extend_border_xdrop_batch_kernel(
         bool swap_after = true;
         bool need_sync = true;
         if (use_full) {
+            if (prev_is_compact) {
+                warp_unpack_compact_to_full_smem(
+                    lane, m, width, prev_start_j,
+                    reg_active, prev_is_compact, rm, ri, rd,
+                    prev_m, prev_i, prev_d, curr_m, curr_i, curr_d,
+                    bp_m, bp_i, bp_d
+                );
+            }
             warp_step_dp_row_notrace(
                 lane, si, m, gap_open, gap_extend, p, s_motif,
                 prev_m, prev_i, prev_d, curr_m, curr_i, curr_d,
@@ -2450,7 +2567,20 @@ extern "C" __global__ void extend_border_xdrop_batch_kernel(
             prev_start_j = start_j;
         }
         st_local.cur_s = rs;
-        if (rs < st_local.min_s) st_local.min_s = rs;
+        if (st_local.locked) {
+            if (rs > st_local.band_peak_s) {
+                st_local.band_peak_s = rs;
+            } else if (band_enabled
+                && ((i64)st_local.band_peak_s - (i64)rs) >= (i64)unlock_drop)
+            {
+                st_local.locked = 0u;
+                st_local.min_s = rs;
+                st_local.unlocked_rows = 0u;
+            }
+        } else {
+            st_local.unlocked_rows += 1u;
+            if (rs < st_local.min_s) st_local.min_s = rs;
+        }
         st_local.row_best_j = rj;
         prev2_start_j = prev1_start_j;
         prev1_start_j = cur_sj;
@@ -2470,6 +2600,7 @@ extern "C" __global__ void extend_border_xdrop_batch_kernel(
                 || ((pos_1based - st_local.peak_pos) > desc.max_stagnant))
             {
                 st_local.stopped = 1u;
+                completed_rows = li + 1u;
                 break;
             }
         }
@@ -2484,13 +2615,18 @@ extern "C" __global__ void extend_border_xdrop_batch_kernel(
             int* t_d = bp_d; bp_d = bc_d; bc_d = t_d;
         }
         if (need_sync) __syncwarp(0xffffffffu);
+        completed_rows = li + 1u;
+        if (compact_smem && st_local.locked == 0u) {
+            unlocked_early = true;
+            break;
+        }
         if (prev_is_compact && !reg_active && can_reg) {
             load_compact_regs_from_smem(lane, width, bp_m, bp_i, bp_d, rm, ri, rd);
             reg_active = true;
         }
     }
 
-    if (!st_local.stopped && do_save) {
+    if (!st_local.stopped && (do_save || unlocked_early)) {
         if (reg_active) {
             save_compact_regs_to_row(lane, m, width, prev_start_j, rm, ri, rd, my_dp);
         } else if (prev_is_compact) {
@@ -2514,6 +2650,7 @@ extern "C" __global__ void extend_border_xdrop_batch_kernel(
         }
     }
     if (lane == 0) {
+        st_local.rows_done = completed_rows;
         states[t] = st_local;
     }
 }
@@ -2954,9 +3091,15 @@ extern "C" __global__ void checkpoint_align_forward_kernel(
 
     int bw = (int)desc.band_half_width;
     int width = (bw > 0) ? (2 * bw + 1) : m;
+    bool band_enabled = (bw > 0) && (width < m);
+    bool locked = !band_enabled;
+    int lock_gain = 0, unlock_drop = 0;
+    band_lock_thresholds_dev(p, lock_gain, unlock_drop);
     int best_s = 0;
     int min_s = 0;
-    u32 locked_row = n;
+    int band_peak_s = 0;
+    u32 unlocked_rows = 0u;
+    u32 last_unbanded_end = 0u;
     int best_j = 0;
     int best_st = 0;
     int run_len = 1;
@@ -3019,21 +3162,31 @@ extern "C" __global__ void checkpoint_align_forward_kernel(
         int gap_open, gap_extend;
         scaled_gap_at_dev(run_len, p, gap_open, gap_extend);
 
-        if (bw > 0 && locked_row == n && (int)i >= BAND_WARMUP_ROWS
-            && (best_s - min_s >= 20 || (int)i >= MAX_UNBANDED_LOCK_ROWS))
+        if (!locked && band_enabled && (int)unlocked_rows >= BAND_WARMUP_ROWS
+            && ((i64)best_s - (i64)min_s >= (i64)lock_gain || (int)unlocked_rows >= MAX_UNBANDED_LOCK_ROWS))
         {
-            locked_row = i;
+            locked = true;
+            band_peak_s = best_s;
         }
-        bool use_full = (bw == 0) || (i < locked_row) || (width >= m);
+        bool use_full = (!band_enabled) || (!locked);
+        if (use_full) last_unbanded_end = i + 1u;
         int center = best_j + 1;
         if (center >= m) center = 0;
         if (lane == 0) {
-            my_centers[i] = (u16)center;
+            my_centers[i] = (u16)(center | (use_full ? 0x8000u : 0));
         }
 
         int rs = 0, rj = 0, rst = 0, cur_sj = -1;
         bool need_sync = true;
         if (use_full) {
+            if (prev_is_compact) {
+                warp_unpack_compact_to_full_smem(
+                    lane, m, width, prev_start_j,
+                    reg_active, prev_is_compact, rm, ri, rd,
+                    prev_m, prev_i, prev_d, curr_m, curr_i, curr_d,
+                    bp_m, bp_i, bp_d
+                );
+            }
             warp_step_dp_row_notrace(
                 lane, si, m, gap_open, gap_extend, p, s_motif,
                 prev_m, prev_i, prev_d, curr_m, curr_i, curr_d,
@@ -3088,7 +3241,18 @@ extern "C" __global__ void checkpoint_align_forward_kernel(
             prev_start_j = start_j;
         }
         best_s = rs;
-        if (rs < min_s) min_s = rs;
+        if (locked) {
+            if (rs > band_peak_s) {
+                band_peak_s = rs;
+            } else if (band_enabled && ((i64)band_peak_s - (i64)rs) >= (i64)unlock_drop) {
+                locked = false;
+                min_s = rs;
+                unlocked_rows = 0u;
+            }
+        } else {
+            unlocked_rows += 1u;
+            if (rs < min_s) min_s = rs;
+        }
         best_j = rj;
         best_st = rst;
         prev2_start_j = prev1_start_j;
@@ -3101,7 +3265,7 @@ extern "C" __global__ void checkpoint_align_forward_kernel(
         meta.score = best_s;
         meta.best_j = (u32)best_j;
         meta.best_st = (u32)best_st;
-        meta.locked_row = locked_row;
+        meta.locked_row = last_unbanded_end;
         meta.cur_j = (u32)best_j;
         meta.cur_st = (u32)best_st;
         meta.ops_written = 0u;
@@ -3136,7 +3300,7 @@ extern "C" __global__ void checkpoint_block_trace_kernel(
 
     CheckpointBlockJob job = jobs[job_id];
     CheckpointTaskDesc desc = tasks[job.task_idx];
-    CheckpointAlignMeta meta = metas[job.task_idx];
+    (void)metas;
 
     u32 n = desc.seq_len;
     int m = (int)desc.motif_len;
@@ -3209,7 +3373,7 @@ extern "C" __global__ void checkpoint_block_trace_kernel(
             int gap_open, gap_extend;
             scaled_gap_at_dev(run_len, p, gap_open, gap_extend);
 
-            int rc = (int)my_centers[gi];
+            int rc = (int)(my_centers[gi] & 0x7FFFu);
             int start_j = (rc >= bw) ? (rc - bw) : (rc + m - bw);
             u8* tr_row = out_tr + (u64)li * (u64)job.row_stride;
             int dummy_s = 0, dummy_j = 0, dummy_st = 0;
@@ -3279,7 +3443,7 @@ extern "C" __global__ void checkpoint_block_trace_kernel(
         int gap_open, gap_extend;
         scaled_gap_at_dev(run_len, p, gap_open, gap_extend);
 
-        bool is_banded = (bw > 0) && (gi >= meta.locked_row) && ((2 * bw + 1) < m);
+        bool is_banded = (bw > 0) && ((my_centers[gi] & 0x8000u) == 0u) && ((2 * bw + 1) < m);
         u64 off = (u64)li * (u64)m;
         int cur_sj = -1;
 
@@ -3310,7 +3474,7 @@ extern "C" __global__ void checkpoint_block_trace_kernel(
             }
             prev_tr_banded = false;
         } else {
-            int rc = (int)my_centers[gi];
+            int rc = (int)(my_centers[gi] & 0x7FFFu);
             int start_j = (rc >= bw) ? (rc - bw) : (rc + m - bw);
             int width = 2 * bw + 1;
             cur_sj = start_j;
@@ -3458,7 +3622,7 @@ extern "C" __global__ void checkpoint_giant_traceback_kernel(
             u32 gi = row_start + li - 1u;
             u8 tr;
             if (job.is_banded_blk) {
-                int rc = (int)__ldg(&my_centers[gi]);
+                int rc = (int)(__ldg(&my_centers[gi]) & 0x7FFFu);
                 int start_j = (rc >= bw) ? (rc - bw) : (rc + (int)m - bw);
                 int step = (int)cur_j - start_j;
                 if (step < 0) step += (int)m;

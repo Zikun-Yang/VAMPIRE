@@ -266,7 +266,11 @@ struct ExtendStateGpu {
     prev_si: i32,
     locked: u32,
     stopped: u32,
-    _pad: u32,
+    band_peak_s: i32,
+    unlocked_rows: u32,
+    rows_done: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 #[repr(C)]
@@ -3802,6 +3806,8 @@ impl CudaBackend {
                         st.min_after,
                         st.run_len,
                         st.prev_b,
+                        st.band_peak_s,
+                        st.unlocked_rows,
                     )
                 } else if t.reverse_seq {
                     extend_border_xdrop_rev(
@@ -3967,7 +3973,11 @@ impl CudaBackend {
                                 prev_si: st.prev_b as i32,
                                 locked: u32::from(st.locked),
                                 stopped: 0,
-                                _pad: 0,
+                                band_peak_s: st.band_peak_s,
+                                unlocked_rows: st.unlocked_rows as u32,
+                                rows_done: 0,
+                                _pad0: 0,
+                                _pad1: 0,
                             };
                         }
                     }
@@ -4077,6 +4087,8 @@ impl CudaBackend {
                                     st_gpu.min_after,
                                     st_gpu.run_len,
                                     st_gpu.prev_si as i8,
+                                    st_gpu.band_peak_s,
+                                    st_gpu.unlocked_rows as usize,
                                 );
                                 (ti, res)
                             })
@@ -4445,7 +4457,7 @@ impl CudaBackend {
                         let li = wave_locals[wi];
                         let ti = super_tasks[li];
                         let st_gpu = got[ridx];
-                        processed[li] += wave_lens[wi];
+                        processed[li] += st_gpu.rows_done as usize;
                         host_states[li] = st_gpu;
                         if st_gpu.stopped != 0 || processed[li] >= tasks[ti].slice_len {
                             stopped[li] = true;
@@ -4514,6 +4526,8 @@ impl CudaBackend {
                                     min_after: st_gpu.min_after,
                                     run_len: st_gpu.run_len,
                                     prev_b: st_gpu.prev_si as i8,
+                                    band_peak_s: st_gpu.band_peak_s,
+                                    unlocked_rows: st_gpu.unlocked_rows as usize,
                                 });
                                 stopped[li] = true;
                             }
@@ -4581,6 +4595,8 @@ impl CudaBackend {
                                     min_after: st_gpu.min_after,
                                     run_len: st_gpu.run_len,
                                     prev_b: st_gpu.prev_si as i8,
+                                    band_peak_s: st_gpu.band_peak_s,
+                                    unlocked_rows: st_gpu.unlocked_rows as usize,
                                 });
                                 stopped[li] = true;
                             }
@@ -6043,7 +6059,10 @@ impl CudaBackend {
                 let b = blk_lo - 1;
                 let row_start = b * 512;
                 let blen = ((b + 1) * 512).min(n) - row_start;
-                let is_banded_blk = bw > 0 && band_width < m && row_start >= pass1.locked_row;
+                let has_unbanded = pass1.row_centers[row_start..row_start + blen]
+                    .iter()
+                    .any(|&c| (c & crate::dp::ROW_UNBANDED_FLAG) != 0);
+                let is_banded_blk = bw > 0 && band_width < m && !has_unbanded;
                 let row_stride = if is_banded_blk { band_width } else { m };
                 let tr_add = blen * row_stride;
                 let prefix_blocks = b.min(8);
@@ -6079,7 +6098,10 @@ impl CudaBackend {
             for b in blk_lo..blk_hi {
                 let row_start = b * 512;
                 let blen = ((b + 1) * 512).min(n) - row_start;
-                let is_banded_blk = bw > 0 && band_width < m && row_start >= pass1.locked_row;
+                let has_unbanded = pass1.row_centers[row_start..row_start + blen]
+                    .iter()
+                    .any(|&c| (c & crate::dp::ROW_UNBANDED_FLAG) != 0);
+                let is_banded_blk = bw > 0 && band_width < m && !has_unbanded;
                 let is_compact_blk = is_banded_blk && bw <= 52;
                 let row_stride = if is_banded_blk { band_width } else { m };
                 job_list.push(CheckpointBlockJob {
@@ -6096,6 +6118,17 @@ impl CudaBackend {
                 job_metas.push((tr_off, blen, row_stride, is_banded_blk));
                 tr_off += blen * row_stride;
             }
+            let mut launch_jobs: Vec<CheckpointBlockJob> = Vec::with_capacity(job_list.len());
+            let mut compact_jobs: Vec<CheckpointBlockJob> = Vec::new();
+            for &j in &job_list {
+                if j.is_banded_blk != 2 {
+                    launch_jobs.push(j);
+                } else {
+                    compact_jobs.push(j);
+                }
+            }
+            let split = launch_jobs.len();
+            launch_jobs.extend_from_slice(&compact_jobs);
 
             let t_gpu = std::time::Instant::now();
             {
@@ -6165,7 +6198,7 @@ impl CudaBackend {
                     pool.slots[0]
                         .h_ctasks
                         .as_mut_slice::<CheckpointBlockJob>(njobs)
-                        .copy_from_slice(&job_list);
+                        .copy_from_slice(&launch_jobs);
                 }
 
                 pool.d_seqs.ensure_bytes(&self.api, seq_bytes)?;
@@ -6193,7 +6226,7 @@ impl CudaBackend {
                     )?;
                 }
 
-                let split = job_list.partition_point(|j| j.is_banded_blk != 2);
+                let njobs = launch_jobs.len();
                 if split > 0 {
                     let (warps_per_blk, smem_stride_ints) =
                         Self::choose_warp_launch_for(m, split, sm_count);
@@ -8581,5 +8614,131 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn test_cuda_dynamic_band_unlock_parity() {
+        let _guard_lock = ENV_LOCK.lock().unwrap();
+        let _env = EnvGuard::set(&[("VAMPIRE_CUDA_LIB", None)]);
+        let Ok(backend) = try_get_backend(false) else {
+            return;
+        };
+
+        let params = ScoringParams::scan_default();
+        let motif = make_motif_enc(340, 7711);
+        let motif_rev: Vec<i8> = motif.iter().copied().rev().collect();
+        let bw = adaptive_band_width(motif.len());
+        let bw_u = bw.unwrap_or(0);
+
+        // Build >14kb repeat containing a 45bp deletion (> bw=37) at copy 6 and a second one past 10kb
+        // so both single-shot and wave0 + compact_smem resume_step unlock paths are exercised.
+        let mut seq = Vec::with_capacity(16_000);
+        for c in 0..42 {
+            if c == 5 || c == 32 {
+                seq.extend_from_slice(&motif[45..]);
+            } else {
+                seq.extend_from_slice(&motif);
+            }
+        }
+        let mut seq_giant = Vec::with_capacity(140_000);
+        while seq_giant.len() < 140_000 {
+            seq_giant.extend_from_slice(&seq);
+        }
+        seq_giant.truncate(140_000);
+
+        // 1. extend_border_xdrop_batch (fwd & rev) parity
+        let contigs = [seq.as_slice()];
+        let motifs = [motif.as_slice(), motif_rev.as_slice()];
+        let ext_tasks = vec![
+            ExtendGpuTask {
+                seq_idx: 0,
+                slice_start: 0,
+                slice_len: seq.len(),
+                anchor_end: 120,
+                motif_idx: 0,
+                band_half_width: bw_u,
+                reverse_seq: false,
+                x_drop: 540,
+                max_stagnant: 1020,
+            },
+            ExtendGpuTask {
+                seq_idx: 0,
+                slice_start: 0,
+                slice_len: seq.len(),
+                anchor_end: 120,
+                motif_idx: 1,
+                band_half_width: bw_u,
+                reverse_seq: true,
+                x_drop: 540,
+                max_stagnant: 1020,
+            },
+        ];
+        let gpu_ext = backend
+            .extend_border_xdrop_batch(&contigs, &motifs, &ext_tasks, &params)
+            .expect("extend batch failed");
+        let cpu_fwd = extend_border_xdrop(&seq, &motif, 120, &params, 540, 1020, bw);
+        let cpu_rev = extend_border_xdrop_rev(&seq, seq.len(), &motif_rev, 120, &params, 540, 1020, bw);
+        assert_eq!(gpu_ext[0], cpu_fwd, "fwd dynamic band unlock extend parity failed");
+        assert_eq!(gpu_ext[1], cpu_rev, "rev dynamic band unlock extend parity failed");
+
+        // 2. wave0 + resume_step (exercising compact_smem mid-wave unlock at c == 32)
+        let mut w0_out = backend
+            .extend_border_xdrop_wave0_batch(&contigs, &motifs, &ext_tasks, &params)
+            .expect("wave0 failed");
+        for (i, o) in w0_out.drain(..).enumerate() {
+            let t = &ext_tasks[i];
+            let mut cur_out = o;
+            let got = loop {
+                match cur_out {
+                    ExtendPrefixOutcome::Done(r) => break r,
+                    ExtendPrefixOutcome::Suspended(st) => {
+                        let rtask = ExtendResumeGpuTask {
+                            seq_idx: t.seq_idx,
+                            slice_start: t.slice_start,
+                            slice_len: t.slice_len,
+                            anchor_end: t.anchor_end,
+                            motif_idx: t.motif_idx,
+                            band_half_width: t.band_half_width,
+                            reverse_seq: t.reverse_seq,
+                            x_drop: t.x_drop,
+                            max_stagnant: t.max_stagnant,
+                            state: st,
+                        };
+                        let mut step = backend
+                            .extend_border_xdrop_resume_step_batch(&contigs, &motifs, &[rtask], &params)
+                            .expect("resume_step failed");
+                        cur_out = step.remove(0);
+                    }
+                }
+            };
+            let exp = if t.reverse_seq { cpu_rev } else { cpu_fwd };
+            assert_eq!(got, exp, "wave0+resume_step unlock parity failed at task {i}");
+        }
+
+        // 3. checkpoint_align_batch parity
+        let cpu_ck = crate::dp::cyclic_dp_align_checkpointed_banded(&seq, &motif, &params, 512, bw);
+        let ck_task = CheckpointGpuTask {
+            seq_idx: 0,
+            start: 0,
+            len: seq.len(),
+            motif_idx: 0,
+            band_half_width: bw_u,
+        };
+        let gpu_ck = backend
+            .checkpoint_align_batch(&contigs, &[motif.as_slice()], &[ck_task], &params)
+            .expect("checkpoint_align_batch failed");
+        assert_eq!(gpu_ck[0].score, cpu_ck.score, "ckpt score unlock mismatch");
+        assert_eq!(gpu_ck[0].start_j, cpu_ck.start_j, "ckpt start_j unlock mismatch");
+        assert_eq!(gpu_ck[0].ops, cpu_ck.ops, "ckpt ops unlock mismatch");
+
+        // 4. checkpoint_align_giant_hybrid parity with mid-array unbanded block(s)
+        let cpu_giant =
+            crate::dp::cyclic_dp_align_checkpointed_banded(&seq_giant, &motif, &params, 512, bw);
+        let gpu_giant = backend
+            .checkpoint_align_giant_hybrid(&seq_giant, &motif, &params, bw)
+            .expect("checkpoint_align_giant_hybrid failed");
+        assert_eq!(gpu_giant.score, cpu_giant.score, "giant score unlock mismatch");
+        assert_eq!(gpu_giant.start_j, cpu_giant.start_j, "giant start_j unlock mismatch");
+        assert_eq!(gpu_giant.ops, cpu_giant.ops, "giant ops unlock mismatch");
     }
 }

@@ -16,9 +16,10 @@ use crate::dp::{
     adaptive_band_width, compute_alignment_metrics, compute_copy_number_from_ops,
     compute_nt_composition_and_entropy, cyclic_dp_align_checkpointed_banded,
     cyclic_dp_forward_2row, extend_border_xdrop, extend_border_xdrop_resume,
-    extend_border_xdrop_rev, ops_to_cigar, refine_motif_cyclic_opts,
-    slice_alignment_ops_no_cigar, split_copy1_and_tail_score, trim_negative_flanks_from_ops,
-    AlignmentResult, ExtendPrefixOutcome, ExtendResult, ExtendSuspendedState, ScoringParams,
+    extend_border_xdrop_rev, ops_to_cigar, patch_contained_ops, refine_motif_cyclic_opts,
+    slice_alignment_ops_no_cigar, slice_ops_seq_range, splice_overlapping_ops,
+    split_copy1_and_tail_score, trim_negative_flanks_from_ops, AlignmentResult,
+    ExtendPrefixOutcome, ExtendResult, ExtendSuspendedState, ScoringParams,
 };
 use crate::seed::{
     merge_compatible_regions, reset_stage1_prof, scan_window_batch_with_stats_gpu,
@@ -117,6 +118,7 @@ struct InternalHit {
     tail_score: i32,
     nt_counts: [i32; 4],
     entropy: f64,
+    has_higher_order_structure: bool,
     motif: String,
     sequence: String,
     cigar: String,
@@ -486,13 +488,17 @@ fn compute_xdrop_params(m: usize, scoring: &ScoringParams) -> (i32, usize) {
 
     // Physical non-repetitive penetration cap [50, 125] bp -> strictly scale-invariant x_drop.
     let l_stop = ((m as f64) / 3.0).clamp(50.0, 125.0);
-    let x_drop = (l_stop * d_null).round().max(ms) as i32;
+    let x_drop_f = (l_stop * d_null).max(ms);
+    let x_drop = x_drop_f.round() as i32;
 
-    // Expected recovery distance for a real repeat 5% above break-even identity.
-    // Scaling all scoring weights by constant c leaves l_recover invariant.
-    let mu_rec = (ms + mm) * 0.05;
-    let l_recover = ((x_drop as f64) / mu_rec).round() as usize;
-    let max_stagnant = l_recover.max(m.saturating_mul(3)).clamp(400, 3000);
+    // Zero-drift diffusion escape length at break-even identity q* = mm_eff / (ms + mm_eff):
+    // computed from base physical penetration scale x_drop_base = 50 * d_null so long motifs
+    // stay scale-invariant without quadratically blowing up by (125/50)^2 = 6.25x.
+    let x_drop_base_f = (50.0 * d_null).max(ms);
+    let mm_eff = mm.min(ge);
+    let sigma2 = (ms * mm_eff).max(1.0);
+    let t_diff_base = ((x_drop_base_f * x_drop_base_f) / sigma2).round() as usize;
+    let max_stagnant = t_diff_base.max(m.saturating_mul(3)).clamp(400, 8_000);
     (x_drop, max_stagnant)
 }
 
@@ -619,10 +625,246 @@ fn clipped_union_len(intervals: &mut Vec<(usize, usize)>, c_start: usize, c_end:
     total
 }
 
+fn uncovered_gaps_in_span(
+    cs: usize,
+    ce: usize,
+    mut covered: Vec<(usize, usize)>,
+    min_gap: usize,
+) -> Vec<(usize, usize)> {
+    if cs >= ce || ce - cs < min_gap {
+        return Vec::new();
+    }
+    if covered.is_empty() {
+        return vec![(cs, ce)];
+    }
+    covered.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut gaps: Vec<(usize, usize)> = Vec::new();
+    let mut cur = cs;
+    for (s0, e0) in covered {
+        let s = s0.max(cs);
+        let e_excl = e0.saturating_add(1).min(ce);
+        if s >= ce || e_excl <= cs || s >= e_excl {
+            continue;
+        }
+        if s > cur && (s - cur) >= min_gap {
+            gaps.push((cur, s));
+        }
+        if e_excl > cur {
+            cur = e_excl;
+        }
+        if cur >= ce {
+            break;
+        }
+    }
+    if ce > cur && (ce - cur) >= min_gap {
+        gaps.push((cur, ce));
+    }
+    gaps
+}
+
+/// Test whether a finished hit exhibits statistically significant higher-order periodicity
+/// at copy lags `k in 2..=4` vs adjacent-copy lag `1` using a paired McNemar autocorrelation
+/// test over up to 5 stratified blocks of consecutive full copies (deletion `D` acts as a 5th symbol).
+/// Uniform single-monomer arrays return `false` (`z <= 3.5`), enabling O(1) pre-Phase-0 pruning of
+/// `2x..=4x` harmonics, while biological multi-monomer HORs return `true` (`z >> 3.5`).
+fn detect_higher_order_structure(final_seq: &[i8], ops: &[u8], m: usize) -> bool {
+    const K_MAX: usize = 4;
+    const N_BLOCKS: usize = 5;
+    if m == 0 || ops.is_empty() {
+        return false;
+    }
+    let total_mcols = ops.iter().filter(|&&op| op != b'I').count();
+    let n_copies = total_mcols / m;
+    if n_copies < 6 {
+        return true;
+    }
+
+    let pairs_per_blk = 16usize.min(n_copies - K_MAX);
+    let blk_copies = pairs_per_blk + K_MAX;
+    let max_start = n_copies - blk_copies;
+    let nb = N_BLOCKS.min(max_start + 1);
+    let mut starts: Vec<usize> = Vec::with_capacity(nb);
+    if max_start == 0 {
+        starts.push(0);
+    } else {
+        for b in 0..nb {
+            let st = (((b * 2 + 1) * (max_start + 1)) / (2 * nb)).min(max_start);
+            if starts.last() != Some(&st) {
+                starts.push(st);
+            }
+        }
+    }
+
+    let mut needed_copies: Vec<usize> = Vec::with_capacity(starts.len() * blk_copies);
+    for &st in &starts {
+        for ci in st..(st + blk_copies) {
+            needed_copies.push(ci);
+        }
+    }
+    needed_copies.sort_unstable();
+    needed_copies.dedup();
+    let n_needed = needed_copies.len();
+    let mut buf = vec![5u8; n_needed * m];
+
+    let mut seq_i = 0usize;
+    let mut c = 0usize;
+    let mut j = 0usize;
+    let mut need_ptr = 0usize;
+    for &op in ops {
+        if op == b'I' {
+            seq_i += 1;
+            continue;
+        }
+        while need_ptr < n_needed && needed_copies[need_ptr] < c {
+            need_ptr += 1;
+        }
+        if need_ptr >= n_needed {
+            break;
+        }
+        if needed_copies[need_ptr] == c {
+            let val = if op == b'D' {
+                4u8
+            } else if seq_i < final_seq.len() && (0..=3).contains(&final_seq[seq_i]) {
+                final_seq[seq_i] as u8
+            } else {
+                5u8
+            };
+            buf[need_ptr * m + j] = val;
+        }
+        if op != b'D' {
+            seq_i += 1;
+        }
+        j += 1;
+        if j == m {
+            j = 0;
+            c += 1;
+        }
+    }
+
+    for k in 2..=K_MAX {
+        let mut tot10: i64 = 0;
+        let mut tot01: i64 = 0;
+        for &st in &starts {
+            let Ok(base_slot) = needed_copies.binary_search(&st) else {
+                continue;
+            };
+            let mut b10: i64 = 0;
+            let mut b01: i64 = 0;
+            for off in 0..pairs_per_blk {
+                let a = &buf[(base_slot + off) * m..(base_slot + off + 1) * m];
+                let b1 = &buf[(base_slot + off + 1) * m..(base_slot + off + 2) * m];
+                let bk = &buf[(base_slot + off + k) * m..(base_slot + off + k + 1) * m];
+                for col in 0..m {
+                    let va = a[col];
+                    let v1 = b1[col];
+                    let vk = bk[col];
+                    if va >= 5 || v1 >= 5 || vk >= 5 {
+                        continue;
+                    }
+                    let eq1 = va == v1;
+                    let eqk = va == vk;
+                    if eqk && !eq1 {
+                        b10 += 1;
+                    } else if eq1 && !eqk {
+                        b01 += 1;
+                    }
+                }
+            }
+            let b_diff = b10 - b01;
+            let b_sum = b10 + b01;
+            if b_diff >= 8 && b_diff * b_diff > 16 * b_sum {
+                return true;
+            }
+            tot10 += b10;
+            tot01 += b01;
+        }
+        let diff = tot10 - tot01;
+        let sum = tot10 + tot01;
+        if diff > 0 && 4 * diff * diff > 49 * sum {
+            return true;
+        }
+    }
+    false
+}
+
+/// Admissible upper-bound + higher-order structure pruning for super-harmonics (2x..=4x of `h.period`):
+/// if `h` lacks higher-order structure (uniform monomer array), prune immediately; otherwise
+/// prune only when the 100%-identity ceiling `M * (h_len - p)` cannot beat `h.tail_score`.
+#[inline]
+fn is_super_harmonic_dominated(p: usize, h: &InternalHit, match_score: i32) -> bool {
+    let is_super = (2..=4).any(|k| {
+        let hp = k * h.period;
+        p.abs_diff(hp) <= (hp / 30).max(2)
+    });
+    if !is_super {
+        return false;
+    }
+    if !h.has_higher_order_structure && h.percent_matches >= 85 {
+        return true;
+    }
+    let h_len = h.end.saturating_sub(h.start) + 1;
+    let ms = match_score.max(1) as i64;
+    let t_upper = ms.saturating_mul(h_len.saturating_sub(p) as i64);
+    t_upper <= (h.tail_score as i64)
+}
+
+#[inline]
+fn is_harmonic_dominated_by(p: usize, h: &InternalHit, match_score: i32) -> bool {
+    if h.percent_matches < 85 {
+        return false;
+    }
+    if p > 40 && p.abs_diff(h.period) <= 2 {
+        return true;
+    }
+    if is_super_harmonic_dominated(p, h, match_score) {
+        return true;
+    }
+    (h.period <= 100 || h.percent_matches >= 88)
+        && (2..=4).any(|k| {
+            let kp = k * p;
+            h.period.abs_diff(kp) <= (h.period / 30).max(2)
+        })
+}
+
+/// Skip Phase 2/3 when Phase 1 already folded candidate `orig_p` down to an earlier
+/// period `folded_m` whose hit covers >= 90% of `[span_start, span_end_excl)`.
+#[inline]
+fn is_folded_period_already_covered(
+    orig_p: usize,
+    folded_m: usize,
+    span_start: usize,
+    span_end_excl: usize,
+    known_hits: &[InternalHit],
+    prev_cluster_hits: &[InternalHit],
+    secondary: f64,
+) -> bool {
+    if secondary < 1.0
+        || folded_m >= orig_p
+        || orig_p.abs_diff(folded_m) <= (orig_p / 10).max(2)
+    {
+        return false;
+    }
+    let span_len = span_end_excl.saturating_sub(span_start);
+    if span_len == 0 {
+        return false;
+    }
+    let span_end = span_end_excl - 1;
+    let m_tol = (folded_m / 10).max(2);
+    known_hits
+        .iter()
+        .chain(prev_cluster_hits.iter())
+        .any(|h| {
+            h.period.abs_diff(folded_m) <= m_tol
+                && periods_spec_conflict(h.period, orig_p, secondary)
+                && overlap_len(h.start, h.end, span_start, span_end) * 10 >= span_len * 9
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
-fn is_period_skipped_by_hits(
+fn initial_period_queue(
     cluster_start: usize,
     cluster_end: usize,
+    cluster_end_excl: usize,
     cluster_span: usize,
     p: usize,
     failed_periods: &[usize],
@@ -631,17 +873,20 @@ fn is_period_skipped_by_hits(
     enclosing_idx: Option<usize>,
     tested_in_hit: &[(usize, usize)],
     secondary: f64,
-) -> bool {
+    match_score: i32,
+) -> Vec<(usize, usize)> {
     if p > 60
         && failed_periods
             .iter()
             .any(|&fp| fp.abs_diff(p) <= (fp / 25).max(2))
     {
-        return true;
+        return Vec::new();
     }
     let p_tol = (p / 10).max(2);
+    let min_gap = (4 * p).max(2_000);
     let mut same_p_ivs: Vec<(usize, usize)> = Vec::new();
     let mut short_dom_ivs: Vec<(usize, usize)> = Vec::new();
+    let mut harm_dom_ivs: Vec<(usize, usize)> = Vec::new();
     for h in known_hits.iter().chain(cluster_hits.iter()) {
         if h.end < cluster_start || h.start > cluster_end {
             continue;
@@ -654,47 +899,183 @@ fn is_period_skipped_by_hits(
         if secondary >= 1.0 && h.percent_matches >= 82 && h.period <= 40 && p > 4 * h.period {
             short_dom_ivs.push((s, e));
         }
+        if secondary >= 1.0 && is_harmonic_dominated_by(p, h, match_score) {
+            harm_dom_ivs.push((s, e));
+        }
     }
+    let mut restrict_ivs: Vec<(usize, usize)> = Vec::new();
+    let mut restricted = false;
     if !same_p_ivs.is_empty()
         && clipped_union_len(&mut same_p_ivs, cluster_start, cluster_end) * 5 >= cluster_span * 4
     {
-        return true;
+        restricted = true;
+        restrict_ivs.extend_from_slice(&same_p_ivs);
     }
     if secondary >= 1.0 {
         let dominated_harmonic = known_hits.iter().chain(cluster_hits.iter()).any(|h| {
-            h.percent_matches >= 85
-                && overlap_len(h.start, h.end, cluster_start, cluster_end) * 10
-                    >= cluster_span * 9
-                && ((p > 40 && p.abs_diff(h.period) <= 2)
-                    || (2..=4).any(|k| {
-                        let hp = k * h.period;
-                        p.abs_diff(hp) <= (hp / 30).max(2)
-                    })
-                    || ((h.period <= 100 || h.percent_matches >= 88)
-                        && (2..=4).any(|k| {
-                            let kp = k * p;
-                            h.period.abs_diff(kp) <= (h.period / 30).max(2)
-                        })))
+            overlap_len(h.start, h.end, cluster_start, cluster_end) * 10 >= cluster_span * 9
+                && is_harmonic_dominated_by(p, h, match_score)
         });
         if dominated_harmonic {
-            return true;
+            restricted = true;
+            restrict_ivs.extend_from_slice(&harm_dom_ivs);
         }
         if !short_dom_ivs.is_empty()
             && clipped_union_len(&mut short_dom_ivs, cluster_start, cluster_end) * 10
                 >= cluster_span * 9
         {
-            return true;
+            restricted = true;
+            restrict_ivs.extend_from_slice(&short_dom_ivs);
         }
         if let Some(eidx) = enclosing_idx {
             if tested_in_hit
                 .iter()
                 .any(|&(hidx, tp)| hidx == eidx && tp.abs_diff(p) <= p_tol)
             {
-                return true;
+                let eh = &known_hits[eidx];
+                let max_flank = eh
+                    .start
+                    .saturating_sub(cluster_start)
+                    .max(cluster_end_excl.saturating_sub(eh.end.saturating_add(1)));
+                if max_flank < min_gap {
+                    return Vec::new();
+                }
             }
         }
     }
-    false
+    if restricted {
+        uncovered_gaps_in_span(cluster_start, cluster_end_excl, restrict_ivs, min_gap)
+    } else {
+        vec![(cluster_start, cluster_end_excl)]
+    }
+}
+
+fn cluster_is_already_solved(
+    cluster: &LocusCluster,
+    shard_hits: &[InternalHit],
+    match_score: i32,
+) -> bool {
+    let Some(&p0) = cluster.periods.first() else {
+        return false;
+    };
+    let c_len = cluster.end.saturating_sub(cluster.start) + 1;
+    let c_end_excl = cluster.end.saturating_add(1);
+    let min_gap = (4 * p0).max(2_000);
+    shard_hits.iter().any(|h| {
+        if h.percent_matches < 85
+            || overlap_len(h.start, h.end, cluster.start, cluster.end) * 5 < c_len * 4
+        {
+            return false;
+        }
+        let max_flank = h
+            .start
+            .saturating_sub(cluster.start)
+            .max(c_end_excl.saturating_sub(h.end.saturating_add(1)));
+        if max_flank >= min_gap {
+            return false;
+        }
+        let same_p = p0.abs_diff(h.period) <= (p0 / 10).max(2);
+        let harm_of_h = is_super_harmonic_dominated(p0, h, match_score);
+        let sub_of_h = (2..=4).any(|k| {
+            let kp = k * p0;
+            h.period.abs_diff(kp) <= (h.period / 30).max(2)
+        });
+        same_p || harm_of_h || sub_of_h
+    })
+}
+
+fn align_unbanded_phase3(
+    raw_seq: &[i8],
+    final_motif: &[i8],
+    cfg: &ScanConfig,
+    gpu_giant: Option<&crate::cuda::CudaBackend>,
+) -> Result<AlignmentResult, String> {
+    let m_final = final_motif.len();
+    if let (Some(backend), true) = (
+        gpu_giant,
+        raw_seq.len() >= 131_072 && m_final <= crate::cuda::MAX_GPU_MOTIF_LEN,
+    ) {
+        match backend.checkpoint_align_giant_hybrid(raw_seq, final_motif, &cfg.scoring, None) {
+            Ok(res) => Ok(res),
+            Err(e) if cfg.gpu_strict => Err(e),
+            Err(e) => {
+                eprintln!(
+                    "[vampire-gpu] warning: GPU unbanded fallback alignment failed ({e}), falling back to CPU"
+                );
+                Ok(crate::dp::cyclic_dp_align_checkpointed(
+                    raw_seq,
+                    final_motif,
+                    &cfg.scoring,
+                    512,
+                ))
+            }
+        }
+    } else {
+        Ok(crate::dp::cyclic_dp_align_checkpointed(
+            raw_seq,
+            final_motif,
+            &cfg.scoring,
+            512,
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn trim_and_verify_phase3_alignment(
+    encoded: &[i8],
+    raw_start: usize,
+    raw_end: usize,
+    final_motif: &[i8],
+    final_bw: Option<usize>,
+    fwd_ext: ExtendResult,
+    bwd_ext: ExtendResult,
+    aln: AlignmentResult,
+    cfg: &ScanConfig,
+    gpu_giant: Option<&crate::cuda::CudaBackend>,
+) -> Result<(usize, usize, AlignmentResult), String> {
+    let m_final = final_motif.len();
+    let trim_one = |mut a: AlignmentResult| -> (usize, usize, AlignmentResult) {
+        let mut s = raw_start;
+        let mut e = raw_end;
+        let raw_seq = &encoded[raw_start..raw_end];
+        let (tl, tr) = trim_negative_flanks_from_ops(raw_seq, &a.ops, &cfg.scoring);
+        if (tl > 0 || tr < raw_seq.len()) && tr > tl && (tr - tl) >= m_final {
+            e = s + tr;
+            s += tl;
+            a = slice_alignment_ops_no_cigar(raw_seq, &a, tl, tr, m_final, &cfg.scoring);
+        }
+        (s, e, a)
+    };
+
+    let (mut ext_start, mut ext_end, mut aln) = trim_one(aln);
+
+    let overlap_anchor = fwd_ext.anchor_score.max(bwd_ext.anchor_score).max(0);
+    let phase2_lb = if fwd_ext.peak_score > crate::dp::NEG_INF / 2
+        && bwd_ext.peak_score > crate::dp::NEG_INF / 2
+    {
+        fwd_ext
+            .peak_score
+            .saturating_add(bwd_ext.peak_score)
+            .saturating_sub(overlap_anchor)
+    } else {
+        0
+    };
+    if final_bw.is_some()
+        && phase2_lb >= cfg.min_score
+        && (aln.score < phase2_lb / 2 || aln.score < cfg.min_score)
+    {
+        let raw_seq = &encoded[raw_start..raw_end];
+        let exact_raw = align_unbanded_phase3(raw_seq, final_motif, cfg, gpu_giant)?;
+        let (ex_s, ex_e, exact_aln) = trim_one(exact_raw);
+        if exact_aln.score > aln.score
+            || (exact_aln.score == aln.score && exact_aln.pct_matches > aln.pct_matches)
+        {
+            ext_start = ex_s;
+            ext_end = ex_e;
+            aln = exact_aln;
+        }
+    }
+    Ok((ext_start, ext_end, aln))
 }
 
 /// Compute `(core_start, core_end)` and deduplicated seed offsets inside `core_slice`
@@ -766,6 +1147,7 @@ fn annotate_span_for_period(
     encoded: &[i8],
     cfg: &ScanConfig,
     known_hits: &[InternalHit],
+    prev_cluster_hits: &[InternalHit],
 ) -> Option<InternalHit> {
     annotate_span_for_period_checked(
         contig_idx,
@@ -776,6 +1158,7 @@ fn annotate_span_for_period(
         encoded,
         cfg,
         known_hits,
+        prev_cluster_hits,
         None,
     )
     .unwrap_or(None)
@@ -791,6 +1174,7 @@ fn annotate_span_for_period_checked(
     encoded: &[i8],
     cfg: &ScanConfig,
     known_hits: &[InternalHit],
+    prev_cluster_hits: &[InternalHit],
     gpu_giant: Option<&crate::cuda::CudaBackend>,
 ) -> Result<Option<InternalHit>, String> {
     let n_contig = encoded.len();
@@ -870,13 +1254,14 @@ fn annotate_span_for_period_checked(
     // Phase 1: refine consensus locally around `best_off` (up to ~5*p) so a chained
     // cluster containing adjacent/inverted blocks cannot contaminate the local consensus.
     let seed_pos = core_start + best_off;
-    let local_start = seed_pos.saturating_sub(2 * p).max(pad_start);
-    let local_end = (seed_pos + 3 * p).min(pad_end);
-    let local_slice = if local_end > local_start && local_end - local_start >= p {
-        &encoded[local_start..local_end]
+    let raw_ls = seed_pos.saturating_sub(2 * p).max(pad_start);
+    let raw_le = (seed_pos + 3 * p).min(pad_end);
+    let (local_start, local_end) = if raw_le > raw_ls && raw_le - raw_ls >= p {
+        (raw_ls, raw_le)
     } else {
-        core_slice
+        (core_start, core_end)
     };
+    let local_slice = &encoded[local_start..local_end];
 
     let seed_cand: Vec<i8> = if fold {
         let (is_per, per) = is_periodic_seq(best_seed);
@@ -986,6 +1371,17 @@ fn annotate_span_for_period_checked(
     if m == 0 || m > cfg.max_period {
         return Ok(None);
     }
+    if is_folded_period_already_covered(
+        p,
+        m,
+        span_start,
+        span_end_excl,
+        known_hits,
+        prev_cluster_hits,
+        cfg.secondary,
+    ) {
+        return Ok(None);
+    }
 
     let band_w = adaptive_band_width(m);
     let (x_drop, max_stagnant) = compute_xdrop_params(m, &cfg.scoring);
@@ -1066,11 +1462,11 @@ fn annotate_span_for_period_checked(
         );
         (fwd_ext, l_anchor_end_pos, bwd_ext)
     };
-    let mut ext_end = (r_anchor_start + fwd_ext.extend_len).min(n_contig);
+    let ext_end = (r_anchor_start + fwd_ext.extend_len).min(n_contig);
     if ext_end <= r_anchor_start {
         return Ok(None);
     }
-    let mut ext_start = l_anchor_end_pos.saturating_sub(bwd_ext.extend_len);
+    let ext_start = l_anchor_end_pos.saturating_sub(bwd_ext.extend_len);
 
     if ext_start >= ext_end || ext_end - ext_start < m {
         return Ok(None);
@@ -1119,18 +1515,21 @@ fn annotate_span_for_period_checked(
         return Ok(None);
     }
 
-    // Phase 3: Linear-space banded checkpointed alignment + Kadane edge trimming + O(N) ops slicing.
-    let mut final_seq = &encoded[ext_start..ext_end];
-    if final_seq.len() < m_final {
+    // Phase 3: Linear-space banded checkpointed alignment + Kadane edge trimming + O(N) ops slicing
+    // + Phase 2 -> Phase 3 band-approximation lower-bound consistency check.
+    let raw_start = ext_start;
+    let raw_end = ext_end;
+    let raw_seq = &encoded[raw_start..raw_end];
+    if raw_seq.len() < m_final {
         return Ok(None);
     }
     let final_bw = adaptive_band_width(m_final);
-    let mut aln = if let (Some(backend), true) = (
+    let aln_banded = if let (Some(backend), true) = (
         gpu_giant,
-        final_seq.len() >= 131_072 && m_final <= crate::cuda::MAX_GPU_MOTIF_LEN,
+        raw_seq.len() >= 131_072 && m_final <= crate::cuda::MAX_GPU_MOTIF_LEN,
     ) {
         match backend.checkpoint_align_giant_hybrid(
-            final_seq,
+            raw_seq,
             &final_motif,
             &cfg.scoring,
             final_bw,
@@ -1142,7 +1541,7 @@ fn annotate_span_for_period_checked(
                     "[vampire-gpu] warning: GPU giant alignment failed ({e}), falling back to CPU"
                 );
                 cyclic_dp_align_checkpointed_banded(
-                    final_seq,
+                    raw_seq,
                     &final_motif,
                     &cfg.scoring,
                     512,
@@ -1152,20 +1551,26 @@ fn annotate_span_for_period_checked(
         }
     } else {
         cyclic_dp_align_checkpointed_banded(
-            final_seq,
+            raw_seq,
             &final_motif,
             &cfg.scoring,
             512,
             final_bw,
         )
     };
-    let (tl, tr) = trim_negative_flanks_from_ops(final_seq, &aln.ops, &cfg.scoring);
-    if (tl > 0 || tr < final_seq.len()) && tr > tl && (tr - tl) >= m_final {
-        ext_end = ext_start + tr;
-        ext_start += tl;
-        aln = slice_alignment_ops_no_cigar(final_seq, &aln, tl, tr, m_final, &cfg.scoring);
-        final_seq = &encoded[ext_start..ext_end];
-    }
+    let (ext_start, ext_end, aln) = trim_and_verify_phase3_alignment(
+        encoded,
+        raw_start,
+        raw_end,
+        &final_motif,
+        final_bw,
+        fwd_ext,
+        bwd_ext,
+        aln_banded,
+        cfg,
+        gpu_giant,
+    )?;
+    let final_seq = &encoded[ext_start..ext_end];
     if aln.score < cfg.min_score || aln.copy_number < cfg.min_copy || aln.pct_matches < 60 {
         return Ok(None);
     }
@@ -1193,6 +1598,11 @@ fn annotate_span_for_period_checked(
     let motif_str = booth_canonicalize(&decode_seq_bytes(&rotated_motif));
     let seq_str = decode_seq_bytes(final_seq);
     let (nt_counts, entropy) = compute_nt_composition_and_entropy(final_seq);
+    let has_higher_order_structure = if aln.pct_matches >= 85 {
+        detect_higher_order_structure(final_seq, &aln.ops, m_final)
+    } else {
+        true
+    };
     let cigar = if cfg.skip_cigar {
         ".".to_string()
     } else if aln.cigar.is_empty() {
@@ -1214,6 +1624,7 @@ fn annotate_span_for_period_checked(
         tail_score,
         nt_counts,
         entropy,
+        has_higher_order_structure,
         motif: motif_str,
         sequence: seq_str,
         cigar,
@@ -1271,9 +1682,10 @@ fn annotate_cluster_with_known_checked(
     let mut hits: Vec<InternalHit> = Vec::new();
     let mut failed_periods: Vec<usize> = Vec::new();
     for &(p, allow_fold) in &cand_periods {
-        if is_period_skipped_by_hits(
+        let mut queue = initial_period_queue(
             cluster.start,
             cluster.end,
+            cluster_end_excl,
             cluster_span,
             p,
             &failed_periods,
@@ -1282,7 +1694,9 @@ fn annotate_cluster_with_known_checked(
             enclosing_idx,
             tested_in_hit,
             cfg.secondary,
-        ) {
+            cfg.scoring.match_score,
+        );
+        if queue.is_empty() {
             continue;
         }
         if cfg.secondary >= 1.0 {
@@ -1292,7 +1706,6 @@ fn annotate_cluster_with_known_checked(
         }
 
         let min_uncovered = p.max(40);
-        let mut queue: Vec<(usize, usize)> = vec![(cluster.start, cluster_end_excl)];
         let mut iters = 0usize;
         let mut fail_iters = 0usize;
         let hits_before = hits.len();
@@ -1310,6 +1723,7 @@ fn annotate_cluster_with_known_checked(
                 encoded,
                 cfg,
                 known_hits,
+                &hits[..hits_before],
                 gpu_giant,
             )?;
             apply_period_span_outcome(
@@ -1361,27 +1775,8 @@ fn annotate_shard_with_gpu(
             if engulfed {
                 continue;
             }
-            if let Some(&p0) = cluster.periods.first() {
-                let already_solved = shard_hits.iter().any(|h| {
-                    if h.percent_matches < 85
-                        || overlap_len(h.start, h.end, cluster.start, cluster.end) * 5 < c_len * 4
-                    {
-                        return false;
-                    }
-                    let same_p = p0.abs_diff(h.period) <= (p0 / 10).max(2);
-                    let harm_of_h = (2..=4).any(|k| {
-                        let hp = k * h.period;
-                        p0.abs_diff(hp) <= (hp / 30).max(2)
-                    });
-                    let sub_of_h = (2..=4).any(|k| {
-                        let kp = k * p0;
-                        h.period.abs_diff(kp) <= (h.period / 30).max(2)
-                    });
-                    same_p || harm_of_h || sub_of_h
-                });
-                if already_solved {
-                    continue;
-                }
+            if cluster_is_already_solved(cluster, &shard_hits, cfg.scoring.match_score) {
+                continue;
             }
         }
         let chits = annotate_cluster_with_known_checked(
@@ -1625,6 +2020,7 @@ enum SpanStepOutcome {
 }
 
 struct SpanState {
+    span_start: usize,
     span_end_excl: usize,
     p: usize,
     fold: bool,
@@ -1674,6 +2070,7 @@ enum PeriodSlotState {
     Active,
     Done {
         p: usize,
+        init_queue: Vec<(usize, usize)>,
         hits: Vec<InternalHit>,
     },
     Committed,
@@ -1683,6 +2080,7 @@ struct PeriodSlot {
     p_idx: usize,
     waiting: bool,
     pending_ops: usize,
+    init_queue: Vec<(usize, usize)>,
     period: PeriodState,
     cur_span: Option<SpanState>,
 }
@@ -1757,16 +2155,18 @@ fn record_period_span_outcome(per: &mut PeriodState, hit: Option<InternalHit>) {
     );
 }
 
-fn period_is_skipped(
+fn period_initial_queue(
     c: &ClusterState,
     p: usize,
     known_hits: &[InternalHit],
     tested_in_hit: &[(usize, usize)],
     secondary: f64,
-) -> bool {
-    is_period_skipped_by_hits(
+    match_score: i32,
+) -> Vec<(usize, usize)> {
+    initial_period_queue(
         c.cluster.start,
         c.cluster.end,
+        c.cluster_end_excl,
         c.cluster_span,
         p,
         &c.failed_periods,
@@ -1775,6 +2175,7 @@ fn period_is_skipped(
         c.enclosing_idx,
         tested_in_hit,
         secondary,
+        match_score,
     )
 }
 
@@ -1820,6 +2221,7 @@ impl ActiveCluster {
         known_hits: &[InternalHit],
         tested_in_hit: &mut Vec<(usize, usize)>,
         secondary: f64,
+        match_score: i32,
     ) {
         let len = self.cluster.cand_periods.len();
         while self.cluster.next_period_commit < len {
@@ -1827,7 +2229,15 @@ impl ActiveCluster {
             match &self.cluster.period_slot_state[k] {
                 PeriodSlotState::Pending => {
                     let (p, _) = self.cluster.cand_periods[k];
-                    if period_is_skipped(&self.cluster, p, known_hits, tested_in_hit, secondary) {
+                    let expected_q = period_initial_queue(
+                        &self.cluster,
+                        p,
+                        known_hits,
+                        tested_in_hit,
+                        secondary,
+                        match_score,
+                    );
+                    if expected_q.is_empty() {
                         self.cluster.period_slot_state[k] = PeriodSlotState::Committed;
                         self.cluster.next_period_commit += 1;
                     } else {
@@ -1840,10 +2250,27 @@ impl ActiveCluster {
                         &mut self.cluster.period_slot_state[k],
                         PeriodSlotState::Committed,
                     );
-                    let PeriodSlotState::Done { p, mut hits } = prev else {
+                    let PeriodSlotState::Done {
+                        p,
+                        init_queue,
+                        mut hits,
+                    } = prev
+                    else {
                         unreachable!()
                     };
-                    if !period_is_skipped(&self.cluster, p, known_hits, tested_in_hit, secondary) {
+                    let expected_q = period_initial_queue(
+                        &self.cluster,
+                        p,
+                        known_hits,
+                        tested_in_hit,
+                        secondary,
+                        match_score,
+                    );
+                    if !expected_q.is_empty() && expected_q != init_queue {
+                        self.cluster.period_slot_state[k] = PeriodSlotState::Pending;
+                        break;
+                    }
+                    if !expected_q.is_empty() {
                         if secondary >= 1.0 {
                             if let Some(eidx) = self.cluster.enclosing_idx {
                                 tested_in_hit.push((eidx, p));
@@ -1869,9 +2296,10 @@ impl ActiveCluster {
         known_hits: &[InternalHit],
         tested_in_hit: &mut Vec<(usize, usize)>,
         secondary: f64,
+        match_score: i32,
         min_gpu_period: usize,
     ) {
-        self.try_commit_periods_in_order(known_hits, tested_in_hit, secondary);
+        self.try_commit_periods_in_order(known_hits, tested_in_hit, secondary, match_score);
         let len = self.cluster.cand_periods.len();
         while self.cluster.next_period_commit < len
             && matches!(
@@ -1881,24 +2309,31 @@ impl ActiveCluster {
         {
             let k = self.cluster.next_period_commit;
             let (p, allow_fold) = self.cluster.cand_periods[k];
-            if period_is_skipped(&self.cluster, p, known_hits, tested_in_hit, secondary) {
+            let init_queue = period_initial_queue(
+                &self.cluster,
+                p,
+                known_hits,
+                tested_in_hit,
+                secondary,
+                match_score,
+            );
+            if init_queue.is_empty() {
                 self.cluster.period_slot_state[k] = PeriodSlotState::Committed;
                 self.cluster.next_period_commit += 1;
                 continue;
             }
             self.cluster.period_slot_state[k] = PeriodSlotState::Active;
-            let cs = self.cluster.cluster.start;
-            let ce = self.cluster.cluster_end_excl;
             self.active_periods.push(PeriodSlot {
                 p_idx: k,
                 waiting: false,
                 pending_ops: 0,
+                init_queue: init_queue.clone(),
                 period: PeriodState {
                     p,
                     allow_fold,
                     min_uncovered: p.max(40),
                     cluster_span: self.cluster.cluster_span,
-                    queue: vec![(cs, ce)],
+                    queue: init_queue,
                     iters: 0,
                     fail_iters: 0,
                     cur_period_idx: k,
@@ -1925,7 +2360,15 @@ impl ActiveCluster {
             if !period_uses_gpu(pk, self.cluster.cluster_span, min_gpu_period) {
                 continue;
             }
-            if period_is_skipped(&self.cluster, pk, known_hits, tested_in_hit, secondary) {
+            let init_queue = period_initial_queue(
+                &self.cluster,
+                pk,
+                known_hits,
+                tested_in_hit,
+                secondary,
+                match_score,
+            );
+            if init_queue.is_empty() {
                 continue;
             }
             let mut conflict = false;
@@ -1943,18 +2386,17 @@ impl ActiveCluster {
                 continue;
             }
             self.cluster.period_slot_state[k] = PeriodSlotState::Active;
-            let cs = self.cluster.cluster.start;
-            let ce = self.cluster.cluster_end_excl;
             self.active_periods.push(PeriodSlot {
                 p_idx: k,
                 waiting: false,
                 pending_ops: 0,
+                init_queue: init_queue.clone(),
                 period: PeriodState {
                     p: pk,
                     allow_fold: allow_fold_k,
                     min_uncovered: pk.max(40),
                     cluster_span: self.cluster.cluster_span,
-                    queue: vec![(cs, ce)],
+                    queue: init_queue,
                     iters: 0,
                     fail_iters: 0,
                     cur_period_idx: k,
@@ -1981,7 +2423,13 @@ impl ActiveCluster {
     ) -> bool {
         let slot_idx = self.slot_idx;
         loop {
-            self.refill_periods(known_hits, tested_in_hit, cfg.secondary, min_gpu_period);
+            self.refill_periods(
+                known_hits,
+                tested_in_hit,
+                cfg.secondary,
+                cfg.scoring.match_score,
+                min_gpu_period,
+            );
             if self.cluster.next_period_commit >= self.cluster.cand_periods.len()
                 && self.active_periods.is_empty()
             {
@@ -1995,22 +2443,29 @@ impl ActiveCluster {
                     continue;
                 }
                 let p_idx = self.active_periods[i].p_idx;
-                if p_idx > self.cluster.next_period_commit
-                    && period_is_skipped(
+                if p_idx > self.cluster.next_period_commit {
+                    let expected_q = period_initial_queue(
                         &self.cluster,
                         self.active_periods[i].period.p,
                         known_hits,
                         tested_in_hit,
                         cfg.secondary,
-                    )
-                {
-                    let ps = self.active_periods.swap_remove(i);
-                    self.cluster.period_slot_state[ps.p_idx] = PeriodSlotState::Done {
-                        p: ps.period.p,
-                        hits: Vec::new(),
-                    };
-                    made_progress = true;
-                    continue;
+                        cfg.scoring.match_score,
+                    );
+                    if expected_q.is_empty() || expected_q != self.active_periods[i].init_queue {
+                        let ps = self.active_periods.swap_remove(i);
+                        if expected_q.is_empty() {
+                            self.cluster.period_slot_state[ps.p_idx] = PeriodSlotState::Done {
+                                p: ps.period.p,
+                                init_queue: expected_q,
+                                hits: Vec::new(),
+                            };
+                        } else {
+                            self.cluster.period_slot_state[ps.p_idx] = PeriodSlotState::Pending;
+                        }
+                        made_progress = true;
+                        continue;
+                    }
                 }
                 let mut ps = self.active_periods.swap_remove(i);
                 let mut period_finished = false;
@@ -2024,6 +2479,7 @@ impl ActiveCluster {
                             encoded,
                             cfg,
                             known_hits,
+                            &self.cluster.cluster_hits,
                             q,
                         ) {
                             SpanStepOutcome::Finished => {
@@ -2062,6 +2518,7 @@ impl ActiveCluster {
                                     encoded,
                                     cfg,
                                     known_hits,
+                                    &self.cluster.cluster_hits,
                                 )
                             });
                             record_period_span_outcome(&mut ps.period, hit);
@@ -2130,13 +2587,17 @@ impl ActiveCluster {
                                         {
                                             continue;
                                         }
-                                        if period_is_skipped(
+                                        let qk = period_initial_queue(
                                             c,
                                             pk,
                                             known_hits,
                                             &[],
                                             cfg.secondary,
-                                        ) {
+                                            cfg.scoring.match_score,
+                                        );
+                                        if qk.len() != 1
+                                            || qk[0] != (c.cluster.start, c.cluster_end_excl)
+                                        {
                                             continue;
                                         }
                                         if let Some(sp_k) = SpanState::try_init(
@@ -2191,6 +2652,7 @@ impl ActiveCluster {
                 if period_finished {
                     self.cluster.period_slot_state[ps.p_idx] = PeriodSlotState::Done {
                         p: ps.period.p,
+                        init_queue: ps.init_queue,
                         hits: ps.period.period_hits,
                     };
                     made_progress = true;
@@ -2383,28 +2845,8 @@ impl ShardRunner {
             if engulfed {
                 return None;
             }
-            if let Some(&p0) = cluster.periods.first() {
-                let already_solved = self.shard_hits.iter().any(|h| {
-                    if h.percent_matches < 85
-                        || overlap_len(h.start, h.end, cluster.start, cluster.end) * 5
-                            < c_len * 4
-                    {
-                        return false;
-                    }
-                    let same_p = p0.abs_diff(h.period) <= (p0 / 10).max(2);
-                    let harm_of_h = (2..=4).any(|k| {
-                        let hp = k * h.period;
-                        p0.abs_diff(hp) <= (hp / 30).max(2)
-                    });
-                    let sub_of_h = (2..=4).any(|k| {
-                        let kp = k * p0;
-                        h.period.abs_diff(kp) <= (h.period / 30).max(2)
-                    });
-                    same_p || harm_of_h || sub_of_h
-                });
-                if already_solved {
-                    return None;
-                }
+            if cluster_is_already_solved(cluster, &self.shard_hits, cfg.scoring.match_score) {
+                return None;
             }
         }
         let cluster_end_excl = (cluster.end + 1).min(n_contig);
@@ -2686,6 +3128,7 @@ impl SpanState {
             compute_seed_core_and_offsets(span_start, span_end_excl, p)?;
 
         Some(Self {
+            span_start,
             span_end_excl,
             p,
             fold: (cfg.secondary >= 1.0) && allow_fold,
@@ -2718,6 +3161,7 @@ impl SpanState {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_extend_fwd(
         &mut self,
         runner_idx: usize,
@@ -2727,10 +3171,24 @@ impl SpanState {
         encoded: &[i8],
         cfg: &ScanConfig,
         known_hits: &[InternalHit],
+        prev_cluster_hits: &[InternalHit],
         q: &mut WaveBatchQueues,
     ) -> SpanStepOutcome {
         let m = self.final_motif.len();
         if m == 0 || m > cfg.max_period {
+            self.result_hit = None;
+            self.phase = SpanWaitPhase::DoneFailed;
+            return SpanStepOutcome::Finished;
+        }
+        if is_folded_period_already_covered(
+            self.p,
+            m,
+            self.span_start,
+            self.span_end_excl,
+            known_hits,
+            prev_cluster_hits,
+            cfg.secondary,
+        ) {
             self.result_hit = None;
             self.phase = SpanWaitPhase::DoneFailed;
             return SpanStepOutcome::Finished;
@@ -2808,7 +3266,17 @@ impl SpanState {
                 band_w,
             ));
             self.phase = SpanWaitPhase::AfterExtendFwd;
-            self.step_or_emit(runner_idx, slot_idx, p_idx, contig_idx, encoded, cfg, known_hits, q)
+            self.step_or_emit(
+                runner_idx,
+                slot_idx,
+                p_idx,
+                contig_idx,
+                encoded,
+                cfg,
+                known_hits,
+                prev_cluster_hits,
+                q,
+            )
         }
     }
 
@@ -2883,28 +3351,41 @@ impl SpanState {
         cfg: &ScanConfig,
     ) -> SpanStepOutcome {
         let m_final = self.final_motif.len();
-        let mut ext_start = self.ext_start;
-        let mut ext_end = self.ext_end;
-        let mut aln = if let Some(a) = self.phase3_aln.take() {
+        let raw_start = self.ext_start;
+        let raw_end = self.ext_end;
+        let final_bw = adaptive_band_width(m_final);
+        let aln_banded = if let Some(a) = self.phase3_aln.take() {
             a
         } else {
             let raw = self.phase3_raw.take().unwrap();
             crate::cuda::decode_checkpoint_raw_no_cigar(
                 &raw,
-                &encoded[ext_start..ext_end],
+                &encoded[raw_start..raw_end],
                 &self.final_motif,
                 &cfg.scoring,
-                adaptive_band_width(m_final),
+                final_bw,
             )
         };
-        let mut final_seq = &encoded[ext_start..ext_end];
-        let (tl, tr) = trim_negative_flanks_from_ops(final_seq, &aln.ops, &cfg.scoring);
-        if (tl > 0 || tr < final_seq.len()) && tr > tl && (tr - tl) >= m_final {
-            ext_end = ext_start + tr;
-            ext_start += tl;
-            aln = slice_alignment_ops_no_cigar(final_seq, &aln, tl, tr, m_final, &cfg.scoring);
-            final_seq = &encoded[ext_start..ext_end];
-        }
+        let (ext_start, ext_end, aln) = match trim_and_verify_phase3_alignment(
+            encoded,
+            raw_start,
+            raw_end,
+            &self.final_motif,
+            final_bw,
+            self.fwd_ext.unwrap(),
+            self.bwd_ext.unwrap(),
+            aln_banded,
+            cfg,
+            None,
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                self.result_hit = None;
+                self.phase = SpanWaitPhase::DoneFailed;
+                return SpanStepOutcome::Finished;
+            }
+        };
+        let final_seq = &encoded[ext_start..ext_end];
         if aln.score < cfg.min_score || aln.copy_number < cfg.min_copy || aln.pct_matches < 60 {
             self.result_hit = None;
             self.phase = SpanWaitPhase::DoneFailed;
@@ -2937,6 +3418,11 @@ impl SpanState {
         let motif_str = booth_canonicalize(&decode_seq_bytes(&rotated_motif));
         let seq_str = decode_seq_bytes(final_seq);
         let (nt_counts, entropy) = compute_nt_composition_and_entropy(final_seq);
+        let has_higher_order_structure = if aln.pct_matches >= 85 {
+            detect_higher_order_structure(final_seq, &aln.ops, m_final)
+        } else {
+            true
+        };
         let cigar = if cfg.skip_cigar {
             ".".to_string()
         } else if aln.cigar.is_empty() {
@@ -2957,6 +3443,7 @@ impl SpanState {
             tail_score,
             nt_counts,
             entropy,
+            has_higher_order_structure,
             motif: motif_str,
             sequence: seq_str,
             cigar,
@@ -2993,6 +3480,7 @@ impl SpanState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_or_emit(
         &mut self,
         runner_idx: usize,
@@ -3002,6 +3490,7 @@ impl SpanState {
         encoded: &[i8],
         cfg: &ScanConfig,
         known_hits: &[InternalHit],
+        prev_cluster_hits: &[InternalHit],
         q: &mut WaveBatchQueues,
     ) -> SpanStepOutcome {
         let p = self.p;
@@ -3051,7 +3540,15 @@ impl SpanState {
                 if r.status == 2 {
                     self.final_motif = seed_cand;
                     self.emit_extend_fwd(
-                        runner_idx, slot_idx, p_idx, contig_idx, encoded, cfg, known_hits, q,
+                        runner_idx,
+                        slot_idx,
+                        p_idx,
+                        contig_idx,
+                        encoded,
+                        cfg,
+                        known_hits,
+                        prev_cluster_hits,
+                        q,
                     )
                 } else {
                     q.phase1.push(Phase1Item::Phase1 {
@@ -3075,7 +3572,15 @@ impl SpanState {
                 if let Some(chosen_motif) = self.phase1_res.take().unwrap() {
                     self.final_motif = chosen_motif;
                     self.emit_extend_fwd(
-                        runner_idx, slot_idx, p_idx, contig_idx, encoded, cfg, known_hits, q,
+                        runner_idx,
+                        slot_idx,
+                        p_idx,
+                        contig_idx,
+                        encoded,
+                        cfg,
+                        known_hits,
+                        prev_cluster_hits,
+                        q,
                     )
                 } else {
                     self.result_hit = None;
@@ -3095,7 +3600,15 @@ impl SpanState {
                 self.ext_end = ext_end;
                 self.phase = SpanWaitPhase::AfterExtendBwd;
                 self.step_or_emit(
-                    runner_idx, slot_idx, p_idx, contig_idx, encoded, cfg, known_hits, q,
+                    runner_idx,
+                    slot_idx,
+                    p_idx,
+                    contig_idx,
+                    encoded,
+                    cfg,
+                    known_hits,
+                    prev_cluster_hits,
+                    q,
                 )
             }
             SpanWaitPhase::AfterExtendFwd => {
@@ -3149,7 +3662,15 @@ impl SpanState {
                     ));
                     self.phase = SpanWaitPhase::AfterExtendBwd;
                     self.step_or_emit(
-                        runner_idx, slot_idx, p_idx, contig_idx, encoded, cfg, known_hits, q,
+                        runner_idx,
+                        slot_idx,
+                        p_idx,
+                        contig_idx,
+                        encoded,
+                        cfg,
+                        known_hits,
+                        prev_cluster_hits,
+                        q,
                     )
                 }
             }
@@ -3938,6 +4459,8 @@ fn dispatch_ext_long_queue(
                 s.min_after,
                 s.run_len,
                 s.prev_b,
+                s.band_peak_s,
+                s.unlocked_rows,
             );
             ExtLongStepOutcome::Done(it.runner_idx, it.slot_idx, it.p_idx, it.role, res)
         };
@@ -4177,29 +4700,12 @@ fn finish_runner_tail(
                         && cluster.end <= h.end
                         && c_len <= h.period
                         && h.tail_score > 2 * (c_len as i32) * cfg.scoring.match_score
-                }) {
+                }) || cluster_is_already_solved(
+                    cluster,
+                    &r.shard_hits,
+                    cfg.scoring.match_score,
+                ) {
                     skip = true;
-                } else if let Some(&p0) = cluster.periods.first() {
-                    if r.shard_hits.iter().any(|h| {
-                        if h.percent_matches < 85
-                            || overlap_len(h.start, h.end, cluster.start, cluster.end) * 5
-                                < c_len * 4
-                        {
-                            return false;
-                        }
-                        let same_p = p0.abs_diff(h.period) <= (p0 / 10).max(2);
-                        let harm_of_h = (2..=4).any(|kk| {
-                            let hp = kk * h.period;
-                            p0.abs_diff(hp) <= (hp / 30).max(2)
-                        });
-                        let sub_of_h = (2..=4).any(|kk| {
-                            let kp = kk * p0;
-                            h.period.abs_diff(kp) <= (h.period / 30).max(2)
-                        });
-                        same_p || harm_of_h || sub_of_h
-                    }) {
-                        skip = true;
-                    }
                 }
             }
             if !skip {
@@ -5848,12 +6354,43 @@ fn overlap_len(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> us
     }
 }
 
+/// Returns true when `ov > 0` represents a minor boundary-tail overlap between two
+/// distinct adjacent calls rather than competing annotations of the same locus:
+/// - `ov <= max(p_left, p_right)`: single-period boundary overlap (always eligible when margins pass `min_score`).
+/// - `max(p_left, p_right) < ov <= p_left + p_right`: two-sided boundary overshoot (each call
+///   overshooting the shared boundary by <= 1 repeat unit), allowed only when the overlap is
+///   a minor fraction (`<= 25%`) of both calls (`ov * 4 <= min(len_left, len_right)`).
+#[inline]
+fn is_boundary_overlap_compatible(
+    ov: usize,
+    p_left: usize,
+    p_right: usize,
+    len_left: usize,
+    len_right: usize,
+    max_ov_cap: usize,
+) -> bool {
+    if ov == 0 {
+        return false;
+    }
+    let max_p = p_left.max(p_right);
+    if ov <= max_p {
+        return true;
+    }
+    let min_len = len_left.min(len_right);
+    let sum_p = p_left.saturating_add(p_right);
+    if ov <= sum_p && ov.saturating_mul(4) <= min_len {
+        return true;
+    }
+    ov <= max_ov_cap && ov.saturating_mul(10) <= min_len
+}
+
 /// Solve same-period deduplication, exact O(m log m) 1D WIS DP, and optional secondary
 /// emission within one connected overlap component.
 fn solve_nms_component(
     mut comp_raw: Vec<InternalHit>,
     secondary: f64,
     min_score: i32,
+    boundary_ov_cap: usize,
 ) -> Vec<InternalHit> {
     if comp_raw.is_empty() {
         return comp_raw;
@@ -5921,10 +6458,16 @@ fn solve_nms_component(
             }
         }
 
-        // Case A (independent boundary-touching TRs): allow overlap up to `max(p_i, p_j)`
-        // when both non-overlapping flanks remain valid alignments (`>= min_score`),
-        // crediting only the non-overlapping marginal weight of `comp[i]` to prevent double-counting.
-        let upper = comp[..i].partition_point(|h| h.end < comp[i].start.saturating_add(max_p_in_comp));
+        // Case A (independent boundary-touching TRs): allow single-sided (`<= max_p`),
+        // minor two-sided (`<= p_left + p_right` and <= 25% of both calls), or transition-tail
+        // (`<= boundary_ov_cap` and <= 10% of both calls) boundary overlap when both non-overlapping
+        // flanks remain valid alignments (`>= min_score`), crediting only the non-overlapping
+        // marginal weight of `comp[i]` to prevent double-counting.
+        let max_ov_for_i = max_p_in_comp
+            .saturating_mul(2)
+            .max((len_i / 10).min(boundary_ov_cap));
+        let upper = comp[..i]
+            .partition_point(|h| h.end < comp[i].start.saturating_add(max_ov_for_i));
         for j in split..upper {
             if comp[j].start >= comp[i].start {
                 continue;
@@ -5935,11 +6478,17 @@ fn solve_nms_component(
                 }
             }
             let ov = overlap_len(comp[j].start, comp[j].end, comp[i].start, comp[i].end);
-            let max_p = comp[i].period.max(comp[j].period);
-            if ov == 0 || ov > max_p {
+            let len_j = comp[j].end - comp[j].start + 1;
+            if !is_boundary_overlap_compatible(
+                ov,
+                comp[j].period,
+                comp[i].period,
+                len_j,
+                len_i,
+                boundary_ov_cap,
+            ) {
                 continue;
             }
-            let len_j = comp[j].end - comp[j].start + 1;
             let left_marg_len = comp[i].start - comp[j].start;
             let right_marg_len = comp[i].end.saturating_sub(comp[j].end);
             if left_marg_len == 0 || right_marg_len == 0 {
@@ -6007,9 +6556,20 @@ fn solve_nms_component(
             .collect();
         rest.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.period.cmp(&b.period)));
         for h in rest {
+            let len_h = h.end - h.start + 1;
             let mut overlapping_primaries: Vec<&InternalHit> = Vec::new();
             for pri in &comp_primaries {
-                if overlap_len(pri.start, pri.end, h.start, h.end) > pri.period.max(h.period) {
+                let ov = overlap_len(pri.start, pri.end, h.start, h.end);
+                if ov > 0
+                    && !is_boundary_overlap_compatible(
+                        ov,
+                        pri.period,
+                        h.period,
+                        pri.end - pri.start + 1,
+                        len_h,
+                        boundary_ov_cap,
+                    )
+                {
                     overlapping_primaries.push(pri);
                 }
             }
@@ -6017,8 +6577,17 @@ fn solve_nms_component(
                 let pri = overlapping_primaries[0];
                 let ratio_floor = (secondary * (pri.score as f64)).ceil() as i32;
                 let same_period_kept = comp_kept.iter().any(|k| {
+                    let ov = overlap_len(k.start, k.end, h.start, h.end);
                     k.period == h.period
-                        && overlap_len(k.start, k.end, h.start, h.end) > k.period.max(h.period)
+                        && ov > 0
+                        && !is_boundary_overlap_compatible(
+                            ov,
+                            k.period,
+                            h.period,
+                            k.end - k.start + 1,
+                            len_h,
+                            boundary_ov_cap,
+                        )
                 });
                 if h.score >= ratio_floor && !same_period_kept {
                     comp_kept.push(h);
@@ -6030,6 +6599,587 @@ fn solve_nms_component(
     comp_kept
 }
 
+/// Returns true when two motifs have compatible periods (`<= max_ed`) and a cyclic
+/// edit distance within `max_ed` on strictly the same strand (not reverse-complement).
+#[inline]
+fn is_same_strand_compatible_motif(
+    a_motif: &str,
+    a_period: usize,
+    b_motif: &str,
+    b_period: usize,
+    m_score: usize,
+    mx_sum: usize,
+) -> bool {
+    let max_p = a_period.max(b_period);
+    let max_ed = (m_score * max_p) / mx_sum;
+    if a_period.abs_diff(b_period) > max_ed {
+        return false;
+    }
+    let Some(ed_fwd) =
+        cyclic_edit_distance_within(a_motif.as_bytes(), b_motif.as_bytes(), max_ed)
+    else {
+        return false;
+    };
+    let rc_motif = reverse_complement(b_motif);
+    if let Some(ed_rc) =
+        cyclic_edit_distance_within(a_motif.as_bytes(), rc_motif.as_bytes(), ed_fwd)
+    {
+        return ed_fwd == 0 && ed_rc == 0;
+    }
+    true
+}
+
+/// Reunify overlapping same-strand extensions of the same tandem repeat array before WIS NMS
+/// so partial extensions whose mutual overlap exceeds WIS's minor-boundary-overlap cap are
+/// optimally spliced instead of one being suppressed by mutual exclusion.
+fn reunify_overlapping_same_strand_hits_component(
+    mut comp: Vec<InternalHit>,
+    encoded_contig: &[i8],
+    cfg: &ScanConfig,
+) -> Vec<InternalHit> {
+    if comp.len() < 2 || cfg.scoring.match_score <= 0 || cfg.scoring.mismatch_penalty < 0 {
+        return comp;
+    }
+
+    let scoring = &cfg.scoring;
+    let m_score = scoring.match_score as usize;
+    let x_pen = scoring.mismatch_penalty as usize;
+    let mx_sum = m_score + x_pen;
+
+    comp.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then_with(|| b.end.cmp(&a.end))
+            .then_with(|| b.tail_score.cmp(&a.tail_score))
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.period.cmp(&b.period))
+            .then_with(|| a.motif.cmp(&b.motif))
+    });
+
+    struct ReunifyChain {
+        items: Vec<InternalHit>,
+        anchor_idx: usize,
+        start: usize,
+        end: usize,
+        total_score: i32,
+        max_item_score: i32,
+        ops: Option<Vec<u8>>,
+    }
+
+    let materialize = |ch: ReunifyChain| -> Vec<InternalHit> {
+        if ch.items.len() == 1 {
+            return ch.items;
+        }
+        let anchor = &ch.items[ch.anchor_idx];
+        let anchor_p = anchor.period;
+        let anchor_motif = anchor.motif.clone();
+
+        if cfg.skip_cigar {
+            let start = ch.start;
+            let end = ch.end;
+            let final_seq = &encoded_contig[start..=end];
+            let total_len = (end - start + 1) as f64;
+            let mut sum_m = 0.0f64;
+            let mut sum_i = 0.0f64;
+            let mut weight_sum = 0.0f64;
+            for h in &ch.items {
+                let l = (h.end - h.start + 1) as f64;
+                sum_m += (h.percent_matches as f64) * l;
+                sum_i += (h.percent_indels as f64) * l;
+                weight_sum += l;
+            }
+            let pm = if weight_sum > 0.0 {
+                (sum_m / weight_sum).round() as i32
+            } else {
+                0
+            };
+            let pi = if weight_sum > 0.0 {
+                (sum_i / weight_sum).round() as i32
+            } else {
+                0
+            };
+            let cn = (((total_len / (anchor_p.max(1) as f64)) * 10.0).round()) / 10.0;
+            if pm < 60
+                || cn < cfg.min_copy
+                || ch.total_score < cfg.min_score
+                || ch.total_score <= ch.max_item_score
+            {
+                return ch.items;
+            }
+            let has_hor = ch.items.iter().any(|h| h.has_higher_order_structure);
+            let seq_str = decode_seq_bytes(final_seq);
+            let (nt_counts, entropy) = compute_nt_composition_and_entropy(final_seq);
+            return vec![InternalHit {
+                contig_idx: ch.items[0].contig_idx,
+                start,
+                end,
+                period: anchor_p,
+                copy_number: cn,
+                consensus_size: anchor_p,
+                percent_matches: pm,
+                percent_indels: pi,
+                score: ch.total_score,
+                tail_score: ch.total_score,
+                nt_counts,
+                entropy,
+                has_higher_order_structure: has_hor,
+                motif: anchor_motif,
+                sequence: seq_str,
+                cigar: ".".to_string(),
+            }];
+        }
+
+        let mut ops = match ch.ops {
+            Some(o) if !o.is_empty() => o,
+            _ => return ch.items,
+        };
+        let mut start = ch.start;
+        let mut end = ch.end;
+        let raw_seq = &encoded_contig[start..=end];
+        let (tl, tr) = trim_negative_flanks_from_ops(raw_seq, &ops, scoring);
+        if (tl > 0 || tr < raw_seq.len()) && tr > tl && (tr - tl) >= anchor_p {
+            ops = slice_ops_seq_range(&ops, tl, tr);
+            start += tl;
+            end = start + (tr - tl) - 1;
+        }
+        let final_seq = &encoded_contig[start..=end];
+        let (copy1, tail_score) =
+            split_copy1_and_tail_score(final_seq, &ops, anchor_p, scoring);
+        let final_score = copy1.saturating_add(tail_score);
+        let cn = compute_copy_number_from_ops(&ops, anchor_p);
+        let (pm, pi) = compute_alignment_metrics(&ops, final_seq.len());
+        if pm < 60
+            || cn < cfg.min_copy
+            || final_score < cfg.min_score
+            || final_score <= ch.max_item_score
+            || tail_score < 1
+        {
+            return ch.items;
+        }
+        let has_hor = ch.items.iter().any(|h| h.has_higher_order_structure);
+        let cigar = ops_to_cigar(&ops, anchor_p);
+        let seq_str = decode_seq_bytes(final_seq);
+        let (nt_counts, entropy) = compute_nt_composition_and_entropy(final_seq);
+
+        vec![InternalHit {
+            contig_idx: ch.items[0].contig_idx,
+            start,
+            end,
+            period: anchor_p,
+            copy_number: cn,
+            consensus_size: anchor_p,
+            percent_matches: pm,
+            percent_indels: pi,
+            score: final_score,
+            tail_score: tail_score.max(1),
+            nt_counts,
+            entropy,
+            has_higher_order_structure: has_hor,
+            motif: anchor_motif,
+            sequence: seq_str,
+            cigar,
+        }]
+    };
+
+    let mut finished: Vec<InternalHit> = Vec::with_capacity(comp.len());
+    let mut active: Vec<ReunifyChain> = Vec::new();
+    let mut h_ops_buf: Vec<u8> = Vec::new();
+
+    for h in comp {
+        let mut idx = 0usize;
+        while idx < active.len() {
+            if active[idx].end < h.start {
+                let ch = active.remove(idx);
+                finished.extend(materialize(ch));
+            } else {
+                idx += 1;
+            }
+        }
+
+        let mut best_attach: Option<(usize, i32, (i32, Reverse<usize>), Vec<u8>)> = None;
+        let mut h_ops_parsed = false;
+
+        for (cidx, ch) in active.iter_mut().enumerate() {
+            if h.start <= ch.start || h.start > ch.end || h.end <= ch.end {
+                continue;
+            }
+            let anchor = &ch.items[ch.anchor_idx];
+            if !is_same_strand_compatible_motif(
+                &anchor.motif,
+                anchor.period,
+                &h.motif,
+                h.period,
+                m_score,
+                mx_sum,
+            ) {
+                continue;
+            }
+
+            let ch_tie = (ch.total_score, Reverse(ch.start));
+            if cfg.skip_cigar {
+                let ov = ch.end - h.start + 1;
+                let len_ch = ch.end - ch.start + 1;
+                let len_h = h.end - h.start + 1;
+                let left_marg =
+                    ((ch.total_score as i64) * ((h.start - ch.start) as i64)) / (len_ch as i64);
+                let right_marg = ((h.score as i64) * ((len_h - ov) as i64)) / (len_h as i64);
+                if left_marg < (cfg.min_score as i64) || right_marg < (cfg.min_score as i64) {
+                    continue;
+                }
+                let spliced_score = ch.total_score.saturating_add(right_marg as i32);
+                if spliced_score <= ch.total_score.max(h.score) {
+                    continue;
+                }
+                let better = match &best_attach {
+                    None => true,
+                    Some((_, bs, btie, _)) => {
+                        spliced_score > *bs || (spliced_score == *bs && ch_tie > *btie)
+                    }
+                };
+                if better {
+                    best_attach = Some((cidx, spliced_score, ch_tie, Vec::new()));
+                }
+            } else {
+                if ch.ops.is_none() {
+                    let mut parsed = Vec::new();
+                    parse_cigar_ops_skip_prefix(&ch.items[0].cigar, 0, &mut parsed);
+                    ch.ops = Some(parsed);
+                }
+                if !h_ops_parsed {
+                    h_ops_buf.clear();
+                    parse_cigar_ops_skip_prefix(&h.cigar, 0, &mut h_ops_buf);
+                    h_ops_parsed = true;
+                }
+                let ch_ops = ch.ops.as_deref().unwrap_or(&[]);
+                let lead_a = h.start - ch.start;
+                let ov = ch.end - h.start + 1;
+                let Some((spliced_score, _best_k, a_cut, b_cut)) = splice_overlapping_ops(
+                    &encoded_contig[ch.start..=ch.end],
+                    ch_ops,
+                    &encoded_contig[h.start..=h.end],
+                    &h_ops_buf,
+                    lead_a,
+                    ov,
+                    scoring,
+                ) else {
+                    continue;
+                };
+                if spliced_score <= ch.total_score.max(h.score) {
+                    continue;
+                }
+                let better = match &best_attach {
+                    None => true,
+                    Some((_, bs, btie, _)) => {
+                        spliced_score > *bs || (spliced_score == *bs && ch_tie > *btie)
+                    }
+                };
+                if better {
+                    let mut spliced_ops =
+                        Vec::with_capacity(a_cut + h_ops_buf.len().saturating_sub(b_cut));
+                    spliced_ops.extend_from_slice(&ch_ops[..a_cut]);
+                    spliced_ops.extend_from_slice(&h_ops_buf[b_cut..]);
+                    best_attach = Some((cidx, spliced_score, ch_tie, spliced_ops));
+                }
+            }
+        }
+
+        if let Some((cidx, spliced_score, _, spliced_ops)) = best_attach {
+            let ch = &mut active[cidx];
+            let anchor = &ch.items[ch.anchor_idx];
+            if h.score > anchor.score
+                || (h.score == anchor.score && h.tail_score > anchor.tail_score)
+            {
+                ch.anchor_idx = ch.items.len();
+            }
+            ch.end = h.end;
+            ch.total_score = spliced_score;
+            ch.max_item_score = ch.max_item_score.max(h.score);
+            if !cfg.skip_cigar {
+                ch.ops = Some(spliced_ops);
+            }
+            ch.items.push(h);
+        } else {
+            let start = h.start;
+            let end = h.end;
+            let score = h.score;
+            active.push(ReunifyChain {
+                items: vec![h],
+                anchor_idx: 0,
+                start,
+                end,
+                total_score: score,
+                max_item_score: score,
+                ops: None,
+            });
+        }
+    }
+
+    for ch in active {
+        finished.extend(materialize(ch));
+    }
+
+    // Post-pass: patch contained higher-scoring same-strand alignments inside wider same-strand
+    // alignments (e.g., high-identity core sub-array covered by a broader array with valid flanks)
+    // using exact O(L) Kadane optimal ops patching, O(1)-gated by `inner > outer` superiority.
+    if finished.len() >= 2 {
+        finished.sort_by(|a, b| {
+            (b.end.saturating_sub(b.start))
+                .cmp(&(a.end.saturating_sub(a.start)))
+                .then_with(|| a.start.cmp(&b.start))
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| a.period.cmp(&b.period))
+                .then_with(|| a.motif.cmp(&b.motif))
+        });
+        let mut consumed = vec![false; finished.len()];
+        let mut a_ops_buf: Vec<u8> = Vec::new();
+        let mut b_ops_buf: Vec<u8> = Vec::new();
+        for outer_idx in 0..finished.len() {
+            if consumed[outer_idx] {
+                continue;
+            }
+            // Pick highest-scoring eligible contained hit before touching CIGAR/DP replay.
+            let mut candidates: Vec<usize> = (0..finished.len())
+                .filter(|&inner_idx| {
+                    if inner_idx == outer_idx || consumed[inner_idx] {
+                        return false;
+                    }
+                    let outer = &finished[outer_idx];
+                    let inner = &finished[inner_idx];
+                    if outer.start > inner.start
+                        || inner.end > outer.end
+                        || (outer.start == inner.start && outer.end == inner.end)
+                    {
+                        return false;
+                    }
+                    let has_flank = inner.start.saturating_sub(outer.start) >= inner.period
+                        || outer.end.saturating_sub(inner.end) >= inner.period;
+                    if !has_flank {
+                        return false;
+                    }
+                    if !(inner.score > outer.score || inner.tail_score > outer.tail_score) {
+                        return false;
+                    }
+                    let max_p = outer.period.max(inner.period);
+                    let max_ed = (m_score * max_p) / mx_sum;
+                    outer.period.abs_diff(inner.period) <= max_ed
+                })
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            candidates.sort_by(|&ia, &ib| {
+                let ha = &finished[ia];
+                let hb = &finished[ib];
+                hb.score
+                    .cmp(&ha.score)
+                    .then_with(|| hb.tail_score.cmp(&ha.tail_score))
+                    .then_with(|| ha.start.cmp(&hb.start))
+                    .then_with(|| ha.end.cmp(&hb.end))
+            });
+
+            for inner_idx in candidates {
+                if consumed[inner_idx] {
+                    continue;
+                }
+                let outer = &finished[outer_idx];
+                let inner = &finished[inner_idx];
+                if !is_same_strand_compatible_motif(
+                    &outer.motif,
+                    outer.period,
+                    &inner.motif,
+                    inner.period,
+                    m_score,
+                    mx_sum,
+                ) {
+                    continue;
+                }
+                let max_orig_score = outer.score.max(inner.score);
+                let anchor_p = inner.period;
+                let anchor_motif = inner.motif.clone();
+
+                let patched_hit = if cfg.skip_cigar {
+                    let outer_len = outer.end - outer.start + 1;
+                    let left_len = inner.start - outer.start;
+                    let right_len = outer.end - inner.end;
+                    let left_marg = ((outer.score as i64) * (left_len as i64)) / (outer_len as i64);
+                    let right_marg = ((outer.score as i64) * (right_len as i64)) / (outer_len as i64);
+                    let final_score =
+                        inner.score.saturating_add(left_marg.saturating_add(right_marg) as i32);
+                    let total_len = outer_len as f64;
+                    let cn = (((total_len / (anchor_p.max(1) as f64)) * 10.0).round()) / 10.0;
+                    let pm = outer.percent_matches.max(inner.percent_matches);
+                    let pi = inner.percent_indels;
+                    if pm < 60
+                        || cn < cfg.min_copy
+                        || final_score < cfg.min_score
+                        || final_score <= max_orig_score
+                    {
+                        None
+                    } else {
+                        Some(InternalHit {
+                            contig_idx: outer.contig_idx,
+                            start: outer.start,
+                            end: outer.end,
+                            period: anchor_p,
+                            copy_number: cn,
+                            consensus_size: anchor_p,
+                            percent_matches: pm,
+                            percent_indels: pi,
+                            score: final_score,
+                            tail_score: final_score,
+                            nt_counts: outer.nt_counts,
+                            entropy: outer.entropy,
+                            has_higher_order_structure: outer.has_higher_order_structure
+                                || inner.has_higher_order_structure,
+                            motif: anchor_motif,
+                            sequence: outer.sequence.clone(),
+                            cigar: ".".to_string(),
+                        })
+                    }
+                } else {
+                    a_ops_buf.clear();
+                    b_ops_buf.clear();
+                    parse_cigar_ops_skip_prefix(&outer.cigar, 0, &mut a_ops_buf);
+                    parse_cigar_ops_skip_prefix(&inner.cigar, 0, &mut b_ops_buf);
+                    let lead_a = inner.start - outer.start;
+                    let Some((_patched_sc, a_l, b_l, b_r, a_r)) = patch_contained_ops(
+                        &encoded_contig[outer.start..=outer.end],
+                        &a_ops_buf,
+                        &encoded_contig[inner.start..=inner.end],
+                        &b_ops_buf,
+                        lead_a,
+                        scoring,
+                    ) else {
+                        continue;
+                    };
+                    let mut ops = Vec::with_capacity(
+                        a_l + b_r.saturating_sub(b_l) + a_ops_buf.len().saturating_sub(a_r),
+                    );
+                    ops.extend_from_slice(&a_ops_buf[..a_l]);
+                    ops.extend_from_slice(&b_ops_buf[b_l..b_r]);
+                    ops.extend_from_slice(&a_ops_buf[a_r..]);
+                    let mut start = outer.start;
+                    let mut end = outer.end;
+                    let raw_seq = &encoded_contig[start..=end];
+                    let (tl, tr) = trim_negative_flanks_from_ops(raw_seq, &ops, scoring);
+                    if (tl > 0 || tr < raw_seq.len()) && tr > tl && (tr - tl) >= anchor_p {
+                        ops = slice_ops_seq_range(&ops, tl, tr);
+                        start += tl;
+                        end = start + (tr - tl) - 1;
+                    }
+                    let final_seq = &encoded_contig[start..=end];
+                    let (copy1, tail_score) =
+                        split_copy1_and_tail_score(final_seq, &ops, anchor_p, scoring);
+                    let final_score = copy1.saturating_add(tail_score);
+                    let cn = compute_copy_number_from_ops(&ops, anchor_p);
+                    let (pm, pi) = compute_alignment_metrics(&ops, final_seq.len());
+                    if pm < 60
+                        || cn < cfg.min_copy
+                        || final_score < cfg.min_score
+                        || final_score <= max_orig_score
+                        || tail_score < 1
+                    {
+                        None
+                    } else {
+                        let cigar = ops_to_cigar(&ops, anchor_p);
+                        let seq_str = decode_seq_bytes(final_seq);
+                        let (nt_counts, entropy) = compute_nt_composition_and_entropy(final_seq);
+                        Some(InternalHit {
+                            contig_idx: outer.contig_idx,
+                            start,
+                            end,
+                            period: anchor_p,
+                            copy_number: cn,
+                            consensus_size: anchor_p,
+                            percent_matches: pm,
+                            percent_indels: pi,
+                            score: final_score,
+                            tail_score: tail_score.max(1),
+                            nt_counts,
+                            entropy,
+                            has_higher_order_structure: outer.has_higher_order_structure
+                                || inner.has_higher_order_structure,
+                            motif: anchor_motif,
+                            sequence: seq_str,
+                            cigar,
+                        })
+                    }
+                };
+
+                if let Some(patched) = patched_hit {
+                    finished[outer_idx] = patched;
+                    consumed[inner_idx] = true;
+                    break;
+                }
+            }
+        }
+        if consumed.iter().any(|&c| c) {
+            let mut keep_idx = 0usize;
+            finished.retain(|_| {
+                let k = !consumed[keep_idx];
+                keep_idx += 1;
+                k
+            });
+        }
+    }
+
+    finished
+}
+
+/// Partition contig hits into disjoint overlap components and reunify overlapping
+/// same-strand fragments of the same tandem repeat array before NMS WIS selection.
+fn reunify_overlapping_same_strand_hits(
+    mut hits: Vec<InternalHit>,
+    encoded_contig: &[i8],
+    cfg: &ScanConfig,
+) -> Vec<InternalHit> {
+    if hits.len() < 2 || cfg.scoring.match_score <= 0 || cfg.scoring.mismatch_penalty < 0 {
+        return hits;
+    }
+
+    hits.sort_by_key(|h| (h.start, h.end));
+    let mut comps: Vec<Vec<InternalHit>> = Vec::new();
+    let mut cur: Vec<InternalHit> = Vec::new();
+    let mut comp_max_end = 0usize;
+    for h in hits {
+        if cur.is_empty() {
+            comp_max_end = h.end;
+            cur.push(h);
+        } else if h.start <= comp_max_end {
+            comp_max_end = comp_max_end.max(h.end);
+            cur.push(h);
+        } else {
+            comps.push(std::mem::take(&mut cur));
+            comp_max_end = h.end;
+            cur.push(h);
+        }
+    }
+    if !cur.is_empty() {
+        comps.push(cur);
+    }
+
+    let mut out: Vec<InternalHit> = if comps.len() >= 8 {
+        comps
+            .into_par_iter()
+            .flat_map(|c| reunify_overlapping_same_strand_hits_component(c, encoded_contig, cfg))
+            .collect()
+    } else {
+        comps
+            .into_iter()
+            .flat_map(|c| reunify_overlapping_same_strand_hits_component(c, encoded_contig, cfg))
+            .collect()
+    };
+
+    out.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then_with(|| a.end.cmp(&b.end))
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.period.cmp(&b.period))
+    });
+    out
+}
+
 /// Contig-level Non-Maximum Suppression & `--secondary` resolution.
 /// Partitions into disjoint connected overlap components first, then solves each component
 /// in parallel via `solve_nms_component` (`tail_score` weighted O(m log m) exact 1D WIS DP).
@@ -6037,6 +7187,7 @@ fn nms_contig_hits(
     mut hits: Vec<InternalHit>,
     secondary: f64,
     min_score: i32,
+    boundary_ov_cap: usize,
 ) -> Vec<InternalHit> {
     if hits.is_empty() {
         return hits;
@@ -6066,12 +7217,12 @@ fn nms_contig_hits(
     let mut kept: Vec<InternalHit> = if comps.len() >= 8 {
         comps
             .into_par_iter()
-            .flat_map(|c| solve_nms_component(c, secondary, min_score))
+            .flat_map(|c| solve_nms_component(c, secondary, min_score, boundary_ov_cap))
             .collect()
     } else {
         comps
             .into_iter()
-            .flat_map(|c| solve_nms_component(c, secondary, min_score))
+            .flat_map(|c| solve_nms_component(c, secondary, min_score, boundary_ov_cap))
             .collect()
     };
 
@@ -6344,6 +7495,7 @@ fn stitch_same_strand_hits(
     let m_score = scoring.match_score as usize;
     let x_pen = scoring.mismatch_penalty as usize;
     let mx_sum = m_score + x_pen;
+    let boundary_ov_cap = compute_xdrop_params(1, scoring).1.saturating_mul(2);
 
     struct ActiveChain {
         items: Vec<InternalHit>,
@@ -6397,6 +7549,7 @@ fn stitch_same_strand_hits(
             if pm < 60 || cn < cfg.min_copy || chain.total_score < cfg.min_score {
                 return chain.items;
             }
+            let has_hor = chain.items.iter().any(|h| h.has_higher_order_structure);
             return vec![InternalHit {
                 contig_idx: chain.items[0].contig_idx,
                 start,
@@ -6410,6 +7563,7 @@ fn stitch_same_strand_hits(
                 tail_score: chain.total_score,
                 nt_counts,
                 entropy,
+                has_higher_order_structure: has_hor,
                 motif: anchor_motif_str,
                 sequence: seq_str,
                 cigar: ".".to_string(),
@@ -6459,6 +7613,7 @@ fn stitch_same_strand_hits(
             split_copy1_and_tail_score(final_seq, &combined_ops, anchor_p, scoring);
         let tail_score = tail_score.max(1);
 
+        let has_hor = chain.items.iter().any(|h| h.has_higher_order_structure);
         vec![InternalHit {
             contig_idx: chain.items[0].contig_idx,
             start,
@@ -6472,6 +7627,7 @@ fn stitch_same_strand_hits(
             tail_score,
             nt_counts,
             entropy,
+            has_higher_order_structure: has_hor,
             motif: anchor_motif_str,
             sequence: seq_str,
             cigar,
@@ -6502,7 +7658,17 @@ fn stitch_same_strand_hits(
             let gap_ok = if h.start > ch.end {
                 (h.start - ch.end - 1) <= 2 * max_p
             } else {
-                (ch.end - h.start + 1) <= max_p
+                let ov = ch.end - h.start + 1;
+                let len_ch = ch.end - ch.items[0].start + 1;
+                let len_h = h.end - h.start + 1;
+                is_boundary_overlap_compatible(
+                    ov,
+                    anchor.period,
+                    h.period,
+                    len_ch,
+                    len_h,
+                    boundary_ov_cap,
+                )
             };
             if !gap_ok {
                 continue;
@@ -6594,6 +7760,211 @@ fn stitch_same_strand_hits(
 
     for ch in active {
         finished.extend(materialize(ch));
+    }
+
+    // Post-pass: patch contained higher-scoring same-strand alignments inside wider same-strand
+    // alignments (e.g., high-identity core sub-array covered by a broader array with valid flanks)
+    // using exact O(L) Kadane optimal ops patching, O(1)-gated by `inner > outer` superiority.
+    if finished.len() >= 2 {
+        finished.sort_by(|a, b| {
+            (b.end.saturating_sub(b.start))
+                .cmp(&(a.end.saturating_sub(a.start)))
+                .then_with(|| a.start.cmp(&b.start))
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| a.period.cmp(&b.period))
+                .then_with(|| a.motif.cmp(&b.motif))
+        });
+        let mut consumed = vec![false; finished.len()];
+        let mut a_ops_buf: Vec<u8> = Vec::new();
+        let mut b_ops_buf: Vec<u8> = Vec::new();
+        for outer_idx in 0..finished.len() {
+            if consumed[outer_idx] {
+                continue;
+            }
+            // Pick highest-scoring eligible contained hit before touching CIGAR/DP replay.
+            let mut candidates: Vec<usize> = (0..finished.len())
+                .filter(|&inner_idx| {
+                    if inner_idx == outer_idx || consumed[inner_idx] {
+                        return false;
+                    }
+                    let outer = &finished[outer_idx];
+                    let inner = &finished[inner_idx];
+                    if outer.start > inner.start
+                        || inner.end > outer.end
+                        || (outer.start == inner.start && outer.end == inner.end)
+                    {
+                        return false;
+                    }
+                    let has_flank = inner.start.saturating_sub(outer.start) >= inner.period
+                        || outer.end.saturating_sub(inner.end) >= inner.period;
+                    if !has_flank {
+                        return false;
+                    }
+                    if !(inner.score > outer.score || inner.tail_score > outer.tail_score) {
+                        return false;
+                    }
+                    let max_p = outer.period.max(inner.period);
+                    let max_ed = (m_score * max_p) / mx_sum;
+                    outer.period.abs_diff(inner.period) <= max_ed
+                })
+                .collect();
+            if candidates.is_empty() {
+                continue;
+            }
+            candidates.sort_by(|&ia, &ib| {
+                let ha = &finished[ia];
+                let hb = &finished[ib];
+                hb.score
+                    .cmp(&ha.score)
+                    .then_with(|| hb.tail_score.cmp(&ha.tail_score))
+                    .then_with(|| ha.start.cmp(&hb.start))
+                    .then_with(|| ha.end.cmp(&hb.end))
+            });
+
+            for inner_idx in candidates {
+                if consumed[inner_idx] {
+                    continue;
+                }
+                let outer = &finished[outer_idx];
+                let inner = &finished[inner_idx];
+                if !is_same_strand_compatible_motif(
+                    &outer.motif,
+                    outer.period,
+                    &inner.motif,
+                    inner.period,
+                    m_score,
+                    mx_sum,
+                ) {
+                    continue;
+                }
+                let max_orig_score = outer.score.max(inner.score);
+                let anchor_p = inner.period;
+                let anchor_motif = inner.motif.clone();
+
+                let patched_hit = if cfg.skip_cigar {
+                    let outer_len = outer.end - outer.start + 1;
+                    let left_len = inner.start - outer.start;
+                    let right_len = outer.end - inner.end;
+                    let left_marg = ((outer.score as i64) * (left_len as i64)) / (outer_len as i64);
+                    let right_marg = ((outer.score as i64) * (right_len as i64)) / (outer_len as i64);
+                    let final_score =
+                        inner.score.saturating_add(left_marg.saturating_add(right_marg) as i32);
+                    let total_len = outer_len as f64;
+                    let cn = (((total_len / (anchor_p.max(1) as f64)) * 10.0).round()) / 10.0;
+                    let pm = outer.percent_matches.max(inner.percent_matches);
+                    let pi = inner.percent_indels;
+                    if pm < 60
+                        || cn < cfg.min_copy
+                        || final_score < cfg.min_score
+                        || final_score <= max_orig_score
+                    {
+                        None
+                    } else {
+                        Some(InternalHit {
+                            contig_idx: outer.contig_idx,
+                            start: outer.start,
+                            end: outer.end,
+                            period: anchor_p,
+                            copy_number: cn,
+                            consensus_size: anchor_p,
+                            percent_matches: pm,
+                            percent_indels: pi,
+                            score: final_score,
+                            tail_score: final_score,
+                            nt_counts: outer.nt_counts,
+                            entropy: outer.entropy,
+                            has_higher_order_structure: outer.has_higher_order_structure
+                                || inner.has_higher_order_structure,
+                            motif: anchor_motif,
+                            sequence: outer.sequence.clone(),
+                            cigar: ".".to_string(),
+                        })
+                    }
+                } else {
+                    a_ops_buf.clear();
+                    b_ops_buf.clear();
+                    parse_cigar_ops_skip_prefix(&outer.cigar, 0, &mut a_ops_buf);
+                    parse_cigar_ops_skip_prefix(&inner.cigar, 0, &mut b_ops_buf);
+                    let lead_a = inner.start - outer.start;
+                    let Some((_patched_sc, a_l, b_l, b_r, a_r)) = patch_contained_ops(
+                        &encoded_contig[outer.start..=outer.end],
+                        &a_ops_buf,
+                        &encoded_contig[inner.start..=inner.end],
+                        &b_ops_buf,
+                        lead_a,
+                        scoring,
+                    ) else {
+                        continue;
+                    };
+                    let mut ops = Vec::with_capacity(
+                        a_l + b_r.saturating_sub(b_l) + a_ops_buf.len().saturating_sub(a_r),
+                    );
+                    ops.extend_from_slice(&a_ops_buf[..a_l]);
+                    ops.extend_from_slice(&b_ops_buf[b_l..b_r]);
+                    ops.extend_from_slice(&a_ops_buf[a_r..]);
+                    let mut start = outer.start;
+                    let mut end = outer.end;
+                    let raw_seq = &encoded_contig[start..=end];
+                    let (tl, tr) = trim_negative_flanks_from_ops(raw_seq, &ops, scoring);
+                    if (tl > 0 || tr < raw_seq.len()) && tr > tl && (tr - tl) >= anchor_p {
+                        ops = slice_ops_seq_range(&ops, tl, tr);
+                        start += tl;
+                        end = start + (tr - tl) - 1;
+                    }
+                    let final_seq = &encoded_contig[start..=end];
+                    let (copy1, tail_score) =
+                        split_copy1_and_tail_score(final_seq, &ops, anchor_p, scoring);
+                    let final_score = copy1.saturating_add(tail_score);
+                    let cn = compute_copy_number_from_ops(&ops, anchor_p);
+                    let (pm, pi) = compute_alignment_metrics(&ops, final_seq.len());
+                    if pm < 60
+                        || cn < cfg.min_copy
+                        || final_score < cfg.min_score
+                        || final_score <= max_orig_score
+                        || tail_score < 1
+                    {
+                        None
+                    } else {
+                        let cigar = ops_to_cigar(&ops, anchor_p);
+                        let seq_str = decode_seq_bytes(final_seq);
+                        let (nt_counts, entropy) = compute_nt_composition_and_entropy(final_seq);
+                        Some(InternalHit {
+                            contig_idx: outer.contig_idx,
+                            start,
+                            end,
+                            period: anchor_p,
+                            copy_number: cn,
+                            consensus_size: anchor_p,
+                            percent_matches: pm,
+                            percent_indels: pi,
+                            score: final_score,
+                            tail_score: tail_score.max(1),
+                            nt_counts,
+                            entropy,
+                            has_higher_order_structure: outer.has_higher_order_structure
+                                || inner.has_higher_order_structure,
+                            motif: anchor_motif,
+                            sequence: seq_str,
+                            cigar,
+                        })
+                    }
+                };
+
+                if let Some(patched) = patched_hit {
+                    finished[outer_idx] = patched;
+                    consumed[inner_idx] = true;
+                    break;
+                }
+            }
+        }
+        if consumed.iter().any(|&c| c) {
+            let mut keep_idx = 0usize;
+            finished.retain(|_| {
+                let k = !consumed[keep_idx];
+                keep_idx += 1;
+                k
+            });
+        }
     }
 
     finished.sort_by(|a, b| {
@@ -6895,12 +8266,16 @@ pub fn scan_sequences_rs_checked(
         hits_by_contig[h.contig_idx].push(h);
     }
 
+    let boundary_ov_cap = compute_xdrop_params(1, &cfg.scoring).1.saturating_mul(2);
     let nms_by_contig: Vec<Vec<InternalHit>> = pool.install(|| {
         hits_by_contig
             .into_par_iter()
             .enumerate()
             .map(|(cidx, chits)| {
-                let kept = nms_contig_hits(chits, cfg.secondary, cfg.min_score);
+                let reunified =
+                    reunify_overlapping_same_strand_hits(chits, &encoded_contigs[cidx], cfg);
+                let kept =
+                    nms_contig_hits(reunified, cfg.secondary, cfg.min_score, boundary_ov_cap);
                 stitch_same_strand_hits(kept, &encoded_contigs[cidx], cfg)
             })
             .collect()
@@ -7379,15 +8754,17 @@ mod tests {
                 xd3
             );
             assert!(
-                stag1.abs_diff(stag2) <= 2 && stag1.abs_diff(stag3) <= 2,
+                stag1 == stag2 && stag1 == stag3,
                 "m={}: stag1={}, stag2={}, stag3={}",
                 m,
                 stag1,
                 stag2,
                 stag3
             );
-            assert!((400..=3000).contains(&stag1));
+            assert!((400..=8_000).contains(&stag1));
         }
+        let (_, stag_p5) = compute_xdrop_params(5, &base);
+        assert!(stag_p5 >= 4_000, "expected m=5 T_diff >= 4000, got {stag_p5}");
 
         // Cheap gap_extend caps null drop rate rather than over-penalizing via 0.75*mm - 0.25*ms.
         let cheap_gap = ScoringParams {
@@ -7525,6 +8902,7 @@ mod tests {
             tail_score,
             nt_counts,
             entropy,
+            has_higher_order_structure: true,
             motif: motif.to_string(),
             sequence: seq.to_string(),
             cigar: cigar.to_string(),
@@ -7533,11 +8911,12 @@ mod tests {
 
     #[test]
     fn test_nms_period_overlap_keeps_independent_and_drops_nested() {
+        let ov_cap = compute_xdrop_params(1, &ScoringParams::scan_default()).1 * 2;
         // Two independent TRs overlapping by 28 bp (>20 bp old magic threshold, <= max(p1=30, p2=20)=30),
         // both with large non-overlapping margins (>= min_score=50): BOTH must survive at secondary=1.0.
         let h1 = mk_dummy_hit(0, 199, 30, 400, 340, &"A".repeat(30), &"A".repeat(200), "200=");
         let h2 = mk_dummy_hit(172, 371, 20, 400, 360, &"C".repeat(20), &"C".repeat(200), "200=");
-        let kept_a = nms_contig_hits(vec![h1.clone(), h2.clone()], 1.0, 50);
+        let kept_a = nms_contig_hits(vec![h1.clone(), h2.clone()], 1.0, 50, ov_cap);
         assert_eq!(
             kept_a.len(),
             2,
@@ -7550,17 +8929,105 @@ mod tests {
         // it must NOT be co-kept as an independent primary.
         let h3_weak_margin =
             mk_dummy_hit(172, 209, 20, 100, 80, &"C".repeat(20), &"C".repeat(38), "38=");
-        let kept_weak = nms_contig_hits(vec![h1.clone(), h3_weak_margin], 1.0, 50);
+        let kept_weak = nms_contig_hits(vec![h1.clone(), h3_weak_margin], 1.0, 50, ov_cap);
         assert_eq!(kept_weak.len(), 1);
 
         // Case B: ov = 60 > max(30, 20) at secondary=1.0 -> drop weaker, keep 1 primary.
         let h4_large_ov =
             mk_dummy_hit(140, 339, 20, 350, 310, &"C".repeat(20), &"C".repeat(200), "200=");
-        let kept_b1 = nms_contig_hits(vec![h1.clone(), h4_large_ov.clone()], 1.0, 50);
+        let kept_b1 = nms_contig_hits(vec![h1.clone(), h4_large_ov.clone()], 1.0, 50, ov_cap);
         assert_eq!(kept_b1.len(), 1);
         // At secondary=0.5, ov > max(30, 20) hands off cleanly to secondary emitter -> 2 hits.
-        let kept_b2 = nms_contig_hits(vec![h1, h4_large_ov], 0.5, 50);
+        let kept_b2 = nms_contig_hits(vec![h1, h4_large_ov], 0.5, 50, ov_cap);
         assert_eq!(kept_b2.len(), 2);
+
+        // Case C: two long adjacent arrays (len=5000, p=341 and p=340) with two-sided
+        // boundary overshoot ov=541 (max_p < 541 <= 341+340, 541*4 <= 5000): BOTH must survive.
+        let long1 = mk_dummy_hit(
+            0,
+            4999,
+            341,
+            8000,
+            7400,
+            &"A".repeat(341),
+            &"A".repeat(5000),
+            "5000=",
+        );
+        let long2 = mk_dummy_hit(
+            4459,
+            9458,
+            340,
+            7900,
+            7300,
+            &"C".repeat(340),
+            &"C".repeat(5000),
+            "5000=",
+        );
+        let kept_c = nms_contig_hits(vec![long1, long2], 1.0, 50, ov_cap);
+        assert_eq!(
+            kept_c.len(),
+            2,
+            "Case C two-sided boundary overshoot ov=541 on 5kb calls should keep both at secondary=1.0, got {:?}",
+            kept_c.iter().map(|h| (h.start, h.end, h.period)).collect::<Vec<_>>()
+        );
+
+        // Case D: short competing arrays (len=1000, p=341 and p=340) with ov=541 (541*4 > 1000):
+        // must keep only 1 hit at secondary=1.0.
+        let short1 = mk_dummy_hit(
+            0,
+            999,
+            341,
+            1600,
+            1000,
+            &"A".repeat(341),
+            &"A".repeat(1000),
+            "1000=",
+        );
+        let short2 = mk_dummy_hit(
+            459,
+            1458,
+            340,
+            1500,
+            900,
+            &"C".repeat(340),
+            &"C".repeat(1000),
+            "1000=",
+        );
+        let kept_d = nms_contig_hits(vec![short1, short2], 1.0, 50, ov_cap);
+        assert_eq!(
+            kept_d.len(),
+            1,
+            "Case D competing 1kb calls with ov=541 (54.1%) must keep only 1 at secondary=1.0"
+        );
+
+        // Case E: two large adjacent arrays (len=100_000, p=341 and p=342) overlapping by
+        // 5,200 bp (5.2% <= 10%, <= boundary_ov_cap) across a transition tail: BOTH must survive.
+        let big1 = mk_dummy_hit(
+            0,
+            99_999,
+            341,
+            150_000,
+            149_000,
+            &"A".repeat(341),
+            &"A".repeat(100_000),
+            "100000=",
+        );
+        let big2 = mk_dummy_hit(
+            94_800,
+            194_799,
+            342,
+            148_000,
+            147_000,
+            &"C".repeat(342),
+            &"C".repeat(100_000),
+            "100000=",
+        );
+        let kept_e = nms_contig_hits(vec![big1, big2], 1.0, 50, ov_cap);
+        assert_eq!(
+            kept_e.len(),
+            2,
+            "Case E transition-tail overlap ov=5200 (5.2%<=10%, <=ov_cap) on 100kb calls should keep both at secondary=1.0"
+        );
     }
 
     #[test]
@@ -7717,6 +9184,466 @@ mod tests {
             c_left,
             c_mid,
             hits.iter().map(|h| (h.start, h.end, h.period)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_uncovered_gaps_and_phase3_consistency_guard() {
+        // 1. Scale-invariant gap extraction inside partially covered clusters.
+        assert_eq!(
+            uncovered_gaps_in_span(0, 30_000, vec![(0, 23_999)], 2_000),
+            vec![(24_000, 30_000)]
+        );
+        assert!(uncovered_gaps_in_span(0, 30_000, vec![(0, 29_500)], 2_000).is_empty());
+        assert_eq!(
+            uncovered_gaps_in_span(1_000, 20_000, vec![(5_000, 14_999)], 2_000),
+            vec![(1_000, 5_000), (15_000, 20_000)]
+        );
+
+        // 2. General Phase 2 -> Phase 3 band-approximation consistency guard:
+        // Build a synthetic 340bp dimer (M1 + M2, ~30% diverged monomers) preceded by
+        // a 120bp out-of-phase M2 prefix so left-to-right banded Phase 3 initially
+        // mis-locks onto M2 before encountering the +170bp phase shift into the 20kb array.
+        let m1 = random_dna_str(170, 9901);
+        let m2 = mutate_str(&m1, 0.30, 9902);
+        let dimer = format!("{m1}{m2}");
+        let mut seq = String::with_capacity(20_600);
+        seq.push_str(&m2[..120]);
+        let arr_start = seq.len() + 1;
+        for _ in 0..60 {
+            seq.push_str(&dimer);
+        }
+        let arr_end = seq.len();
+
+        let cfg = default_cfg();
+        let (hits, _) = scan_sequences_rs(&[("phase3_guard".into(), seq)], &cfg);
+        let c340 = hits
+            .iter()
+            .filter(|h| h.period.abs_diff(340) <= 5)
+            .map(|h| {
+                let s = h.start.max(arr_start);
+                let e = h.end.min(arr_end);
+                if e >= s { e - s + 1 } else { 0 }
+            })
+            .sum::<usize>() as f64
+            / ((arr_end - arr_start + 1) as f64);
+        assert!(
+            c340 >= 0.90,
+            "expected p=340 coverage >= 0.90 despite out-of-phase prefix, got {:.3}, hits={:?}",
+            c340,
+            hits.iter().map(|h| (h.start, h.end, h.period, h.percent_matches, h.score)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_near_breakeven_divergent_short_tr_not_fragmented() {
+        // 12 kb synthetic AATGG array alternating 1 kb segments at ~16% mutation (net +drift)
+        // and ~23% mutation (slightly below break-even q* = 77.78%, stagnant run ~1 kb,
+        // drawdown << x_drop = 238), flanked by 1 kb random DNA on both sides.
+        let left_flank = random_dna_str(1_000, 8101);
+        let right_flank = random_dna_str(1_000, 8102);
+        let unit_1kb = "AATGG".repeat(200);
+        let mut arr = String::with_capacity(12_000);
+        for blk in 0..12u64 {
+            let mut_rate = if blk % 2 == 0 { 0.16 } else { 0.23 };
+            arr.push_str(&mutate_str(&unit_1kb, mut_rate, 8200 + blk));
+        }
+        let arr_start = left_flank.len() + 1;
+        let arr_end = left_flank.len() + arr.len();
+        let seq = format!("{left_flank}{arr}{right_flank}");
+
+        let cfg = default_cfg();
+        let (hits, _) = scan_sequences_rs(&[("near_breakeven_aatgg".into(), seq)], &cfg);
+        let p5_hits: Vec<&ScanHit> = hits.iter().filter(|h| h.period == 5).collect();
+        let p5_cov: usize = p5_hits
+            .iter()
+            .map(|h| {
+                let s = h.start.max(arr_start);
+                let e = h.end.min(arr_end);
+                if e >= s { e - s + 1 } else { 0 }
+            })
+            .sum();
+        let max_p5_span = p5_hits
+            .iter()
+            .map(|h| {
+                let s = h.start.max(arr_start);
+                let e = h.end.min(arr_end);
+                if e >= s { e - s + 1 } else { 0 }
+            })
+            .max()
+            .unwrap_or(0);
+        let arr_len = arr_end - arr_start + 1;
+        assert!(
+            (p5_cov as f64) >= 0.95 * (arr_len as f64),
+            "expected p=5 coverage >= 0.95, got {:.3}, hits={:?}",
+            (p5_cov as f64) / (arr_len as f64),
+            hits.iter().map(|h| (h.start, h.end, h.period, h.percent_matches)).collect::<Vec<_>>()
+        );
+        assert!(
+            (max_p5_span as f64) >= 0.90 * (arr_len as f64),
+            "expected p=5 array not fragmented (longest call >= 0.90), got {:.3}, p5_hits={:?}",
+            (max_p5_span as f64) / (arr_len as f64),
+            p5_hits.iter().map(|h| (h.start, h.end, h.score)).collect::<Vec<_>>()
+        );
+        assert!(
+            cov(&hits, 1, 800) < 0.05 && cov(&hits, arr_end + 200, arr_end + 1000) < 0.05,
+            "random flanks should remain unannotated"
+        );
+    }
+
+    #[test]
+    fn test_reunify_overlapping_same_strand_hits_optimal_splice_and_strand_safety() {
+        let cfg = default_cfg();
+        let unit100 = random_dna_str(100, 5150);
+        let rc_unit100 = reverse_complement(&unit100);
+        let contig = unit100.repeat(25);
+        let enc = encode_seq_bytes(contig.as_bytes());
+
+        // Case 1: Same-strand hits with 33.3% overlap (exceeding WIS 10% cap).
+        // Hit A [0..=1499] has 1200= + 200X + 100= (score 1200);
+        // Hit B [1000..=2499] has 100X + 1400= (score 2100).
+        // Naive splice at A.end (k=500) scores 3200; optimal splice cuts inside [1100..=1200],
+        // scoring 5000 > max(1200, 2100) and recovering the full [0..=2499] array.
+        let m100 = booth_canonicalize(&unit100);
+        let h_a = mk_dummy_hit(
+            0,
+            1499,
+            100,
+            1200,
+            1000,
+            &m100,
+            &contig[0..1500],
+            "1200=200X100=",
+        );
+        let h_b = mk_dummy_hit(
+            1000,
+            2499,
+            100,
+            2100,
+            1900,
+            &m100,
+            &contig[1000..2500],
+            "100X1400=",
+        );
+        let r1 = reunify_overlapping_same_strand_hits(vec![h_a.clone(), h_b], &enc, &cfg);
+        assert_eq!(
+            r1.len(),
+            1,
+            "Case 1 should reunify overlapping same-strand hits into 1, got {:?}",
+            r1.iter().map(|h| (h.start, h.end, h.score)).collect::<Vec<_>>()
+        );
+        assert_eq!((r1[0].start, r1[0].end, r1[0].score), (0, 2499, 5000));
+        assert_eq!(r1[0].sequence.len(), 2500);
+
+        // Case 2: Overlapping opposite-strand hits (RC motifs) must NOT reunify.
+        let m_rc = booth_canonicalize(&rc_unit100);
+        let h_rc = mk_dummy_hit(
+            1000,
+            2499,
+            100,
+            2100,
+            1900,
+            &m_rc,
+            &contig[1000..2500],
+            "1500=",
+        );
+        let r2 = reunify_overlapping_same_strand_hits(vec![h_a, h_rc], &enc, &cfg);
+        assert_eq!(
+            r2.len(),
+            2,
+            "Case 2 opposite-strand overlapping hits must remain separate"
+        );
+
+        // Case 3: Overlapping monomer pair (340/343) and dimer pair (684/680) across the same
+        // region must reunify within each harmonic chain without cross-merging (2 chains out).
+        let base170 = random_dna_str(170, 6262);
+        let m340_s = format!("{}{}", base170, mutate_str(&base170, 0.04, 6263));
+        let m343_s = format!("{}{}", m340_s, "ATG");
+        let m684_s = format!("{}{}{}", m340_s, mutate_str(&m340_s, 0.03, 6264), "CCAA");
+        let m680_s = m684_s[..680].to_string();
+        let d1 = mk_dummy_hit(
+            0,
+            1499,
+            340,
+            2500,
+            1820,
+            &booth_canonicalize(&m340_s),
+            &contig[0..1500],
+            "1500=",
+        );
+        let d2 = mk_dummy_hit(
+            1000,
+            2499,
+            343,
+            2400,
+            1714,
+            &booth_canonicalize(&m343_s),
+            &contig[1000..2500],
+            "1500=",
+        );
+        let dim1 = mk_dummy_hit(
+            0,
+            1499,
+            684,
+            2450,
+            1082,
+            &booth_canonicalize(&m684_s),
+            &contig[0..1500],
+            "1500=",
+        );
+        let dim2 = mk_dummy_hit(
+            1000,
+            2499,
+            680,
+            2350,
+            990,
+            &booth_canonicalize(&m680_s),
+            &contig[1000..2500],
+            "1500=",
+        );
+        let mut r3 = reunify_overlapping_same_strand_hits(vec![d1, d2, dim1, dim2], &enc, &cfg);
+        r3.sort_by_key(|h| h.period);
+        assert_eq!(
+            r3.len(),
+            2,
+            "Case 3 should form 1 monomer chain (p~340) + 1 dimer chain (p~684), got {:?}",
+            r3.iter().map(|h| (h.start, h.end, h.period, h.score)).collect::<Vec<_>>()
+        );
+        assert_eq!((r3[0].start, r3[0].end, r3[0].period), (0, 2499, 340));
+        assert_eq!((r3[1].start, r3[1].end, r3[1].period), (0, 2499, 684));
+
+        // Case 4: Noisy overhang whose optimal splice cannot exceed max(A.score, B.score)
+        // must NOT merge.
+        let clean_a = mk_dummy_hit(0, 1499, 100, 3000, 2800, &m100, &contig[0..1500], "1500=");
+        let noisy_b = mk_dummy_hit(
+            1000,
+            1699,
+            100,
+            500,
+            300,
+            &m100,
+            &contig[1000..1700],
+            "500=100X100=",
+        );
+        let r4 = reunify_overlapping_same_strand_hits(vec![clean_a, noisy_b], &enc, &cfg);
+        assert_eq!(
+            r4.len(),
+            2,
+            "Case 4 noisy overhang without net splice score gain must not merge"
+        );
+    }
+
+    #[test]
+    fn test_reunify_contained_patch_and_harmonic_upper_bound_pruning() {
+        let cfg = default_cfg();
+        let unit100 = random_dna_str(100, 7171);
+        let rc_unit100 = reverse_complement(&unit100);
+        let contig = unit100.repeat(25);
+        let enc = encode_seq_bytes(contig.as_bytes());
+        let m100 = booth_canonicalize(&unit100);
+        let m_rc = booth_canonicalize(&rc_unit100);
+
+        // 1. Contained higher-scoring same-strand patch (chr20 W/K pattern):
+        // Outer W [0..=2499] has degraded internal segment [100..=399] (300X, total score 2300)
+        // plus positive right flank [1500..=2499]. Inner K [100..=1499] has 1400= (score 2800 > 2300).
+        // Optimal patch replaces only the degraded segment, keeping both flanks -> score 5000.
+        let mut outer = mk_dummy_hit(
+            0,
+            2499,
+            100,
+            2300,
+            2100,
+            &m100,
+            &contig[0..2500],
+            "100=300X2100=",
+        );
+        outer.percent_matches = 88;
+        let mut inner = mk_dummy_hit(100, 1499, 100, 2800, 2600, &m100, &contig[100..1500], "1400=");
+        inner.percent_matches = 100;
+        let r_patch = reunify_overlapping_same_strand_hits(vec![outer.clone(), inner.clone()], &enc, &cfg);
+        assert_eq!(
+            r_patch.len(),
+            1,
+            "contained higher-scoring same-strand hit should patch outer into 1 hit, got {:?}",
+            r_patch.iter().map(|h| (h.start, h.end, h.score)).collect::<Vec<_>>()
+        );
+        assert_eq!((r_patch[0].start, r_patch[0].end, r_patch[0].score), (0, 2499, 5000));
+
+        // 2. Contained opposite-strand hit must NOT be patched into outer.
+        let inner_rc = mk_dummy_hit(100, 1499, 100, 2800, 2600, &m_rc, &contig[100..1500], "1400=");
+        let r_rc = reunify_overlapping_same_strand_hits(vec![outer, inner_rc], &enc, &cfg);
+        assert_eq!(r_rc.len(), 2, "opposite-strand contained hit must remain separate");
+
+        // 3. Outer flanks consisting purely of negative-scoring noise must be trimmed back off;
+        // once trimmed to inner's exact bounds with no net gain, unimproved merge is rejected.
+        let noisy_outer = mk_dummy_hit(
+            0,
+            1799,
+            100,
+            1500,
+            1300,
+            &m100,
+            &contig[0..1800],
+            "50X50=1300=100=150X150=",
+        );
+        let r_trim = reunify_overlapping_same_strand_hits(vec![noisy_outer, inner], &enc, &cfg);
+        assert!(
+            r_trim.iter().all(|h| h.end <= 1499 || h.score < 2800),
+            "negative right flank [1500..=1799] must never survive into a winning merged hit: {:?}",
+            r_trim.iter().map(|h| (h.start, h.end, h.score)).collect::<Vec<_>>()
+        );
+
+        // 4. Admissible super-harmonic upper bound + paired McNemar higher-order structure test.
+        let mut h_pure = mk_dummy_hit(0, 199, 10, 400, 380, &"A".repeat(10), &"A".repeat(200), "200=");
+        h_pure.percent_matches = 100;
+        assert!(
+            is_super_harmonic_dominated(20, &h_pure, 2),
+            "pure 10bp array (L=200, tail=380): upper bound for p=20 is 2*(200-20)=360 <= 380 -> prune"
+        );
+
+        let mut h_chr18_mono = mk_dummy_hit(
+            0,
+            49_999,
+            171,
+            34_000,
+            33_000,
+            &"A".repeat(171),
+            &"A".repeat(50_000),
+            "50000=",
+        );
+        h_chr18_mono.percent_matches = 86;
+        assert!(
+            !is_super_harmonic_dominated(676, &h_chr18_mono, 2),
+            "diverged 171bp monomer (L=50k, tail=33k): upper bound for p=676 is 98,648 > 33,000 -> do NOT prune HOR"
+        );
+        assert!(is_folded_period_already_covered(
+            684,
+            171,
+            0,
+            50_000,
+            &[h_chr18_mono.clone()],
+            &[],
+            1.0,
+        ));
+        assert!(!is_folded_period_already_covered(
+            676,
+            676,
+            0,
+            50_000,
+            &[h_chr18_mono],
+            &[],
+            1.0,
+        ));
+
+        // 4a. Uniformly mutated 150 bp monomer array (L = 30 kb, ~8% uniform SNPs):
+        // no higher-order periodicity -> `detect_higher_order_structure` == false, so 2x is pruned O(1).
+        let mono150 = random_dna_str(150, 9001);
+        let mut arr_uni = String::with_capacity(30_000);
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let bases = [b'A', b'C', b'G', b'T'];
+        for i in 0..30_000usize {
+            let b = mono150.as_bytes()[i % 150];
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if x % 100 < 8 {
+                let mut nb = bases[(x as usize) % 4];
+                if nb == b {
+                    nb = bases[((x as usize) + 1) % 4];
+                }
+                arr_uni.push(nb as char);
+            } else {
+                arr_uni.push(b as char);
+            }
+        }
+        let enc_uni = encode_seq_bytes(arr_uni.as_bytes());
+        let ops_uni = vec![b'='; 30_000];
+        let has_hor_uni = detect_higher_order_structure(&enc_uni, &ops_uni, 150);
+        assert!(
+            !has_hor_uni,
+            "uniformly mutated monomer array must report has_higher_order_structure = false"
+        );
+        let mut h_uni = mk_dummy_hit(0, 29_999, 150, 48_000, 47_700, &mono150, &arr_uni, "30000=");
+        h_uni.has_higher_order_structure = has_hor_uni;
+        assert!(
+            is_super_harmonic_dominated(300, &h_uni, 2),
+            "uniform array without HOR must O(1)-prune p=300 before Phase 0"
+        );
+
+        let mutate = |src: &str, seed_init: u64, pct: u64| -> String {
+            let mut s: u64 = seed_init;
+            src.bytes()
+                .map(|b| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    if s % 100 < pct {
+                        let mut nb = bases[(s as usize) % 4];
+                        if nb == b {
+                            nb = bases[((s as usize) + 1) % 4];
+                        }
+                        nb as char
+                    } else {
+                        b as char
+                    }
+                })
+                .collect()
+        };
+
+        // 4b. 4-monomer diverged HOR (680 bp = A+B+C+D with ~15% inter-monomer divergence + 2% noise, L = 30 kb):
+        // aligned at monomer m=170 -> `detect_higher_order_structure` == true, so HOR p=680 is NOT pruned.
+        let mono_a = random_dna_str(170, 4242);
+        let hor_unit = format!(
+            "{}{}{}{}",
+            mono_a,
+            mutate(&mono_a, 11111, 15),
+            mutate(&mono_a, 22222, 15),
+            mutate(&mono_a, 33333, 15),
+        );
+        let arr_hor = hor_unit.repeat(45)[..30_000].to_string();
+        let arr_hor_noisy = mutate(&arr_hor, 55555, 2);
+        let enc_hor = encode_seq_bytes(arr_hor_noisy.as_bytes());
+        let ops_hor = vec![b'='; 30_000];
+        let has_hor_4mer = detect_higher_order_structure(&enc_hor, &ops_hor, 170);
+        assert!(
+            has_hor_4mer,
+            "4-monomer diverged HOR aligned at m=170 must report has_higher_order_structure = true"
+        );
+        let mut h_hor_mono = mk_dummy_hit(0, 29_999, 170, 35_000, 34_660, &mono_a, &arr_hor_noisy, "30000=");
+        h_hor_mono.has_higher_order_structure = has_hor_4mer;
+        assert!(
+            !is_super_harmonic_dominated(680, &h_hor_mono, 2),
+            "true 4-monomer diverged HOR MUST NOT be pruned before Phase 0"
+        );
+
+        // 4c. 8-monomer HOR aligned at dimer m=340 (chr18 pattern: lag 4 repeats while lag 1..3 diverge).
+        let base_dimer = random_dna_str(340, 8181);
+        let hor8 = format!(
+            "{}{}{}{}",
+            base_dimer,
+            mutate(&base_dimer, 1001, 12),
+            mutate(&base_dimer, 2002, 12),
+            mutate(&base_dimer, 3003, 12),
+        );
+        let arr_hor8 = mutate(&hor8.repeat(25)[..30_600], 4004, 2);
+        let enc_hor8 = encode_seq_bytes(arr_hor8.as_bytes());
+        let ops_hor8 = vec![b'='; 30_600];
+        assert!(
+            detect_higher_order_structure(&enc_hor8, &ops_hor8, 340),
+            "8-monomer HOR aligned at dimer m=340 must detect lag-4 higher-order periodicity"
+        );
+
+        // 4d. Non-stationary array: first 80% uniform 150 bp monomer, last 20% localized 2-mer HOR -> rescued by per-block test.
+        let nonstat_a = random_dna_str(150, 7777);
+        let nonstat_b = mutate(&nonstat_a, 8888, 18);
+        let tail_hor2 = format!("{}{}", nonstat_a, nonstat_b);
+        let mut nonstat_seq = mutate(&nonstat_a.repeat(160), 1212, 8); // 24,000 bp uniform
+        nonstat_seq.push_str(&mutate(&tail_hor2.repeat(20), 3434, 2)); // +6,000 bp localized 2-mer HOR
+        let enc_nonstat = encode_seq_bytes(nonstat_seq.as_bytes());
+        let ops_nonstat = vec![b'='; nonstat_seq.len()];
+        assert!(
+            detect_higher_order_structure(&enc_nonstat, &ops_nonstat, 150),
+            "localized 2-mer HOR in final 20% must be rescued by per-block McNemar z > 4.0"
         );
     }
 }

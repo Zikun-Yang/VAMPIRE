@@ -6,6 +6,116 @@ use crate::seq::is_periodic_seq;
 pub(crate) const NEG_INF: i32 = -1_000_000_000;
 const BAND_WARMUP_ROWS: usize = 24;
 const MAX_UNBANDED_LOCK_ROWS: usize = 160;
+pub const ROW_UNBANDED_FLAG: u16 = 0x8000;
+pub const ROW_CENTER_MASK: u16 = 0x7FFF;
+
+/// Pure-integer scoring-scale-invariant `(lock_gain, unlock_drop)` thresholds
+/// for reversible dynamic band locking (`Unlocked <-> Locked`).
+#[inline]
+pub fn band_lock_thresholds(params: &ScoringParams) -> (i32, i32) {
+    let ms = params.match_score.max(1);
+    let mm = params.mismatch_penalty.max(1);
+    let ge = params.gap_extend_penalty.max(1);
+    let lock_gain = 10 * ms;
+    let d_null_x4 = (3 * mm - ms).min(4 * ge).max(2 * ms);
+    let unlock_drop = (5 * d_null_x4).max(lock_gain);
+    (lock_gain, unlock_drop)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BandLockState {
+    band_enabled: bool,
+    locked: bool,
+    cur_s: i32,
+    min_s: i32,
+    band_peak_s: i32,
+    unlocked_rows: usize,
+    lock_gain: i32,
+    unlock_drop: i32,
+}
+
+impl BandLockState {
+    #[inline]
+    fn new(m: usize, band_half_width: Option<usize>, params: &ScoringParams) -> Self {
+        let band_enabled = band_half_width.is_some_and(|w| w > 0 && 2 * w + 1 < m);
+        let (lock_gain, unlock_drop) = band_lock_thresholds(params);
+        Self {
+            band_enabled,
+            locked: !band_enabled,
+            cur_s: 0,
+            min_s: 0,
+            band_peak_s: 0,
+            unlocked_rows: 0,
+            lock_gain,
+            unlock_drop,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn from_resume(
+        m: usize,
+        band_half_width: Option<usize>,
+        params: &ScoringParams,
+        locked: bool,
+        cur_s: i32,
+        min_s: i32,
+        band_peak_s: i32,
+        unlocked_rows: usize,
+    ) -> Self {
+        let band_enabled = band_half_width.is_some_and(|w| w > 0 && 2 * w + 1 < m);
+        let (lock_gain, unlock_drop) = band_lock_thresholds(params);
+        Self {
+            band_enabled,
+            locked: if band_enabled { locked } else { true },
+            cur_s,
+            min_s,
+            band_peak_s,
+            unlocked_rows,
+            lock_gain,
+            unlock_drop,
+        }
+    }
+
+    #[inline]
+    fn before_row(&mut self, band_half_width: Option<usize>) -> Option<usize> {
+        if !self.locked
+            && self.band_enabled
+            && self.unlocked_rows >= BAND_WARMUP_ROWS
+            && (self.cur_s.saturating_sub(self.min_s) >= self.lock_gain
+                || self.unlocked_rows >= MAX_UNBANDED_LOCK_ROWS)
+        {
+            self.locked = true;
+            self.band_peak_s = self.cur_s;
+        }
+        if self.band_enabled && self.locked {
+            band_half_width
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn after_row(&mut self, rs: i32) {
+        self.cur_s = rs;
+        if self.locked {
+            if rs > self.band_peak_s {
+                self.band_peak_s = rs;
+            } else if self.band_enabled
+                && ((self.band_peak_s as i64) - (rs as i64)) >= (self.unlock_drop as i64)
+            {
+                self.locked = false;
+                self.min_s = rs;
+                self.unlocked_rows = 0;
+            }
+        } else {
+            self.unlocked_rows += 1;
+            if rs < self.min_s {
+                self.min_s = rs;
+            }
+        }
+    }
+}
 
 /// Explicit scoring parameters passed directly into DP kernels (no hidden global state).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -345,19 +455,12 @@ pub fn cyclic_dp_forward_2row(
     // prefix minimum (or MAX_UNBANDED_LOCK_ROWS is reached), so a random/divergent
     // prefix cannot prematurely lock the narrow band onto a false phase.
     let mut best_s = 0i32;
-    let mut min_s = 0i32;
-    let mut locked = band_half_width.is_none();
+    let mut band_state = BandLockState::new(m, band_half_width, params);
     let mut best_j = 0usize;
     let mut best_st = 0u8;
 
     for i in 0..n {
-        if !locked
-            && i >= BAND_WARMUP_ROWS
-            && (best_s - min_s >= 20 || i >= MAX_UNBANDED_LOCK_ROWS)
-        {
-            locked = true;
-        }
-        let bw = if locked { band_half_width } else { None };
+        let bw = band_state.before_row(band_half_width);
         let center = (best_j + 1) % m;
         let (rs, rj, rst) = step_dp_row(
             seq[i],
@@ -375,9 +478,7 @@ pub fn cyclic_dp_forward_2row(
             bw,
         );
         best_s = rs;
-        if rs < min_s {
-            min_s = rs;
-        }
+        band_state.after_row(rs);
         best_j = rj;
         best_st = rst;
         std::mem::swap(&mut prev_m, &mut curr_m);
@@ -424,9 +525,7 @@ pub fn extend_border_xdrop(
     let mut curr_d = vec![NEG_INF; m];
 
     let mut row_best_j = 0usize;
-    let mut cur_s = 0i32;
-    let mut min_s = 0i32;
-    let mut locked = band_half_width.is_none();
+    let mut band_state = BandLockState::new(m, band_half_width, params);
     let mut anchor_score = 0i32;
     let mut peak_score = NEG_INF;
     let mut peak_pos = anchor_end;
@@ -441,13 +540,7 @@ pub fn extend_border_xdrop(
             run_len = 1;
         }
         let (go_i, ge_i) = scaled_gap_at(run_len, params);
-        if !locked
-            && i >= BAND_WARMUP_ROWS
-            && (cur_s - min_s >= 20 || i >= MAX_UNBANDED_LOCK_ROWS)
-        {
-            locked = true;
-        }
-        let bw = if locked { band_half_width } else { None };
+        let bw = band_state.before_row(band_half_width);
         let center = (row_best_j + 1) % m;
         let (rs, rj, _) = step_dp_row(
             si,
@@ -464,10 +557,7 @@ pub fn extend_border_xdrop(
             center,
             bw,
         );
-        cur_s = rs;
-        if rs < min_s {
-            min_s = rs;
-        }
+        band_state.after_row(rs);
         row_best_j = rj;
         let pos_1based = i + 1;
 
@@ -543,9 +633,7 @@ pub fn extend_border_xdrop_rev(
     let mut curr_d = vec![NEG_INF; m];
 
     let mut row_best_j = 0usize;
-    let mut cur_s = 0i32;
-    let mut min_s = 0i32;
-    let mut locked = band_half_width.is_none();
+    let mut band_state = BandLockState::new(m, band_half_width, params);
     let mut anchor_score = 0i32;
     let mut peak_score = NEG_INF;
     let mut peak_pos = anchor_end;
@@ -562,13 +650,7 @@ pub fn extend_border_xdrop_rev(
         }
         prev_b = si;
         let (go_i, ge_i) = scaled_gap_at(run_len, params);
-        if !locked
-            && i >= BAND_WARMUP_ROWS
-            && (cur_s - min_s >= 20 || i >= MAX_UNBANDED_LOCK_ROWS)
-        {
-            locked = true;
-        }
-        let bw = if locked { band_half_width } else { None };
+        let bw = band_state.before_row(band_half_width);
         let center = (row_best_j + 1) % m;
         let (rs, rj, _) = step_dp_row(
             si,
@@ -585,10 +667,7 @@ pub fn extend_border_xdrop_rev(
             center,
             bw,
         );
-        cur_s = rs;
-        if rs < min_s {
-            min_s = rs;
-        }
+        band_state.after_row(rs);
         row_best_j = rj;
         let pos_1based = i + 1;
 
@@ -645,16 +724,18 @@ pub fn extend_border_xdrop_resume(
     mut prev_m: Vec<i32>,
     mut prev_i: Vec<i32>,
     mut prev_d: Vec<i32>,
-    mut cur_s: i32,
-    mut min_s: i32,
+    cur_s: i32,
+    min_s: i32,
     mut row_best_j: usize,
-    mut locked: bool,
+    locked: bool,
     mut anchor_score: i32,
     mut peak_score: i32,
     mut peak_pos: usize,
     mut min_after: i32,
     mut run_len: i32,
     mut prev_b: i8,
+    band_peak_s: i32,
+    unlocked_rows: usize,
 ) -> ExtendResult {
     let n = slice.len();
     let m = motif.len();
@@ -671,6 +752,16 @@ pub fn extend_border_xdrop_resume(
     let mut curr_m = vec![NEG_INF; m];
     let mut curr_i = vec![NEG_INF; m];
     let mut curr_d = vec![NEG_INF; m];
+    let mut band_state = BandLockState::from_resume(
+        m,
+        band_half_width,
+        params,
+        locked,
+        cur_s,
+        min_s,
+        band_peak_s,
+        unlocked_rows,
+    );
 
     for i in start_row..n {
         let si = if reverse_seq { slice[n - 1 - i] } else { slice[i] };
@@ -681,13 +772,7 @@ pub fn extend_border_xdrop_resume(
         }
         prev_b = si;
         let (go_i, ge_i) = scaled_gap_at(run_len, params);
-        if !locked
-            && i >= BAND_WARMUP_ROWS
-            && (cur_s - min_s >= 20 || i >= MAX_UNBANDED_LOCK_ROWS)
-        {
-            locked = true;
-        }
-        let bw = if locked { band_half_width } else { None };
+        let bw = band_state.before_row(band_half_width);
         let center = (row_best_j + 1) % m;
         let (rs, rj, _) = step_dp_row(
             si,
@@ -704,10 +789,7 @@ pub fn extend_border_xdrop_resume(
             center,
             bw,
         );
-        cur_s = rs;
-        if rs < min_s {
-            min_s = rs;
-        }
+        band_state.after_row(rs);
         row_best_j = rj;
         let pos_1based = i + 1;
 
@@ -765,6 +847,8 @@ pub struct ExtendSuspendedState {
     pub min_after: i32,
     pub run_len: i32,
     pub prev_b: i8,
+    pub band_peak_s: i32,
+    pub unlocked_rows: usize,
 }
 
 /// Outcome of running up to `max_rows` X-drop prefix rows in L1 cache.
@@ -809,9 +893,7 @@ pub fn extend_border_xdrop_prefix(
     let mut curr_d = vec![NEG_INF; m];
 
     let mut row_best_j = 0usize;
-    let mut cur_s = 0i32;
-    let mut min_s = 0i32;
-    let mut locked = band_half_width.is_none();
+    let mut band_state = BandLockState::new(m, band_half_width, params);
     let mut anchor_score = 0i32;
     let mut peak_score = NEG_INF;
     let mut peak_pos = anchor_end;
@@ -830,13 +912,7 @@ pub fn extend_border_xdrop_prefix(
         }
         prev_b = si;
         let (go_i, ge_i) = scaled_gap_at(run_len, params);
-        if !locked
-            && i >= BAND_WARMUP_ROWS
-            && (cur_s - min_s >= 20 || i >= MAX_UNBANDED_LOCK_ROWS)
-        {
-            locked = true;
-        }
-        let bw = if locked { band_half_width } else { None };
+        let bw = band_state.before_row(band_half_width);
         let center = (row_best_j + 1) % m;
         let (rs, rj, _) = step_dp_row(
             si,
@@ -853,10 +929,7 @@ pub fn extend_border_xdrop_prefix(
             center,
             bw,
         );
-        cur_s = rs;
-        if rs < min_s {
-            min_s = rs;
-        }
+        band_state.after_row(rs);
         row_best_j = rj;
         let pos_1based = i + 1;
 
@@ -903,16 +976,18 @@ pub fn extend_border_xdrop_prefix(
         prev_m,
         prev_i,
         prev_d,
-        cur_s,
-        min_s,
+        cur_s: band_state.cur_s,
+        min_s: band_state.min_s,
         row_best_j,
-        locked,
+        locked: band_state.locked,
         anchor_score,
         peak_score,
         peak_pos,
         min_after,
         run_len,
         prev_b,
+        band_peak_s: band_state.band_peak_s,
+        unlocked_rows: band_state.unlocked_rows,
     })
 }
 
@@ -1348,8 +1423,8 @@ fn cyclic_dp_pass1_with_gaps(
     let mut curr_d = vec![NEG_INF; m];
 
     let mut best_s = 0i32;
-    let mut min_s = 0i32;
-    let mut locked_row: usize = n;
+    let mut band_state = BandLockState::new(m, band_half_width, params);
+    let mut last_unbanded_end: usize = 0;
     let mut best_j = 0usize;
     let mut best_st = 0u8;
 
@@ -1361,20 +1436,14 @@ fn cyclic_dp_pass1_with_gaps(
             checkpoints[off + m..off + 2 * m].copy_from_slice(&prev_i);
             checkpoints[off + 2 * m..off + 3 * m].copy_from_slice(&prev_d);
         }
-        if band_half_width.is_some()
-            && locked_row == n
-            && i >= BAND_WARMUP_ROWS
-            && (best_s - min_s >= 20 || i >= MAX_UNBANDED_LOCK_ROWS)
-        {
-            locked_row = i;
+        let bw = band_state.before_row(band_half_width);
+        let use_full = bw.is_none();
+        if use_full {
+            last_unbanded_end = i + 1;
         }
-        let bw = if i < locked_row {
-            None
-        } else {
-            band_half_width
-        };
         let center = (best_j + 1) % m;
-        row_centers.push(center as u16);
+        let rc_flags = if use_full { ROW_UNBANDED_FLAG } else { 0 };
+        row_centers.push((center as u16) | rc_flags);
         let (rs, rj, rst) = step_dp_row(
             seq[i],
             go[i],
@@ -1391,9 +1460,7 @@ fn cyclic_dp_pass1_with_gaps(
             bw,
         );
         best_s = rs;
-        if rs < min_s {
-            min_s = rs;
-        }
+        band_state.after_row(rs);
         best_j = rj;
         best_st = rst;
         std::mem::swap(&mut prev_m, &mut curr_m);
@@ -1405,7 +1472,7 @@ fn cyclic_dp_pass1_with_gaps(
         CheckpointedPass1 {
             checkpoints,
             row_centers,
-            locked_row,
+            locked_row: last_unbanded_end,
             best_score: best_s,
             end_j: best_j,
             end_state: best_st,
@@ -1456,7 +1523,7 @@ pub fn traceback_block_trace_into(
     while li > 0 {
         let row_tr = &tr_blk[(li - 1) * row_stride..];
         let tr = if is_banded_blk {
-            let rc = centers_blk[li - 1] as usize;
+            let rc = (centers_blk[li - 1] & ROW_CENTER_MASK) as usize;
             let start_j = if rc >= bw { rc - bw } else { rc + m - bw };
             let step = (*cur_j + m - start_j) % m;
             row_tr[step]
@@ -1513,7 +1580,6 @@ pub fn cyclic_dp_align_checkpointed_banded(
     let bsize = block_size.max(1);
     let num_blocks = n.div_ceil(bsize);
     let (pass1, go, ge) = cyclic_dp_pass1_with_gaps(seq, motif, params, bsize, band_half_width);
-    let locked_row = pass1.locked_row;
     let best_s = pass1.best_score;
 
     let mut prev_m = vec![0i32; m];
@@ -1549,11 +1615,9 @@ pub fn cyclic_dp_align_checkpointed_banded(
             let gap_open = go[gi];
             let gap_extend = ge[gi];
             let off = li * m;
-            let row_bw = if gi < locked_row {
-                None
-            } else {
-                band_half_width
-            };
+            let raw_rc = pass1.row_centers[gi];
+            let is_unbanded = (raw_rc & ROW_UNBANDED_FLAG) != 0;
+            let row_bw = if is_unbanded { None } else { band_half_width };
             let use_full = match row_bw {
                 None => true,
                 Some(w) => 2 * w + 1 >= m,
@@ -1640,7 +1704,7 @@ pub fn cyclic_dp_align_checkpointed_banded(
             } else {
                 let w = row_bw.unwrap();
                 let width = 2 * w + 1;
-                let rc = pass1.row_centers[gi] as usize;
+                let rc = (raw_rc & ROW_CENTER_MASK) as usize;
                 let start_j = if rc >= w { rc - w } else { rc + m - w };
 
                 curr_m.fill(NEG_INF);
@@ -1948,6 +2012,349 @@ pub fn split_copy1_and_tail_score(
     }
 
     (copy1_score, tail_score)
+}
+
+/// Replay `a_ops` (covering `a_seq` of length `lead_a + ov`) and `b_ops` (covering `b_seq`
+/// starting at `lead_a`, with `ov < b_seq.len()`), and find the exact splice position
+/// `best_k` in `[0, ov]` maximizing the stitched alignment score
+/// `score(a_ops[..a_cut]) + score(b_ops[b_cut..])`.
+/// Returns `Some((best_score, best_k, a_cut, b_cut))`, or `None` if lengths/ops mismatch.
+pub(crate) fn splice_overlapping_ops(
+    a_seq: &[i8],
+    a_ops: &[u8],
+    b_seq: &[i8],
+    b_ops: &[u8],
+    lead_a: usize,
+    ov: usize,
+    params: &ScoringParams,
+) -> Option<(i32, usize, usize, usize)> {
+    if lead_a == 0
+        || ov == 0
+        || lead_a.checked_add(ov) != Some(a_seq.len())
+        || ov >= b_seq.len()
+        || a_ops.is_empty()
+        || b_ops.is_empty()
+    {
+        return None;
+    }
+
+    let mut a_ov_cum = vec![i32::MIN; ov + 1];
+    let mut a_ov_end_op = vec![0usize; ov + 1];
+    {
+        let mut tracker = StreamingGapTracker::new(a_seq, params);
+        let mut prev_st: u8 = 0;
+        let mut running: i32 = 0;
+        let mut seq_idx: usize = 0;
+        let end_a = lead_a + ov;
+        for (oi, &op) in a_ops.iter().enumerate() {
+            let (delta, consumes_seq) = match op {
+                b'=' => {
+                    tracker.step_consuming(false);
+                    prev_st = 0;
+                    (params.match_score, true)
+                }
+                b'X' => {
+                    tracker.step_consuming(false);
+                    prev_st = 0;
+                    (-params.mismatch_penalty, true)
+                }
+                b'I' => {
+                    let (go, ge) = tracker.step_consuming(true);
+                    let pen = if prev_st == 1 { ge } else { go };
+                    prev_st = 1;
+                    (-pen, true)
+                }
+                b'D' => {
+                    let (go, ge) = tracker.deletion_gaps();
+                    let pen = if prev_st == 2 { ge } else { go };
+                    prev_st = 2;
+                    (-pen, false)
+                }
+                _ => (0, false),
+            };
+            running = running.saturating_add(delta);
+            if consumes_seq {
+                seq_idx += 1;
+                if seq_idx >= lead_a && seq_idx <= end_a {
+                    let k = seq_idx - lead_a;
+                    a_ov_cum[k] = running;
+                    a_ov_end_op[k] = oi + 1;
+                }
+            }
+        }
+        if seq_idx != a_seq.len() {
+            return None;
+        }
+    }
+
+    let mut b_ov_cum = vec![i32::MIN; ov + 1];
+    let mut b_ov_end_op = vec![0usize; ov + 1];
+    b_ov_cum[0] = 0;
+    b_ov_end_op[0] = 0;
+    let b_total_score: i32;
+    {
+        let mut tracker = StreamingGapTracker::new(b_seq, params);
+        let mut prev_st: u8 = 0;
+        let mut running: i32 = 0;
+        let mut seq_idx: usize = 0;
+        for (oi, &op) in b_ops.iter().enumerate() {
+            let (delta, consumes_seq) = match op {
+                b'=' => {
+                    tracker.step_consuming(false);
+                    prev_st = 0;
+                    (params.match_score, true)
+                }
+                b'X' => {
+                    tracker.step_consuming(false);
+                    prev_st = 0;
+                    (-params.mismatch_penalty, true)
+                }
+                b'I' => {
+                    let (go, ge) = tracker.step_consuming(true);
+                    let pen = if prev_st == 1 { ge } else { go };
+                    prev_st = 1;
+                    (-pen, true)
+                }
+                b'D' => {
+                    let (go, ge) = tracker.deletion_gaps();
+                    let pen = if prev_st == 2 { ge } else { go };
+                    prev_st = 2;
+                    (-pen, false)
+                }
+                _ => (0, false),
+            };
+            running = running.saturating_add(delta);
+            if consumes_seq {
+                seq_idx += 1;
+            }
+            if seq_idx <= ov && matches!(op, b'=' | b'X' | b'I' | b'D') {
+                b_ov_cum[seq_idx] = running;
+                b_ov_end_op[seq_idx] = oi + 1;
+            }
+        }
+        if seq_idx != b_seq.len() {
+            return None;
+        }
+        b_total_score = running;
+    }
+
+    let mut best_k = 0usize;
+    let mut best_s = i32::MIN;
+    for k in 0..=ov {
+        let a_pre = a_ov_cum[k];
+        let b_pre = b_ov_cum[k];
+        if a_pre == i32::MIN || b_pre == i32::MIN {
+            continue;
+        }
+        let b_suf = b_total_score.saturating_sub(b_pre);
+        let cand = a_pre.saturating_add(b_suf);
+        if cand > best_s {
+            best_s = cand;
+            best_k = k;
+        }
+    }
+    if best_s == i32::MIN {
+        return None;
+    }
+
+    Some((best_s, best_k, a_ov_end_op[best_k], b_ov_end_op[best_k]))
+}
+
+/// Replay `a_ops` (outer `a_seq`) and `b_ops` (contained `b_seq` starting at `lead_a`),
+/// and find the exact Kadane sub-interval `[k1, k2]` in `[0, b_seq.len()]` such that
+/// patching `a_ops[..a_l] ++ b_ops[b_l..b_r] ++ a_ops[a_r..]` strictly improves total score.
+/// Returns `Some((patched_score, a_l, b_l, b_r, a_r))` when `best_gain > 0`.
+pub(crate) fn patch_contained_ops(
+    a_seq: &[i8],
+    a_ops: &[u8],
+    b_seq: &[i8],
+    b_ops: &[u8],
+    lead_a: usize,
+    params: &ScoringParams,
+) -> Option<(i32, usize, usize, usize, usize)> {
+    let b_len = b_seq.len();
+    if b_len == 0
+        || a_seq.len() <= b_len
+        || lead_a.checked_add(b_len).is_none_or(|e| e > a_seq.len())
+        || a_ops.is_empty()
+        || b_ops.is_empty()
+    {
+        return None;
+    }
+
+    #[inline]
+    fn step_op(
+        op: u8,
+        tracker: &mut StreamingGapTracker<'_>,
+        prev_st: &mut u8,
+        params: &ScoringParams,
+    ) -> (i32, bool) {
+        match op {
+            b'=' => {
+                tracker.step_consuming(false);
+                *prev_st = 0;
+                (params.match_score, true)
+            }
+            b'X' => {
+                tracker.step_consuming(false);
+                *prev_st = 0;
+                (-params.mismatch_penalty, true)
+            }
+            b'I' => {
+                let (go, ge) = tracker.step_consuming(true);
+                let pen = if *prev_st == 1 { ge } else { go };
+                *prev_st = 1;
+                (-pen, true)
+            }
+            b'D' => {
+                let (go, ge) = tracker.deletion_gaps();
+                let pen = if *prev_st == 2 { ge } else { go };
+                *prev_st = 2;
+                (-pen, false)
+            }
+            _ => (0, false),
+        }
+    }
+
+    let mut a_end_cum = vec![i32::MIN; b_len + 1];
+    let mut a_resume_cum = vec![i32::MIN; b_len + 1];
+    let mut a_end_op = vec![0usize; b_len + 1];
+    let mut a_resume_op = vec![0usize; b_len + 1];
+    if lead_a == 0 {
+        a_end_cum[0] = 0;
+        a_resume_cum[0] = 0;
+    }
+    let a_total: i32;
+    {
+        let mut tracker = StreamingGapTracker::new(a_seq, params);
+        let mut prev_st: u8 = 0;
+        let mut running: i32 = 0;
+        let mut seq_idx: usize = 0;
+        let end_a = lead_a + b_len;
+        for (oi, &op) in a_ops.iter().enumerate() {
+            let (delta, consumes_seq) = step_op(op, &mut tracker, &mut prev_st, params);
+            running = running.saturating_add(delta);
+            if consumes_seq {
+                seq_idx += 1;
+                if seq_idx >= lead_a && seq_idx <= end_a {
+                    let k = seq_idx - lead_a;
+                    a_end_cum[k] = running;
+                    a_end_op[k] = oi + 1;
+                    a_resume_cum[k] = running;
+                    a_resume_op[k] = oi + 1;
+                }
+            } else if op == b'D' && seq_idx >= lead_a && seq_idx <= end_a {
+                let k = seq_idx - lead_a;
+                a_resume_cum[k] = running;
+                a_resume_op[k] = oi + 1;
+            }
+        }
+        if seq_idx != a_seq.len() {
+            return None;
+        }
+        a_total = running;
+    }
+
+    let mut b_end_cum = vec![i32::MIN; b_len + 1];
+    let mut b_resume_cum = vec![i32::MIN; b_len + 1];
+    let mut b_end_op = vec![0usize; b_len + 1];
+    let mut b_resume_op = vec![0usize; b_len + 1];
+    b_end_cum[0] = 0;
+    b_resume_cum[0] = 0;
+    {
+        let mut tracker = StreamingGapTracker::new(b_seq, params);
+        let mut prev_st: u8 = 0;
+        let mut running: i32 = 0;
+        let mut seq_idx: usize = 0;
+        for (oi, &op) in b_ops.iter().enumerate() {
+            let (delta, consumes_seq) = step_op(op, &mut tracker, &mut prev_st, params);
+            running = running.saturating_add(delta);
+            if consumes_seq {
+                seq_idx += 1;
+                if seq_idx <= b_len {
+                    b_end_cum[seq_idx] = running;
+                    b_end_op[seq_idx] = oi + 1;
+                    b_resume_cum[seq_idx] = running;
+                    b_resume_op[seq_idx] = oi + 1;
+                }
+            } else if op == b'D' && seq_idx <= b_len {
+                b_resume_cum[seq_idx] = running;
+                b_resume_op[seq_idx] = oi + 1;
+            }
+        }
+        if seq_idx != b_len {
+            return None;
+        }
+    }
+
+    if a_end_cum[0] == i32::MIN || b_resume_cum[0] == i32::MIN {
+        return None;
+    }
+    let mut min_v_start = b_resume_cum[0].saturating_sub(a_end_cum[0]);
+    let mut min_k1 = 0usize;
+    let mut best_gain = 0i32;
+    let mut best_k1 = 0usize;
+    let mut best_k2 = 0usize;
+
+    for k in 1..=b_len {
+        let a_res = a_resume_cum[k];
+        let b_end = b_end_cum[k];
+        if a_res != i32::MIN && b_end != i32::MIN {
+            let v_end = b_end.saturating_sub(a_res);
+            let gain = v_end.saturating_sub(min_v_start);
+            if gain > best_gain {
+                best_gain = gain;
+                best_k1 = min_k1;
+                best_k2 = k;
+            }
+        }
+        let a_end = a_end_cum[k];
+        let b_res = b_resume_cum[k];
+        if a_end != i32::MIN && b_res != i32::MIN {
+            let v_start = b_res.saturating_sub(a_end);
+            if v_start < min_v_start {
+                min_v_start = v_start;
+                min_k1 = k;
+            }
+        }
+    }
+
+    if best_gain <= 0 {
+        return None;
+    }
+    Some((
+        a_total.saturating_add(best_gain),
+        a_end_op[best_k1],
+        b_resume_op[best_k1],
+        b_end_op[best_k2],
+        a_resume_op[best_k2],
+    ))
+}
+
+/// Extract alignment ops covering sequence positions `[tl..tr)` (0-based), stripping any
+/// leading or trailing `D` ops outside that sequence span.
+pub(crate) fn slice_ops_seq_range(ops: &[u8], tl: usize, tr: usize) -> Vec<u8> {
+    if tl >= tr || ops.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(tr - tl + 16);
+    let mut seq_pos = 0usize;
+    for &op in ops {
+        if seq_pos >= tr {
+            break;
+        }
+        let consumes_seq = op != b'D';
+        if seq_pos >= tl && !(out.is_empty() && op == b'D') {
+            out.push(op);
+        }
+        if consumes_seq {
+            seq_pos += 1;
+        }
+    }
+    while out.last() == Some(&b'D') {
+        out.pop();
+    }
+    out
 }
 
 /// Find maximum-scoring sub-interval `(trim_start, trim_end_excl)` in `seq` (0-based)
@@ -2618,9 +3025,7 @@ mod tests {
                     let mut curr_i = vec![NEG_INF; m];
                     let mut curr_d = vec![NEG_INF; m];
                     let mut row_best_j = 0usize;
-                    let mut cur_s = 0i32;
-                    let mut min_s = 0i32;
-                    let mut locked = band.is_none();
+                    let mut band_state = BandLockState::new(m, band, &params);
                     let mut anchor_score = 0i32;
                     let mut peak_score = NEG_INF;
                     let mut peak_pos = anchor_end.min(n);
@@ -2637,13 +3042,7 @@ mod tests {
                         }
                         prev_b = si;
                         let (go_i, ge_i) = scaled_gap_at(run_len, &params);
-                        if !locked
-                            && i >= BAND_WARMUP_ROWS
-                            && (cur_s - min_s >= 20 || i >= MAX_UNBANDED_LOCK_ROWS)
-                        {
-                            locked = true;
-                        }
-                        let row_bw = if locked { band } else { None };
+                        let row_bw = band_state.before_row(band);
                         let center = (row_best_j + 1) % m;
                         let (rs, rj, _) = step_dp_row(
                             si,
@@ -2660,10 +3059,7 @@ mod tests {
                             center,
                             row_bw,
                         );
-                        cur_s = rs;
-                        if rs < min_s {
-                            min_s = rs;
-                        }
+                        band_state.after_row(rs);
                         row_best_j = rj;
                         let pos_1based = i + 1;
                         if pos_1based == anchor_end {
@@ -2704,16 +3100,18 @@ mod tests {
                         prev_m,
                         prev_i,
                         prev_d,
-                        cur_s,
-                        min_s,
+                        band_state.cur_s,
+                        band_state.min_s,
                         row_best_j,
-                        locked,
+                        band_state.locked,
                         anchor_score,
                         peak_score,
                         peak_pos,
                         min_after,
                         run_len,
                         prev_b,
+                        band_state.band_peak_s,
+                        band_state.unlocked_rows,
                     );
                     assert_eq!(
                         resumed, full,
@@ -2807,6 +3205,8 @@ mod tests {
                                 st.min_after,
                                 st.run_len,
                                 st.prev_b,
+                                st.band_peak_s,
+                                st.unlocked_rows,
                             ),
                         };
                         assert_eq!(
@@ -2995,5 +3395,79 @@ mod tests {
                 "slice score mismatch on case {case}"
             );
         }
+    }
+
+    #[test]
+    fn test_band_lock_thresholds_scale_invariance() {
+        let base = ScoringParams::scan_default();
+        let (lg1, ud1) = band_lock_thresholds(&base);
+        assert_eq!((lg1, ud1), (20, 95));
+
+        for scale in [2, 5] {
+            let scaled = ScoringParams {
+                match_score: base.match_score * scale,
+                mismatch_penalty: base.mismatch_penalty * scale,
+                gap_open_penalty: base.gap_open_penalty * scale,
+                gap_extend_penalty: base.gap_extend_penalty * scale,
+                ..base
+            };
+            let (lg_s, ud_s) = band_lock_thresholds(&scaled);
+            assert_eq!(lg_s, lg1 * scale, "lock_gain scale invariance failed");
+            assert_eq!(ud_s, ud1 * scale, "unlock_drop scale invariance failed");
+        }
+    }
+
+    #[test]
+    fn test_dynamic_band_unlock_recovers_midarray_indel() {
+        // Synthetic m=340 repeat (bw=37) with a 45bp deletion (> bw) in copy 6,
+        // followed by 8 clean copies. Dynamic band unlock should re-acquire phase
+        // instead of stalling on the wrong diagonal for the remaining array.
+        let mut motif = Vec::with_capacity(340);
+        let mut seed: u64 = 0x1234_5678_9abc_def0;
+        for _ in 0..340 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            motif.push(((seed >> 62) & 3) as i8);
+        }
+        assert_eq!(motif.len(), 340);
+        let bw = adaptive_band_width(motif.len());
+        assert_eq!(bw, Some(37));
+
+        let mut seq = Vec::new();
+        for _ in 0..5 {
+            seq.extend_from_slice(&motif);
+        }
+        // 45bp deletion (> bw=37) in copy 6, keeping total cost within x_drop
+        seq.extend_from_slice(&motif[45..]);
+        for _ in 0..8 {
+            seq.extend_from_slice(&motif);
+        }
+
+        let params = ScoringParams::scan_default();
+        let exact = cyclic_dp_align_checkpointed(&seq, &motif, &params, 512);
+        let pass1 = cyclic_dp_pass1_checkpoints_banded(&seq, &motif, &params, 512, bw);
+        let unbanded_rows: Vec<usize> = pass1
+            .row_centers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &c)| ((c & ROW_UNBANDED_FLAG) != 0).then_some(i))
+            .collect();
+        let banded = cyclic_dp_align_checkpointed_banded(&seq, &motif, &params, 512, bw);
+        assert!(
+            banded.score >= (exact.score as f64 * 0.90) as i32 && banded.pct_matches >= 90,
+            "dynamic band unlock should recover post-deletion array: exact={}, banded={} (m%={}), unbanded_count={}, head={:?}, tail={:?}",
+            exact.score,
+            banded.score,
+            banded.pct_matches,
+            unbanded_rows.len(),
+            &unbanded_rows[..unbanded_rows.len().min(60)],
+            &unbanded_rows[unbanded_rows.len().saturating_sub(30)..]
+        );
+
+        let fwd_ext = extend_border_xdrop(&seq, &motif, 120, &params, 540, 1020, bw);
+        assert_eq!(
+            fwd_ext.extend_len,
+            seq.len(),
+            "dynamic band unlock should extend through 45bp deletion to full seq len"
+        );
     }
 }
