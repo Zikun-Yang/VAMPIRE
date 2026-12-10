@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -86,11 +87,19 @@ class TestDefaultJobDir:
 
     def test_format_carries_timestamp_pid_and_suffix(self):
         job_dir = _default_job_dir()
+        assert Path(job_dir).parent == Path(tempfile.gettempdir())
         match = re.fullmatch(
-            r"\.vampire/(\d{8}_\d{6})_(\d+)_([0-9a-f]{6})", job_dir
+            r"vampire_(\d{8}_\d{6})_(\d+)_([0-9a-f]{6})", Path(job_dir).name
         )
         assert match, job_dir
         assert int(match.group(2)) == os.getpid()
+
+        debug_dir = _default_job_dir(debug=True)
+        debug_match = re.fullmatch(
+            r"\.vampire/(\d{8}_\d{6})_(\d+)_([0-9a-f]{6})", debug_dir
+        )
+        assert debug_match, debug_dir
+        assert int(debug_match.group(2)) == os.getpid()
 
     def test_concurrent_runs_do_not_share_a_job_dir(self, tmp_path):
         """Four simultaneous runs must each keep their own job directory."""
@@ -140,14 +149,47 @@ class TestDefaultJobDir:
         kept = [p for p in (tmp_path / ".vampire").iterdir() if p.is_dir()]
         assert len(kept) == 1
 
+        sys_tmp = tmp_path / "sys_tmp"
+        sys_tmp.mkdir()
         plain_prefix = str(tmp_path / "plain_sim")
         proc = _run_cli(
             ["generator", "-m", "GGC", "-l", "120", "-r", "0", "-p", plain_prefix],
             tmp_path,
+            extra_env={"TMPDIR": str(sys_tmp)},
         )
         assert proc.returncode == 0, proc.stderr
-        # the plain run removes only its own directory, the debug one survives
+        # the plain run cleans up its OS temp dir and leaves only the debug directory in .vampire
         assert len([p for p in (tmp_path / ".vampire").iterdir() if p.is_dir()]) == 1
+        assert list(sys_tmp.iterdir()) == []
+
+    def test_plain_run_creates_no_hidden_vampire_dir_and_cleans_up_on_error(self, tmp_path):
+        cwd = tmp_path / "work"
+        cwd.mkdir()
+        sys_tmp = tmp_path / "sys_tmp"
+        sys_tmp.mkdir()
+        env = {"TMPDIR": str(sys_tmp)}
+
+        # Success run must not create .vampire in cwd or leave leftovers in TMPDIR.
+        proc = _run_cli(
+            ["generator", "-m", "GGC", "-l", "120", "-r", "0", "-p", str(cwd / "sim")],
+            cwd,
+            extra_env=env,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert not (cwd / ".vampire").exists()
+        assert list(sys_tmp.iterdir()) == []
+
+        # Failing run (e.g. validation error) must also clean up its temp dir via finally.
+        fa = cwd / "in.fa"
+        fa.write_text(">s1\n" + "ACGT" * 20 + "\n")
+        bad_proc = _run_cli(
+            ["scan", "-t", "0", "--skip-report", str(fa), str(cwd / "bad")],
+            cwd,
+            extra_env=env,
+        )
+        assert bad_proc.returncode != 0
+        assert not (cwd / ".vampire").exists()
+        assert list(sys_tmp.iterdir()) == []
 
     def test_explicit_job_directory_is_used(self, tmp_path):
         job_dir = tmp_path / "custom_job"

@@ -85,7 +85,7 @@ The `Motif` tab presents detailed characterization of the detected repeat motifs
 | `--debug` | `False` | Output debug logs and keep temporary files |
 | `--seq-win-size` | `5000000` | Window size for scanning (bp) |
 | `--seq-ovlp-size` | `100000` | Overlap between consecutive scanning windows (bp) |
-| `-j, --job` | `None` | Temporary job directory (existing directories at this path are cleared and reused) |
+| `-j, --job` | `None` | Temporary job directory (defaults to a unique directory in the OS temp dir and cleans up on exit/error; `--debug` keeps `.vampire/<run_id>` locally) |
 
 ### GPU Options
 

@@ -2,6 +2,9 @@ import argparse
 import logging
 import os
 import shutil
+import signal
+import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -30,18 +33,21 @@ def _add_gpu_options(parser_: argparse.ArgumentParser) -> None:
     )
 
 
-def _default_job_dir() -> str:
+def _default_job_dir(debug: bool = False) -> str:
     """Return a per-run job directory that cannot collide with a concurrent run.
 
-    Timestamp alone is not enough: two runs started in the same second used to
-    pick the same ``.vampire/<timestamp>`` directory and ``rmtree`` each other's
-    intermediates. The pid and a random suffix make every run unique.
+    Normal runs use the OS temporary directory (``$TMPDIR`` / ``/tmp``) so no
+    hidden ``.vampire/`` directory is left in the working tree. Debug runs keep
+    ``.vampire/<run_id>`` locally for easier inspection.
     """
-    return ".vampire/{}_{}_{}".format(
+    run_id = "{}_{}_{}".format(
         time.strftime("%Y%m%d_%H%M%S"),
         os.getpid(),
         uuid.uuid4().hex[:6],
     )
+    if debug:
+        return os.path.join(".vampire", run_id)
+    return os.path.join(tempfile.gettempdir(), f"vampire_{run_id}")
 
 
 def _init_gpu_logging(cfg: dict[str, Any], parser: argparse.ArgumentParser) -> None:
@@ -295,9 +301,10 @@ def main():
     # get arguments
     args = parser.parse_args()
     cfg: dict[str, Any] = args.__dict__
-    
+
+    DEBUG = bool(cfg.get("debug", False))
     if cfg.get("job", None) is None:
-        JOB_DIR = _default_job_dir()
+        JOB_DIR = _default_job_dir(debug=DEBUG)
     else:
         JOB_DIR = cfg["job"]
     cfg["job_dir"] = JOB_DIR
@@ -307,69 +314,76 @@ def main():
         shutil.rmtree(JOB_DIR)
     Path(JOB_DIR).mkdir(parents=True, exist_ok=True)
 
-    # set up logging
-    DEBUG = cfg.get("debug", False)
-    handlers = [
-        logging.StreamHandler(),                                     # terminal
-        logging.FileHandler(JOB_DIR + "/log.log", encoding="utf-8")  # log file
-    ]
-    if DEBUG:
-        logging.basicConfig(
-            level=logging.DEBUG,
-            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-            handlers=handlers
-        )
-        logging.getLogger("numpy").setLevel(logging.WARNING)
-        logging.getLogger("numba").setLevel(logging.WARNING)
-        logging.getLogger("plotly").setLevel(logging.WARNING)
-        logging.getLogger("h5py").setLevel(logging.WARNING)
-        logging.getLogger("numcodecs").setLevel(logging.WARNING)
-    else:
-        logging.basicConfig(
-            level=logging.INFO,
-            format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-            handlers=handlers
-        )
-    logger = logging.getLogger(__name__)
-    logger.info(f"Created job directory: {JOB_DIR}")
-    _init_gpu_logging(cfg, parser)
+    prev_sigterm = None
+    install_sigterm = not DEBUG and threading.current_thread() is threading.main_thread()
+    if install_sigterm:
+        def _handle_sigterm(signum, _frame):
+            raise SystemExit(128 + signum)
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
 
-    match cfg.get("command"):
-        case "scan":
-            from vampire._scan import run_scan
-            run_scan(cfg)
+    try:
+        # set up logging
+        handlers = [
+            logging.StreamHandler(),                                     # terminal
+            logging.FileHandler(JOB_DIR + "/log.log", encoding="utf-8")  # log file
+        ]
+        if DEBUG:
+            logging.basicConfig(
+                level=logging.DEBUG,
+                format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+                handlers=handlers
+            )
+            logging.getLogger("numpy").setLevel(logging.WARNING)
+            logging.getLogger("numba").setLevel(logging.WARNING)
+            logging.getLogger("plotly").setLevel(logging.WARNING)
+            logging.getLogger("h5py").setLevel(logging.WARNING)
+            logging.getLogger("numcodecs").setLevel(logging.WARNING)
+        else:
+            logging.basicConfig(
+                level=logging.INFO,
+                format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+                handlers=handlers
+            )
+        logger = logging.getLogger(__name__)
+        logger.info(f"Created job directory: {JOB_DIR}")
+        _init_gpu_logging(cfg, parser)
 
-        case "anno":
-            from vampire._anno import run_anno
-            run_anno(cfg)
+        match cfg.get("command"):
+            case "scan":
+                from vampire._scan import run_scan
+                run_scan(cfg)
 
-        case "generator":
-            from vampire._generator import run_generator
-            run_generator(cfg)
+            case "anno":
+                from vampire._anno import run_anno
+                run_anno(cfg)
 
-        case "evaluate":
-            from vampire._evaluate import run_evaluate
-            run_evaluate(cfg)
+            case "generator":
+                from vampire._generator import run_generator
+                run_generator(cfg)
 
-        case "refine":
-            from vampire._refine import run_refine
-            run_refine(cfg)
+            case "evaluate":
+                from vampire._evaluate import run_evaluate
+                run_evaluate(cfg)
 
-        case "identity":
-            from vampire._identity import run_identity
-            run_identity(cfg)
+            case "refine":
+                from vampire._refine import run_refine
+                run_refine(cfg)
 
-        case _:
-            parser.print_help()
-            parser.exit(1)
+            case "identity":
+                from vampire._identity import run_identity
+                run_identity(cfg)
 
-    logging.shutdown()
-    
-    # remove temporary files
-    if not cfg.get("debug", False):
-        shutil.rmtree(JOB_DIR)
+            case _:
+                parser.print_help()
+                parser.exit(1)
+    finally:
+        if install_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        logging.shutdown()
+        if not DEBUG:
+            shutil.rmtree(JOB_DIR, ignore_errors=True)
 
 if __name__ == "__main__":
     main()
