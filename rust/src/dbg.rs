@@ -1091,45 +1091,584 @@ fn dfs_bounded_simple(
     }
 }
 
-/// Fold accidental harmonic/dimer consensus (including indel-jittered 2x/3x harmonics
-/// like `263*2 = 525bp` and `M + rc(M)` inverted dimers under `--reverse`) down to its
-/// fundamental period while preserving genuinely diverged HOR dimers (< 88% self-similarity).
-fn fold_approximate_harmonic(cons: &str, min_period: usize, reverse: bool) -> String {
-    let n = cons.len();
-    if n < 40 {
-        return cons.to_string();
-    }
-    let bytes = cons.as_bytes();
-    for d in [2usize, 3, 4, 5, 6] {
-        let p = (n + d / 2) / d;
-        if p < min_period.max(20) || p * d > n + d || n + d < p * d {
-            continue;
+/// O(p) 4-base L1 composition lower bound on Levenshtein edit distance for ACGT slices.
+#[inline]
+fn base_freq_edit_lb(a: &[u8], b: &[u8]) -> usize {
+    let mut ca = [0usize; 4];
+    let mut cb = [0usize; 4];
+    for &x in a {
+        match x {
+            b'A' => ca[0] += 1,
+            b'C' => ca[1] += 1,
+            b'G' => ca[2] += 1,
+            b'T' => ca[3] += 1,
+            _ => {}
         }
-        let first = &bytes[..p];
-        let mut all_close = true;
-        for c in 1..d {
-            let cs = c * p;
-            let ce = ((c + 1) * p).min(n);
-            if ce <= cs {
-                all_close = false;
-                break;
-            }
-            let chunk = &bytes[cs..ce];
-            let mut dist = simple_edit_distance_bytes(first, chunk);
-            if d == 2 && reverse {
-                let rc_chunk = reverse_complement(&cons[cs..ce]);
-                let rc_dist = simple_edit_distance_bytes(first, rc_chunk.as_bytes());
-                if rc_dist < dist {
-                    dist = rc_dist;
+    }
+    for &x in b {
+        match x {
+            b'A' => cb[0] += 1,
+            b'C' => cb[1] += 1,
+            b'G' => cb[2] += 1,
+            b'T' => cb[3] += 1,
+            _ => {}
+        }
+    }
+    let mut pos_diff = 0usize;
+    let mut neg_diff = 0usize;
+    for i in 0..4 {
+        if ca[i] > cb[i] {
+            pos_diff += ca[i] - cb[i];
+        } else {
+            neg_diff += cb[i] - ca[i];
+        }
+    }
+    pos_diff.max(neg_diff)
+}
+
+#[inline]
+fn decode_u32_mer(code: u32, p: usize) -> String {
+    const BASES: [u8; 4] = [b'A', b'C', b'G', b'T'];
+    let mut out = vec![b'A'; p];
+    let mut v = code;
+    for pos in (0..p).rev() {
+        out[pos] = BASES[(v & 3) as usize];
+        v >>= 2;
+    }
+    unsafe { String::from_utf8_unchecked(out) }
+}
+
+/// Fast O(n) tandem-chained short-STR mosaic detector (`3 <= p <= 10`).
+/// Returns up to 2 canonical motifs (`winner` plus `best_p + 1` runner-up if it also passes,
+/// preventing homopolymer indel shrinkage such as `G4 -> G3` from locking onto `p - 1` alone).
+pub(crate) fn detect_short_str_mosaic(
+    seq: &str,
+    min_period: usize,
+    max_period: usize,
+    reverse: bool,
+) -> Vec<String> {
+    let bytes = seq.as_bytes();
+    let sn = bytes.len().min(6_000);
+    if sn < 18 {
+        return Vec::new();
+    }
+    let sample = &bytes[..sn];
+    let lo_p = min_period.max(3);
+    let hi_p = max_period.min(10).min(sn / 3);
+    if lo_p > hi_p {
+        return Vec::new();
+    }
+
+    let mut passing: Vec<(usize, f64, String, f64, f64)> = Vec::new();
+
+    for p in lo_p..=hi_p {
+        let mask = (1u32 << (2 * p)) - 1;
+        let shift_top = 2 * (p - 1);
+        let canon_code = |val: u32| -> u32 {
+            let mut min_c = val;
+            let mut cur = val;
+            for _ in 1..p {
+                let top = (cur >> shift_top) & 3;
+                cur = ((cur << 2) & mask) | top;
+                if cur < min_c {
+                    min_c = cur;
                 }
             }
-            if dist * 100 > 12 * p {
-                all_close = false;
-                break;
+            if reverse {
+                let mut rc_v = 0u32;
+                let mut tmp = val;
+                for _ in 0..p {
+                    rc_v = (rc_v << 2) | ((tmp & 3) ^ 3);
+                    tmp >>= 2;
+                }
+                let mut cur_rc = rc_v;
+                if cur_rc < min_c {
+                    min_c = cur_rc;
+                }
+                for _ in 1..p {
+                    let top = (cur_rc >> shift_top) & 3;
+                    cur_rc = ((cur_rc << 2) & mask) | top;
+                    if cur_rc < min_c {
+                        min_c = cur_rc;
+                    }
+                }
+            }
+            min_c
+        };
+
+        let mut counts: FastMap<u32, usize> = FastMap::default();
+        let mut cur: u32 = 0;
+        let mut run = 0usize;
+        for &b in sample {
+            let code = match b.to_ascii_uppercase() {
+                b'A' => 0u32,
+                b'C' => 1u32,
+                b'G' => 2u32,
+                b'T' => 3u32,
+                _ => {
+                    cur = 0;
+                    run = 0;
+                    continue;
+                }
+            };
+            cur = ((cur << 2) | code) & mask;
+            run += 1;
+            if run >= p {
+                *counts.entry(canon_code(cur)).or_insert(0) += 1;
             }
         }
-        if all_close {
-            return canonicalize_and_fold(&cons[..p], true);
+        let Some((&top_code, _)) = counts
+            .iter()
+            .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+        else {
+            continue;
+        };
+
+        let top_m = decode_u32_mer(top_code, p);
+        if canonicalize_and_fold(&top_m, true).len() < p {
+            continue;
+        }
+
+        // Build cyclic rotations of `top_m` and (when reverse) `rc(top_m)` on separate strand lists
+        // so same-strand chaining requires a consistent cyclic rotation phase.
+        let mut fwd_codes: Vec<u32> = Vec::with_capacity(p);
+        let mut cur_rot = top_code;
+        for _ in 0..p {
+            fwd_codes.push(cur_rot);
+            let top = (cur_rot >> shift_top) & 3;
+            cur_rot = ((cur_rot << 2) & mask) | top;
+        }
+        fwd_codes.sort_unstable();
+        fwd_codes.dedup();
+
+        let mut rc_codes: Vec<u32> = if reverse { Vec::with_capacity(p) } else { Vec::new() };
+        if reverse {
+            let mut rc_v = 0u32;
+            let mut tmp = top_code;
+            for _ in 0..p {
+                rc_v = (rc_v << 2) | ((tmp & 3) ^ 3);
+                tmp >>= 2;
+            }
+            let mut cur_rc = rc_v;
+            for _ in 0..p {
+                rc_codes.push(cur_rc);
+                let top = (cur_rc >> shift_top) & 3;
+                cur_rc = ((cur_rc << 2) & mask) | top;
+            }
+            rc_codes.sort_unstable();
+            rc_codes.dedup();
+        }
+
+        // Precompute encoded p-mer per position for O(1) lookup and Hamming <= 1 matching
+        let mut pos_codes: Vec<Option<u32>> = vec![None; sn - p + 1];
+        let mut c2: u32 = 0;
+        let mut r2 = 0usize;
+        for (idx, &b) in sample.iter().enumerate() {
+            let code = match b.to_ascii_uppercase() {
+                b'A' => 0u32,
+                b'C' => 1u32,
+                b'G' => 2u32,
+                b'T' => 3u32,
+                _ => {
+                    c2 = 0;
+                    r2 = 0;
+                    continue;
+                }
+            };
+            c2 = ((c2 << 2) | code) & mask;
+            r2 += 1;
+            if r2 >= p {
+                pos_codes[idx + 1 - p] = Some(c2);
+            }
+        }
+
+        let max_mm = if p <= 4 { 0usize } else { 1usize };
+        #[inline]
+        fn base_diffs(a: u32, b: u32) -> usize {
+            let x = a ^ b;
+            (((x | (x >> 1)) & 0x5555_5555).count_ones()) as usize
+        }
+        let strand_mask_and_dist = |v: u32, max_d: usize| -> (usize, u8) {
+            let in_fwd = fwd_codes.binary_search(&v).is_ok();
+            let in_rc = rc_codes.binary_search(&v).is_ok();
+            if in_fwd || in_rc {
+                return (0, (in_fwd as u8) | ((in_rc as u8) << 1));
+            }
+            if max_d >= 1 {
+                let in_fwd_1 = fwd_codes.iter().any(|&t| base_diffs(v, t) <= 1);
+                let in_rc_1 = rc_codes.iter().any(|&t| base_diffs(v, t) <= 1);
+                if in_fwd_1 || in_rc_1 {
+                    return (1, (in_fwd_1 as u8) | ((in_rc_1 as u8) << 1));
+                }
+            }
+            (2, 0)
+        };
+        let chains_with = |idx_a: usize, idx_b: usize, max_d: usize| -> bool {
+            let (Some(va), Some(vb)) = (pos_codes[idx_a], pos_codes[idx_b]) else {
+                return false;
+            };
+            let (da, ma) = strand_mask_and_dist(va, max_d);
+            let (db, mb) = strand_mask_and_dist(vb, max_d);
+            if da > max_d || db > max_d {
+                return false;
+            }
+            if ((ma & 1) != 0 && (mb & 2) != 0) || ((ma & 2) != 0 && (mb & 1) != 0) {
+                return true;
+            }
+            if max_d == 0 {
+                va == vb
+            } else {
+                fwd_codes
+                    .iter()
+                    .any(|&t| base_diffs(va, t) <= 1 && base_diffs(vb, t) <= 1)
+                    || rc_codes
+                        .iter()
+                        .any(|&t| base_diffs(va, t) <= 1 && base_diffs(vb, t) <= 1)
+            }
+        };
+
+        let mut cov_tandem_exact = 0usize;
+        let mut cov_same_strand_exact = 0usize;
+        let mut cov_tandem_approx = 0usize;
+        let mut i = 0usize;
+        let mut prev_idx: Option<usize> = None;
+        let mut prev_exact_idx: Option<usize> = None;
+        while i + p <= sn {
+            let d = pos_codes[i].map_or(2, |v| strand_mask_and_dist(v, max_mm).0);
+            if d <= max_mm {
+                let approx_chained = prev_idx
+                    .is_some_and(|pi| pi + p == i && chains_with(pi, i, max_mm))
+                    || (i + 2 * p <= sn && chains_with(i, i + p, max_mm));
+                if approx_chained {
+                    cov_tandem_approx += p;
+                }
+                if d == 0 {
+                    let exact_chained = prev_exact_idx
+                        .is_some_and(|pi| pi + p == i && chains_with(pi, i, 0))
+                        || (i + 2 * p <= sn && chains_with(i, i + p, 0));
+                    if exact_chained {
+                        cov_tandem_exact += p;
+                    }
+                    let same_exact_chained = prev_exact_idx
+                        .is_some_and(|pi| pi + p == i && pos_codes[pi] == pos_codes[i])
+                        || (i + 2 * p <= sn && pos_codes[i + p] == pos_codes[i]);
+                    if same_exact_chained {
+                        cov_same_strand_exact += p;
+                    }
+                    prev_exact_idx = Some(i);
+                } else {
+                    prev_exact_idx = None;
+                }
+                prev_idx = Some(i);
+                i += p;
+            } else {
+                prev_idx = None;
+                prev_exact_idx = None;
+                i += 1;
+            }
+        }
+
+        let fe = (cov_tandem_exact as f64) / (sn as f64);
+        let same_fe = (cov_same_strand_exact as f64) / (sn as f64);
+        let fa = (cov_tandem_approx as f64) / (sn as f64);
+        let ok = match p {
+            3 => fe >= 0.65 && same_fe >= 0.15,
+            4 => fe >= 0.45 && same_fe >= 0.15,
+            5 => fe >= 0.15 && fa >= 0.60,
+            _ => (fe >= 0.12 && fa >= 0.55) || (fe >= 0.06 && fa >= 0.70),
+        };
+        if ok {
+            let score = fe + 0.5 * fa;
+            passing.push((p, score, top_m, fe, fa));
+        }
+    }
+
+    // Filter out shorter period candidates dominated in full-sequence alignment
+    // coverage by a strictly longer candidate, while protecting true harmonic
+    // sub-periods (e.g. 3bp AAT inside a 6bp AATAAT harmonic with lower exact tandemness).
+    let filtered: Vec<_> = passing
+        .iter()
+        .filter(|&&(p, _, _, p_fe, p_fa)| {
+            !passing.iter().any(|&(q, _, _, q_fe, q_fa)| {
+                q > p && q_fa > p_fa + 0.05 && !(q % p == 0 && p_fe > q_fe + 0.10)
+            })
+        })
+        .cloned()
+        .collect();
+    let candidates = if filtered.is_empty() { &passing } else { &filtered };
+
+    let Some(&(best_p, _, ref best_m, _best_fe, best_fa)) = candidates
+        .iter()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+    else {
+        return Vec::new();
+    };
+    // If candidate short monomer leaves >15% of sample uncovered and a true medium repeat
+    // period (11..=45 bp) has >55% exact 6-mer periodicity (e.g. a 15 bp motif containing an
+    // internal 4 bp sub-repeat), do not hijack the locus as a short STR mosaic.
+    if best_fa < 0.85 {
+        let chk_n = sn.min(1_500);
+        if chk_n >= 60 {
+            let mut k6_codes: Vec<Option<u32>> = vec![None; chk_n.saturating_sub(5)];
+            let mut kc: u32 = 0;
+            let mut kr = 0usize;
+            for (idx, &b) in sample[..chk_n].iter().enumerate() {
+                let code = match b.to_ascii_uppercase() {
+                    b'A' => 0u32,
+                    b'C' => 1u32,
+                    b'G' => 2u32,
+                    b'T' => 3u32,
+                    _ => {
+                        kc = 0;
+                        kr = 0;
+                        continue;
+                    }
+                };
+                kc = ((kc << 2) | code) & 0xFFF;
+                kr += 1;
+                if kr >= 6 {
+                    k6_codes[idx - 5] = Some(kc);
+                }
+            }
+            for lag in 11..=(45.min(chk_n / 3)) {
+                let total = chk_n.saturating_sub(lag + 5);
+                if total == 0 {
+                    continue;
+                }
+                let mut hits = 0usize;
+                for i in 0..total {
+                    if let (Some(a), Some(b)) = (k6_codes[i], k6_codes[i + lag]) {
+                        if a == b {
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits * 100 > total * 55 {
+                    return Vec::new();
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(2);
+    let primary = strand_canonical_key(&canonicalize_and_fold(best_m, true), reverse);
+    out.push(primary.clone());
+    if best_fa < 0.85 {
+        if let Some((_, _, runner_m, _, _)) = passing.iter().find(|&&(p, _, _, _, _)| p == best_p + 1) {
+            let secondary = strand_canonical_key(&canonicalize_and_fold(runner_m, true), reverse);
+            if secondary != primary {
+                out.push(secondary);
+            }
+        }
+    }
+    out
+}
+
+/// Fold accidental harmonic/dimer consensus (including indel-jittered multiples and
+/// mixed `+`/`-` composites under `--reverse`) down to its fundamental period while preserving
+/// genuinely diverged HOR dimers (< 88% self-similarity) and short palindromes.
+fn fold_approximate_harmonic(cons: &str, min_period: usize, reverse: bool) -> String {
+    let n = cons.len();
+    let min_p = min_period.max(3);
+    if n < min_p * 2 {
+        return cons.to_string();
+    }
+    let doubled = format!("{cons}{cons}");
+    let db = doubled.as_bytes();
+
+    let max_d = (n / min_p).min(10);
+    for d in (2..=max_d).rev() {
+        let p = (n + d / 2) / d;
+        if p < min_p {
+            continue;
+        }
+        // Require the consensus length n to sit tightly near an integer multiple d * p
+        let diff = n.abs_diff(d * p);
+        let len_ok = if p <= 4 {
+            diff == 0
+        } else if p < 10 {
+            diff <= (d / 3).max(1)
+        } else {
+            diff <= d.min(p / 2).max(1)
+        };
+        if !len_ok {
+            continue;
+        }
+        // Guard against false-folding genuine short palindromes or dinucleotide/trinucleotide junctions:
+        // - For p == 3, require >= 3 copies (exact forward multiples were already folded by Booth+KMP).
+        // - For p < 12 and d == 2, only allow p >= 8 under --reverse with exact 0-edit M + rc(M) match.
+        if p == 3 && d < 3 {
+            continue;
+        }
+        if p < 12 && d == 2 && (!reverse || p < 8) {
+            continue;
+        }
+
+        // Because Booth canonicalization rotates `cons` to an arbitrary phase, test phase offsets
+        // to locate repeat unit boundaries (all offsets for short/medium periods; strided + local
+        // refinement for longer periods).
+        let offsets: Vec<usize> = if p <= 24 || (reverse && p <= 36) {
+            (0..p).collect()
+        } else if reverse {
+            let step = (p / 24).max(1);
+            (0..p).step_by(step).collect()
+        } else {
+            vec![0]
+        };
+
+        let per_chunk_max = if p == 3 {
+            0
+        } else if p < 20 {
+            ((p * 15 + 50) / 100).max(1)
+        } else {
+            (12 * p) / 100
+        };
+
+        let mut best_match: Option<(usize, Vec<Vec<u8>>)> = None;
+        for r in offsets {
+            let mut chunks: Vec<&[u8]> = Vec::with_capacity(d);
+            let mut lengths_ok = true;
+            for c in 0..d {
+                let cs = r + (c * n) / d;
+                let ce = r + ((c + 1) * n) / d;
+                if ce <= cs {
+                    lengths_ok = false;
+                    break;
+                }
+                chunks.push(&db[cs..ce]);
+            }
+            if !lengths_ok {
+                continue;
+            }
+
+            let first = chunks[0];
+            let rc_first: Option<Vec<u8>> = if reverse {
+                std::str::from_utf8(first)
+                    .ok()
+                    .map(|s| reverse_complement(s).into_bytes())
+            } else {
+                None
+            };
+
+            let mut total_dist = 0usize;
+            let mut all_close = true;
+            let mut oriented: Vec<Vec<u8>> = Vec::with_capacity(d);
+            oriented.push(first.to_vec());
+
+            for &chunk in &chunks[1..] {
+                let lb_fwd = base_freq_edit_lb(first, chunk);
+                let mut best_d = if lb_fwd > per_chunk_max {
+                    per_chunk_max + 1
+                } else {
+                    simple_edit_distance_bytes(first, chunk)
+                };
+                let mut use_rc = false;
+                if let Some(ref rcf) = rc_first {
+                    let lb_rc = base_freq_edit_lb(rcf, chunk);
+                    if lb_rc < best_d && lb_rc <= per_chunk_max {
+                        let dist_rc = simple_edit_distance_bytes(rcf, chunk);
+                        if dist_rc < best_d {
+                            best_d = dist_rc;
+                            use_rc = true;
+                        }
+                    }
+                }
+                if best_d > per_chunk_max {
+                    all_close = false;
+                    break;
+                }
+                total_dist += best_d;
+                if use_rc {
+                    if let Ok(cs) = std::str::from_utf8(chunk) {
+                        oriented.push(reverse_complement(cs).into_bytes());
+                    } else {
+                        oriented.push(chunk.to_vec());
+                    }
+                } else {
+                    oriented.push(chunk.to_vec());
+                }
+            }
+
+            if !all_close {
+                continue;
+            }
+            if p == 3 && total_dist != 0 {
+                continue;
+            }
+            if p < 12 && d == 2 && total_dist != 0 {
+                continue;
+            }
+            if total_dist * 100 > 12 * n {
+                continue;
+            }
+            if best_match
+                .as_ref()
+                .is_none_or(|(prev_d, _)| total_dist < *prev_d)
+            {
+                best_match = Some((total_dist, oriented));
+                if total_dist == 0 {
+                    break;
+                }
+            }
+        }
+
+        if let Some((_, oriented)) = best_match {
+            let consensus_bytes: Vec<u8> = if oriented.iter().all(|c| c.len() == oriented[0].len()) {
+                let ulen = oriented[0].len();
+                let mut col_cons = Vec::with_capacity(ulen);
+                for pos in 0..ulen {
+                    let mut counts = [0usize; 4];
+                    for ch in &oriented {
+                        match ch[pos] {
+                            b'A' => counts[0] += 1,
+                            b'C' => counts[1] += 1,
+                            b'G' => counts[2] += 1,
+                            b'T' => counts[3] += 1,
+                            _ => {}
+                        }
+                    }
+                    let bases = [b'A', b'C', b'G', b'T'];
+                    let mut best_b = oriented[0][pos];
+                    let mut best_cnt = 0usize;
+                    for (bi, &cnt) in counts.iter().enumerate() {
+                        if cnt > best_cnt {
+                            best_cnt = cnt;
+                            best_b = bases[bi];
+                        }
+                    }
+                    col_cons.push(best_b);
+                }
+                col_cons
+            } else {
+                // Indel jitter between chunks: choose the medoid unit
+                let mut best_idx = 0usize;
+                let mut best_sum = usize::MAX;
+                for (i, ci) in oriented.iter().enumerate() {
+                    let mut s = 0usize;
+                    for (j, cj) in oriented.iter().enumerate() {
+                        if i != j {
+                            s += simple_edit_distance_bytes(ci, cj);
+                        }
+                    }
+                    if s < best_sum {
+                        best_sum = s;
+                        best_idx = i;
+                    }
+                }
+                oriented[best_idx].clone()
+            };
+            if let Ok(s) = std::str::from_utf8(&consensus_bytes) {
+                return canonicalize_and_fold(s, true);
+            }
+        }
+    }
+
+    if reverse && n >= 18 && min_period <= 10 {
+        if let Some(m) = detect_short_str_mosaic(cons, min_period, 10.min(n / 3), true)
+            .into_iter()
+            .next()
+        {
+            return m;
         }
     }
     cons.to_string()
@@ -1169,27 +1708,52 @@ pub fn discover_motifs_track_b(
 
     let max_period = cfg.lmax.unwrap_or_else(|| max_len.min(2000)).min(2000).max(20);
     let min_period = cfg.lmin.unwrap_or(1).max(1);
+
+    // Fast O(n) pre-screen for rapidly alternating (+/-) short STR mosaics under --reverse:
+    // prevents single-strand Track B periodicity scanners from latching onto long mosaic super-periods.
+    if cfg.reverse && cfg.auto && max_len >= 150 && min_period <= 10 {
+        if let Some((_, longest_seq)) = raw_seqs.iter().max_by_key(|(_, s)| s.len()) {
+            let mosaics: Vec<String> = detect_short_str_mosaic(longest_seq, min_period, max_period, true)
+                .into_iter()
+                .filter(|m| m.len() >= min_period && m.len() <= max_period)
+                .collect();
+            if !mosaics.is_empty() {
+                let dom_p = mosaics[0].len();
+                let motifs = mosaics
+                    .into_iter()
+                    .map(|m| DiscoveredMotif {
+                        support: (max_len / m.len().max(1)).max(10),
+                        seq: m,
+                        from_consensus: true,
+                    })
+                    .collect();
+                return (motifs, Some(dom_p));
+            }
+        }
+    }
+
     let mut scan_cfg = ScanConfig {
         ksizes: vec![17, 13, 9, 5, 3],
         max_period,
-        min_smoothness: 3,
+        min_smoothness: if max_len < 200 {
+            2
+        } else if max_len >= 5_000 {
+            15
+        } else {
+            3
+        },
         seq_win_size: 50_000,
         seq_ovlp_size: 5_000,
         scoring: cfg.scoring,
-        min_score: 24,
+        min_score: if max_len < 200 { 12 } else { 24 },
         min_copy: 2.0,
-        secondary: 0.0,
-        skip_cigar: false,
+        secondary: 1.0,
+        skip_cigar: true,
         threads: cfg.threads.max(1),
         collect_stats: false,
         gpu: false,
         gpu_strict: false,
     };
-    // For short loci (<200 bp, e.g. 001/004/005), lower smoothness and score thresholds improve sensitivity
-    if max_len < 200 {
-        scan_cfg.min_smoothness = 2;
-        scan_cfg.min_score = 12;
-    }
 
     // For very long loci (> 90 kb), sample start/mid/end 30 kb chunks so consensus period
     // discovery runs in ~0.3s instead of scanning full 500 kb arrays in Python/worker loops.
@@ -1208,7 +1772,12 @@ pub fn discover_motifs_track_b(
         }
     }
 
-    let (hits, _stats) = scan_sequences_rs(&scan_inputs, &scan_cfg);
+    let (mut hits, _stats) = scan_sequences_rs(&scan_inputs, &scan_cfg);
+    if hits.is_empty() && scan_cfg.min_smoothness > 3 {
+        // Fallback for extreme low-copy/diverged long sequences
+        scan_cfg.min_smoothness = 3;
+        hits = scan_sequences_rs(&scan_inputs, &scan_cfg).0;
+    }
     if hits.is_empty() {
         return (Vec::new(), None);
     }
@@ -1220,10 +1789,11 @@ pub fn discover_motifs_track_b(
         best_score: i32,
         best_motif: String,
         best_hit_seq: String,
+        was_folded: bool,
     }
 
     // Fold exact/approximate harmonics first, then bucket by fuzzy period (±5%, min ±1 bp)
-    let mut prepped_hits: Vec<(String, &crate::scan::ScanHit)> = Vec::new();
+    let mut prepped_hits: Vec<(String, bool, &crate::scan::ScanHit)> = Vec::new();
     for hit in &hits {
         if hit.motif.is_empty() || hit.copy_number < 2.0 {
             continue;
@@ -1233,16 +1803,18 @@ pub fn discover_motifs_track_b(
         if folded.len() < min_period || folded.len() > max_period {
             continue;
         }
-        prepped_hits.push((strand_canonical_key(&folded, cfg.reverse), hit));
+        let was_folded = folded.len() * 10 < exact_folded.len() * 8;
+        // Keep `folded` on the exact strand of `hit.sequence` until refinement completes.
+        prepped_hits.push((folded, was_folded, hit));
     }
     if prepped_hits.is_empty() {
         return (Vec::new(), None);
     }
 
     // Assign highest-scoring hits first so bucket representative periods stabilize cleanly
-    prepped_hits.sort_unstable_by(|a, b| b.1.score.cmp(&a.1.score));
+    prepped_hits.sort_unstable_by(|a, b| b.2.score.cmp(&a.2.score));
     let mut buckets: Vec<PeriodBucket> = Vec::new();
-    for (motif_str, hit) in &prepped_hits {
+    for (motif_str, was_folded, hit) in &prepped_hits {
         let p = motif_str.len();
         let mut found_idx: Option<usize> = None;
         for (bi, b) in buckets.iter().enumerate() {
@@ -1258,6 +1830,7 @@ pub fn discover_motifs_track_b(
                 buckets[bi].best_score = hit.score;
                 buckets[bi].best_motif = motif_str.clone();
                 buckets[bi].best_hit_seq = hit.sequence.clone();
+                buckets[bi].was_folded = *was_folded;
             }
         } else {
             buckets.push(PeriodBucket {
@@ -1266,6 +1839,7 @@ pub fn discover_motifs_track_b(
                 best_score: hit.score,
                 best_motif: motif_str.clone(),
                 best_hit_seq: hit.sequence.clone(),
+                was_folded: *was_folded,
             });
         }
     }
@@ -1279,7 +1853,7 @@ pub fn discover_motifs_track_b(
             }
             let p_small = buckets[j].period;
             let p_big = buckets[i].period;
-            if p_small < 10 || p_big < p_small * 2 - 2 {
+            if p_small < 4 || p_big < p_small * 2 - 2 {
                 continue;
             }
             for mult in [2usize, 3usize] {
@@ -1333,7 +1907,7 @@ pub fn discover_motifs_track_b(
             continue;
         }
         let mut cons = b.best_motif.clone();
-        if cons.len() >= 12 && !b.best_hit_seq.is_empty() {
+        if !b.was_folded && cons.len() >= 12 && !b.best_hit_seq.is_empty() {
             let sample_str = if b.best_hit_seq.len() > 25_000 {
                 &b.best_hit_seq[..25_000]
             } else {
@@ -1348,12 +1922,13 @@ pub fn discover_motifs_track_b(
                 && ref_folded.len() <= max_period
                 && ref_folded.len().abs_diff(b.period) * 10 <= b.period
             {
-                cons = strand_canonical_key(&ref_folded, cfg.reverse);
+                cons = ref_folded;
             }
         }
-        if seen.insert(cons.clone()) {
+        let final_cons = strand_canonical_key(&cons, cfg.reverse);
+        if seen.insert(final_cons.clone()) {
             out.push(DiscoveredMotif {
-                seq: cons,
+                seq: final_cons,
                 support: ((b.total_score / 10).max(10)) as usize,
                 from_consensus: true,
             });
@@ -1367,12 +1942,67 @@ pub fn discover_motifs_track_b(
         let m = dom_m.seq.len();
         if m >= 6 && m <= 2000 {
             let cons_enc = encode_seq_bytes(dom_m.seq.as_bytes());
+            let rc_cons_str = if cfg.reverse {
+                reverse_complement(&dom_m.seq)
+            } else {
+                String::new()
+            };
+            let rc_cons_enc = if cfg.reverse {
+                encode_seq_bytes(rc_cons_str.as_bytes())
+            } else {
+                Vec::new()
+            };
+            let k_orient = m.clamp(4, 7);
+            let build_cyclic_kmers = |s: &str| -> Vec<u32> {
+                let sb = s.as_bytes();
+                let slen = sb.len();
+                let doubled_len = slen * 2;
+                let mask = (1u32 << (2 * k_orient)) - 1;
+                let mut codes = Vec::with_capacity(slen);
+                let mut cur = 0u32;
+                let mut run = 0usize;
+                for i in 0..doubled_len.min(slen + k_orient - 1) {
+                    let b = sb[i % slen].to_ascii_uppercase();
+                    let code = match b {
+                        b'A' => 0u32,
+                        b'C' => 1u32,
+                        b'G' => 2u32,
+                        b'T' => 3u32,
+                        _ => {
+                            cur = 0;
+                            run = 0;
+                            continue;
+                        }
+                    };
+                    cur = ((cur << 2) | code) & mask;
+                    run += 1;
+                    if run >= k_orient {
+                        codes.push(cur);
+                        if codes.len() >= slen {
+                            break;
+                        }
+                    }
+                }
+                codes.sort_unstable();
+                codes.dedup();
+                codes
+            };
+            let fwd_kmers = if cfg.reverse {
+                build_cyclic_kmers(&dom_m.seq)
+            } else {
+                Vec::new()
+            };
+            let rc_kmers = if cfg.reverse {
+                build_cyclic_kmers(&rc_cons_str)
+            } else {
+                Vec::new()
+            };
             let bw = adaptive_band_width(m);
             let mut variant_counts: FastMap<String, usize> = FastMap::default();
 
             // Pick top non-overlapping hit sequences (using hit.chrom + [start..end] dedup on sampled chunks)
             let mut hit_by_chunk: FastMap<&str, Vec<&crate::scan::ScanHit>> = FastMap::default();
-            for (_, hit) in &prepped_hits {
+            for (_, _, hit) in &prepped_hits {
                 hit_by_chunk.entry(hit.chrom.as_str()).or_default().push(hit);
             }
             let mut sample_slices: Vec<&str> = Vec::new();
@@ -1406,10 +2036,48 @@ pub fn discover_motifs_track_b(
                     } else {
                         *sub
                     };
+                    let strand_cons_enc = if cfg.reverse {
+                        let pref = &slice.as_bytes()[..slice.len().min(4_000)];
+                        let mask = (1u32 << (2 * k_orient)) - 1;
+                        let mut cur = 0u32;
+                        let mut run = 0usize;
+                        let mut fwd_hits = 0usize;
+                        let mut rc_hits = 0usize;
+                        for &b in pref {
+                            let code = match b.to_ascii_uppercase() {
+                                b'A' => 0u32,
+                                b'C' => 1u32,
+                                b'G' => 2u32,
+                                b'T' => 3u32,
+                                _ => {
+                                    cur = 0;
+                                    run = 0;
+                                    continue;
+                                }
+                            };
+                            cur = ((cur << 2) | code) & mask;
+                            run += 1;
+                            if run >= k_orient {
+                                if fwd_kmers.binary_search(&cur).is_ok() {
+                                    fwd_hits += 1;
+                                }
+                                if rc_kmers.binary_search(&cur).is_ok() {
+                                    rc_hits += 1;
+                                }
+                            }
+                        }
+                        if rc_hits > fwd_hits {
+                            &rc_cons_enc
+                        } else {
+                            &cons_enc
+                        }
+                    } else {
+                        &cons_enc
+                    };
                     let enc = encode_seq_bytes(slice.as_bytes());
                     let aln = cyclic_dp_align_checkpointed_banded(
                         &enc,
-                        &cons_enc,
+                        strand_cons_enc,
                         &cfg.scoring,
                         256,
                         bw,
@@ -1661,6 +2329,185 @@ mod tests {
             (285..=315).contains(&best.seq.len()) && (285..=315).contains(&p),
             "Expected ~300bp period, got motif_len={} dom_p={p}",
             best.seq.len()
+        );
+    }
+
+    #[test]
+    fn test_fold_approximate_harmonic_mixed_strand_short() {
+        // seq_1406: AGAGGG*3 + CCCTCT*2 -> fundamental 6 bp motif (CCCTCT canonicalized)
+        let f1 = fold_approximate_harmonic("AGAGGGAGAGGGAGAGGGCCCTCTCCCTCT", 1, true);
+        assert_eq!(f1.len(), 6, "Expected 6bp fold, got {f1}");
+        assert_eq!(strand_canonical_key(&f1, true), "AGAGGG");
+
+        // seq_140: Booth-rotated ATTTGG/CCAAAT composite (AAATATTTGGATTTGGCCAAATCCAAATCC -> AAATCC/ATTTGG)
+        let f2 = fold_approximate_harmonic("AAATATTTGGATTTGGCCAAATCCAAATCC", 1, true);
+        assert_eq!(f2.len(), 6, "Expected 6bp fold on rotated mixed composite, got {f2}");
+        assert_eq!(strand_canonical_key(&f2, true), "AAATCC");
+
+        // Genuine 6 bp palindrome (EcoRI GAATTC = GAA + TTC) must NOT be false-folded to 3 bp
+        let pal = fold_approximate_harmonic("GAATTC", 1, true);
+        assert_eq!(pal, "GAATTC", "Genuine 6bp palindrome must not collapse");
+
+        // Genuine 20%-diverged 340 bp HOR dimer (two 170 bp units differing by >15%) must NOT fold
+        let bases = [b'A', b'C', b'G', b'T'];
+        let mut s = 13579u64;
+        let mut u1 = Vec::with_capacity(170);
+        for _ in 0..170 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            u1.push(bases[((s >> 60) & 3) as usize]);
+        }
+        let mut u2 = u1.clone();
+        for i in (0..170).step_by(5) {
+            u2[i] = bases[(bases.iter().position(|&x| x == u2[i]).unwrap() + 1) & 3];
+        }
+        let hor = format!(
+            "{}{}",
+            String::from_utf8(u1).unwrap(),
+            String::from_utf8(u2).unwrap()
+        );
+        assert_eq!(
+            fold_approximate_harmonic(&hor, 1, true).len(),
+            340,
+            "20%-diverged HOR dimer must preserve 340bp period"
+        );
+    }
+
+    #[test]
+    fn test_detect_short_str_mosaic_positives_and_negatives() {
+        // Positives: rapidly alternating +/- 1-3 copy short STRs
+        let mut s5 = String::new();
+        for i in 0..40 {
+            let unit = if i % 2 == 0 { "TGGTG" } else { "CACCA" };
+            s5.push_str(&unit.repeat(1 + (i % 3)));
+        }
+        let d5 = detect_short_str_mosaic(&s5, 1, 2000, true);
+        assert_eq!(d5.first().map(String::as_str), Some("ACACC"), "Expected 5bp ACACC/CACCA, got {d5:?}");
+
+        let mut s6 = String::new();
+        for i in 0..35 {
+            let unit = if i % 2 == 0 { "AATGAT" } else { "ATCATT" };
+            s6.push_str(&unit.repeat(1 + (i % 2)));
+        }
+        let d6 = detect_short_str_mosaic(&s6, 1, 2000, true);
+        assert_eq!(d6.first().map(String::as_str), Some("AATGAT"), "Expected 6bp AATGAT, got {d6:?}");
+
+        // Negatives: random DNA, 14bp inv (seed=3 from invariant tests), 67bp inv, 300bp satellite
+        let bases = [b'A', b'C', b'G', b'T'];
+        let mut s = 42u64;
+        let mut mk = |len: usize| -> String {
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                v.push(bases[((s >> 60) & 3) as usize]);
+            }
+            String::from_utf8(v).unwrap()
+        };
+        assert!(detect_short_str_mosaic(&mk(3000), 1, 2000, true).is_empty());
+        let u14 = "CGCTTAGCGCATGA"; // non-repetitive 14bp unit
+        let inv14 = format!("{}{}{}", u14.repeat(30), reverse_complement(&u14.repeat(30)), u14.repeat(30));
+        assert!(detect_short_str_mosaic(&inv14, 1, 2000, true).is_empty());
+        let u67 = mk(67);
+        let inv67 = format!("{}{}{}", u67.repeat(5), reverse_complement(&u67.repeat(5)), u67.repeat(5));
+        assert!(detect_short_str_mosaic(&inv67, 1, 2000, true).is_empty());
+        let u300 = mk(300);
+        assert!(detect_short_str_mosaic(&u300.repeat(30), 1, 2000, true).is_empty());
+        // 15bp unit containing an internal 4bp sub-repeat (ACTG) must NOT be misclassified as 4bp
+        let u15 = "ACGTGACTGACTGAC";
+        let inv15 = format!("{}{}{}", u15.repeat(8), reverse_complement(&u15.repeat(2)), u15.repeat(8));
+        assert!(detect_short_str_mosaic(&inv15, 1, 2000, true).is_empty());
+
+        // 6bp alternating RC mosaic (TAGAGT / ACTCTA) must select 6bp cleanly (no 3bp false qualify, no +1 runner)
+        let u6 = "TAGAGT";
+        let rc6 = reverse_complement(u6);
+        let alt6 = format!("{}{}", u6, rc6).repeat(40);
+        let got6 = detect_short_str_mosaic(&alt6, 1, 2000, true);
+        assert_eq!(got6.len(), 1);
+        assert_eq!(got6[0].len(), 6);
+
+        // Diverged 3bp AAT mosaic (~12.5% deterministic SNVs, simulating ATAATA / seq_548) must stay 3bp
+        let mut s3_div = String::new();
+        let bases_all = [b'A', b'C', b'G', b'T'];
+        let mut st3 = 987654321u64;
+        for blk in 0..40 {
+            let unit = if blk % 2 == 0 { b"AAT" } else { b"ATT" };
+            for _cp in 0..8 {
+                for &b in unit {
+                    st3 = st3.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    if (st3 >> 56) < 32 {
+                        let cur_i = bases_all.iter().position(|&x| x == b).unwrap();
+                        s3_div.push(bases_all[(cur_i + 1 + ((st3 >> 8) as usize % 3)) % 4] as char);
+                    } else {
+                        s3_div.push(b as char);
+                    }
+                }
+            }
+        }
+        let got3 = detect_short_str_mosaic(&s3_div, 1, 2000, true);
+        assert!(!got3.is_empty());
+        assert_eq!(got3[0].len(), 3, "Expected 3bp AAT mosaic, got {got3:?}");
+        assert_eq!(got3[0], "AAT");
+
+        // 6bp X + rc_rot(X) unit (CCGTGA, seq_289) must return 6bp, NOT fake 3bp intra-monomer inversions
+        let inv6_xrc = format!("{}{}{}", "CCGTGA".repeat(15), "TCACGG".repeat(15), "CCGTGA".repeat(15));
+        let got_xrc = detect_short_str_mosaic(&inv6_xrc, 1, 2000, true);
+        assert!(!got_xrc.is_empty());
+        assert_eq!(got_xrc[0].len(), 6, "Expected 6bp on X+rc_rot(X) motif, got {got_xrc:?}");
+    }
+
+    #[test]
+    fn test_track_b_reverse_strand_refinement_preserves_motif() {
+        let bases = [b'A', b'C', b'G', b'T'];
+        let mut s = 20260401u64;
+        let mut raw = Vec::with_capacity(500);
+        for _ in 0..500 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            raw.push(bases[((s >> 60) & 3) as usize]);
+        }
+        let mut u500 = String::from_utf8(raw).unwrap();
+        let fwd_c = booth_canonicalize(&u500);
+        // Ensure strand_canonical_key(..., true) flips u500 to rc(u500) so we directly exercise
+        // the bug where pre-flipping before refinement aligned rc(motif) against + strand sequence.
+        if strand_canonical_key(&fwd_c, true) == fwd_c {
+            u500 = reverse_complement(&u500);
+        }
+        let rc500 = reverse_complement(&u500);
+        let u500_b = u500.as_bytes();
+        let rc500_b = rc500.as_bytes();
+
+        let mut seq = Vec::with_capacity(25 * 500);
+        for cp in 0..25 {
+            let src = if (10..15).contains(&cp) { rc500_b } else { u500_b };
+            for &b in src {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                if (s >> 56) < 20 {
+                    // ~7.8% deterministic substitutions
+                    let cur_i = bases.iter().position(|&x| x == b).unwrap();
+                    seq.push(bases[(cur_i + 1 + ((s >> 12) as usize % 3)) % 4]);
+                } else {
+                    seq.push(b);
+                }
+            }
+        }
+        let seq_str = String::from_utf8(seq).unwrap();
+        let cfg = DbgConfig {
+            auto: true,
+            reverse: true,
+            ..DbgConfig::default()
+        };
+        let (motifs, _dom_p) =
+            discover_motifs_track_b(&[("rev500".to_string(), seq_str)], &cfg);
+        assert!(!motifs.is_empty(), "Track B returned no motifs");
+        let top = &motifs[0].seq;
+        assert!(
+            (495..=505).contains(&top.len()),
+            "Expected motif length in 495..=505, got {}",
+            top.len()
+        );
+        let (dist, _) = crate::anno::cyclic_edit_distance_ds(top, &u500);
+        assert!(
+            dist < 15,
+            "Expected cyclic edit distance < 15 (~3%) to u500, got dist={dist} (len={})",
+            top.len()
         );
     }
 }

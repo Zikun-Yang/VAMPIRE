@@ -4,6 +4,7 @@ The CLI is exercised through subprocesses so each invocation gets a fresh
 logger/job directory, exactly like a real user run.
 """
 
+import gzip
 import os
 import re
 import subprocess
@@ -285,3 +286,100 @@ class TestGpuCli:
         )
         assert proc.returncode != 0
         assert "--gpu-strict" in proc.stderr
+
+
+class TestAnnoCliImprovements:
+    def test_anno_gzip_fasta_and_single_log_handler(self, tmp_path):
+        fa_gz = tmp_path / "loci.fa.gz"
+        with gzip.open(fa_gz, "wt", encoding="utf-8") as fh:
+            fh.write(">tr1\n" + "ATTGG" * 30 + "\n")
+
+        prefix = tmp_path / "gz_out"
+        proc = _run_cli(
+            ["anno", "-k", "5", "--skip-report", "--skip-h5ad", str(fa_gz), str(prefix)],
+            tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        motif_txt = Path(f"{prefix}.motif.tsv").read_text()
+        assert "ATTGG" in motif_txt
+
+        # main.py already attaches FileHandler to root logger; run_anno must not duplicate log lines
+        log_lines = Path(f"{prefix}.log").read_text().splitlines()
+        bye_lines = [ln for ln in log_lines if "Bye." in ln]
+        assert len(bye_lines) == 1, f"Duplicate log lines detected: {bye_lines}"
+
+    def test_anno_validation_errors(self, tmp_path):
+        fa = DATA_DIR / "002-5bp_perfect.fa"
+        for bad_flags, expected_msg in (
+            (["-t", "0"], "--threads must be >= 1"),
+            (["--seq-win-size", "100", "--seq-ovlp-size", "100"], "--seq-ovlp-size"),
+            (["--annotation-min-similarity", "1.5"], "--annotation-min-similarity"),
+            (["--lmin", "20", "--lmax", "10"], "--lmin"),
+        ):
+            proc = _run_cli(
+                ["anno", *bad_flags, "--skip-report", "--skip-h5ad", str(fa), str(tmp_path / "bad")],
+                tmp_path,
+            )
+            assert proc.returncode != 0
+            assert expected_msg in proc.stderr
+
+    def test_anno_use_raw_empty_annotation_no_crash(self, tmp_path):
+        fa = tmp_path / "short_rand.fa"
+        fa.write_text(">r1\nACGTAGCTA\n", encoding="utf-8")
+        prefix = tmp_path / "empty_raw"
+        proc = _run_cli(
+            [
+                "anno",
+                "--no-denovo",
+                "--use-raw",
+                "--skip-report",
+                "--skip-h5ad",
+                str(fa),
+                str(prefix),
+            ],
+            tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert Path(f"{prefix}.annotation.tsv").exists()
+        assert "skip generating _raw outputs" in Path(f"{prefix}.log").read_text()
+
+    def test_anno_annotation_min_similarity_filters(self, tmp_path):
+        unit = "ACGTAGTCATGCTAGCTGAT"  # 20 bp
+        # 2 mismatches per 20 bp copy -> 90% similarity
+        copy_90 = unit[:4] + ("A" if unit[4] != "A" else "T") + unit[5:12] + ("G" if unit[12] != "G" else "C") + unit[13:]
+        fa = tmp_path / "sim90.fa"
+        fa.write_text(">s1\n" + copy_90 * 8 + "\n", encoding="utf-8")
+        mfa = tmp_path / "ref.fa"
+        mfa.write_text(f">m20\n{unit}\n", encoding="utf-8")
+
+        pre_low = tmp_path / "low"
+        p_low = _run_cli(
+            [
+                "anno", "--no-denovo", "-m", str(mfa),
+                "--annotation-min-similarity", "0.6",
+                "--skip-report", "--skip-h5ad", str(fa), str(pre_low),
+            ],
+            tmp_path,
+        )
+        assert p_low.returncode == 0, p_low.stderr
+        assert any(
+            line.split("\t")[4] != "."
+            for line in Path(f"{pre_low}.annotation.tsv").read_text().splitlines()[1:]
+            if line.strip()
+        )
+
+        pre_high = tmp_path / "high"
+        p_high = _run_cli(
+            [
+                "anno", "--no-denovo", "-m", str(mfa),
+                "--annotation-min-similarity", "0.95",
+                "--skip-report", "--skip-h5ad", str(fa), str(pre_high),
+            ],
+            tmp_path,
+        )
+        assert p_high.returncode == 0, p_high.stderr
+        assert all(
+            line.split("\t")[4] == "."
+            for line in Path(f"{pre_high}.annotation.tsv").read_text().splitlines()[1:]
+            if line.strip()
+        )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import logging
 import resource
 import shutil
@@ -404,11 +405,19 @@ def make_raw(
 
 
 def _stream_fasta_records(path: Path | str) -> list[tuple[str, str]]:
-    """Fast streaming FASTA parser returning `(record_id, upper_seq)` tuples."""
+    """Fast streaming FASTA parser supporting plain and `.fa.gz` files, returning `(record_id, upper_seq)` tuples."""
+    p = Path(path)
+    with open(p, "rb") as probe:
+        is_gz = probe.read(2) == b"\x1f\x8b"
+    opener = (
+        gzip.open(p, "rt", encoding="utf-8", errors="replace")
+        if is_gz
+        else open(p, "r", encoding="utf-8", errors="replace")
+    )
     records: list[tuple[str, str]] = []
     cur_name: str | None = None
     chunks: list[str] = []
-    with open(path, "r") as fi:
+    with opener as fi:
         for line in fi:
             line = line.strip()
             if not line:
@@ -423,6 +432,63 @@ def _stream_fasta_records(path: Path | str) -> list[tuple[str, str]]:
     if cur_name is not None:
         records.append((cur_name, "".join(chunks)))
     return records
+
+
+def _validate_anno_cfg(cfg: dict[str, Any]) -> None:
+    """Validate CLI/library parameters for `vampire anno` early with clear errors."""
+    threads = int(cfg.get("threads", 1))
+    ksize = int(cfg.get("ksize", 9))
+    motifnum = int(cfg.get("motifnum", 100))
+    kmin = int(cfg.get("kmin", 1))
+    kratio = float(cfg.get("kratio", 0.0))
+    res_gb = int(cfg.get("resource", 50))
+    lmin = int(cfg.get("lmin", -1))
+    lmax = int(cfg.get("lmax", -1))
+    win = int(cfg.get("seq_win_size", 5000))
+    ovlp = int(cfg.get("seq_ovlp_size", 1000))
+    ann_sim = float(cfg.get("annotation_min_similarity", 0.6))
+    find_sim = float(cfg.get("finding_min_similarity", 0.5))
+    match_s = int(cfg.get("match_score", 2))
+    mis_p = int(cfg.get("mismatch_penalty", 4))
+    go_p = int(cfg.get("gap_open_penalty", 7))
+    ge_p = int(cfg.get("gap_extend_penalty", 4))
+
+    if threads < 1:
+        raise ValueError(f"--threads must be >= 1, got {threads}")
+    if ksize < 1:
+        raise ValueError(f"--ksize must be >= 1, got {ksize}")
+    if motifnum < 1:
+        raise ValueError(f"--motifnum must be >= 1, got {motifnum}")
+    if kmin < 1:
+        raise ValueError(f"--kmin must be >= 1, got {kmin}")
+    if not (0.0 <= kratio <= 1.0):
+        raise ValueError(f"--kratio must be in [0.0, 1.0], got {kratio}")
+    if res_gb < 1:
+        raise ValueError(f"--resource must be >= 1 GB, got {res_gb}")
+    if lmin != -1 and lmin < 1:
+        raise ValueError(f"--lmin must be -1 (auto) or >= 1, got {lmin}")
+    if lmax != -1 and lmax < 1:
+        raise ValueError(f"--lmax must be -1 (auto) or >= 1, got {lmax}")
+    if lmin > 0 and lmax > 0 and lmin > lmax:
+        raise ValueError(f"--lmin ({lmin}) must be <= --lmax ({lmax})")
+    if win < 1:
+        raise ValueError(f"--seq-win-size must be >= 1, got {win}")
+    if ovlp < 0:
+        raise ValueError(f"--seq-ovlp-size must be >= 0, got {ovlp}")
+    if ovlp >= win:
+        raise ValueError(f"--seq-ovlp-size ({ovlp}) must be < --seq-win-size ({win})")
+    if not (0.0 <= ann_sim <= 1.0):
+        raise ValueError(f"--annotation-min-similarity must be in [0.0, 1.0], got {ann_sim}")
+    if not (0.0 <= find_sim <= 1.0):
+        raise ValueError(f"--finding-min-similarity must be in [0.0, 1.0], got {find_sim}")
+    if match_s <= 0:
+        raise ValueError(f"--match-score must be > 0, got {match_s}")
+    if mis_p < 0:
+        raise ValueError(f"--mismatch-penalty must be >= 0, got {mis_p}")
+    if go_p < 0:
+        raise ValueError(f"--gap-open-penalty must be >= 0, got {go_p}")
+    if ge_p < 0:
+        raise ValueError(f"--gap-extend-penalty must be >= 0, got {ge_p}")
 
 
 def run_anno(cfg: dict[str, Any]) -> None:
@@ -444,19 +510,28 @@ def run_anno(cfg: dict[str, Any]) -> None:
     JOB_DIR = str(cfg["job_dir"])
     Path(JOB_DIR).mkdir(parents=True, exist_ok=True)
     log_path = Path(JOB_DIR) / "log.log"
-    file_handler = logging.FileHandler(log_path, mode="a")
-    file_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
-    root_logger = logging.getLogger("vampire")
-    root_logger.addHandler(file_handler)
+    resolved_log = log_path.resolve()
+    root_has_log = any(
+        isinstance(h, logging.FileHandler)
+        and Path(h.baseFilename).resolve() == resolved_log
+        for h in logging.getLogger().handlers
+    )
+    vampire_logger = logging.getLogger("vampire")
+    file_handler: logging.FileHandler | None = None
+    if not root_has_log:
+        file_handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+        file_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
+        vampire_logger.addHandler(file_handler)
 
     try:
+        _validate_anno_cfg(cfg)
         MATCH_SCORE = int(cfg.get("match_score", 2))
         MISMATCH_PENALTY = int(cfg.get("mismatch_penalty", 4))
         GAP_OPEN_PENALTY = int(cfg.get("gap_open_penalty", 7))
         GAP_EXTEND_PENALTY = int(cfg.get("gap_extend_penalty", 4))
         SEQ_WIN_SIZE = int(cfg.get("seq_win_size", 5000))
         SEQ_OVLP_SIZE = int(cfg.get("seq_ovlp_size", 1000))
-        THREADS = max(1, int(cfg.get("threads", 1)))
+        THREADS = int(cfg.get("threads", 1))
         CFG = cfg
 
         try:
@@ -531,6 +606,7 @@ def run_anno(cfg: dict[str, Any]) -> None:
             gpu=bool(cfg.get("gpu", False)),
             gpu_strict=bool(cfg.get("gpu_strict", False)),
         )
+        logger.info(f"Effective ksize: {res.auto_ksize}")
 
         motif_df = pl.DataFrame(
             {
@@ -642,36 +718,40 @@ def run_anno(cfg: dict[str, Any]) -> None:
             logger.warning("No motif is annotated, skip generating h5ad file")
 
         if cfg.get("use_raw", False):
-            raw_anno_df, raw_concise_df, raw_motif_df, raw_dist_df = make_raw(
-                anno_df,
-                concise_df,
-                motif_df,
-                dist_df,
-                match_score=MATCH_SCORE,
-                mismatch_penalty=MISMATCH_PENALTY,
-                gap_open_penalty=GAP_OPEN_PENALTY,
-                gap_extend_penalty=GAP_EXTEND_PENALTY,
-            )
-            raw_anno_df.write_csv(f"{cfg['prefix']}_raw.annotation.tsv", separator="\t", null_value=".")
-            raw_concise_df.write_csv(f"{cfg['prefix']}_raw.concise.tsv", separator="\t", null_value=".")
-            raw_motif_df.write_csv(f"{cfg['prefix']}_raw.motif.tsv", separator="\t", null_value=".")
-            raw_dist_df.write_csv(f"{cfg['prefix']}_raw.distance.tsv", separator="\t", null_value=".")
-            logger.info(
-                f"Wrote {cfg['prefix']}_raw.annotation.tsv, {cfg['prefix']}_raw.concise.tsv, "
-                f"{cfg['prefix']}_raw.motif.tsv, {cfg['prefix']}_raw.distance.tsv"
-            )
-            if not cfg.get("skip_h5ad", False):
-                import vampire as vp
+            if is_empty:
+                logger.warning("No motif is annotated, skip generating _raw outputs")
+            else:
+                raw_anno_df, raw_concise_df, raw_motif_df, raw_dist_df = make_raw(
+                    anno_df,
+                    concise_df,
+                    motif_df,
+                    dist_df,
+                    match_score=MATCH_SCORE,
+                    mismatch_penalty=MISMATCH_PENALTY,
+                    gap_open_penalty=GAP_OPEN_PENALTY,
+                    gap_extend_penalty=GAP_EXTEND_PENALTY,
+                )
+                raw_anno_df.write_csv(f"{cfg['prefix']}_raw.annotation.tsv", separator="\t", null_value=".")
+                raw_concise_df.write_csv(f"{cfg['prefix']}_raw.concise.tsv", separator="\t", null_value=".")
+                raw_motif_df.write_csv(f"{cfg['prefix']}_raw.motif.tsv", separator="\t", null_value=".")
+                raw_dist_df.write_csv(f"{cfg['prefix']}_raw.distance.tsv", separator="\t", null_value=".")
+                logger.info(
+                    f"Wrote {cfg['prefix']}_raw.annotation.tsv, {cfg['prefix']}_raw.concise.tsv, "
+                    f"{cfg['prefix']}_raw.motif.tsv, {cfg['prefix']}_raw.distance.tsv"
+                )
+                if not cfg.get("skip_h5ad", False):
+                    import vampire as vp
 
-                raw_adata = vp.anno.pp.read_anno(f"{cfg['prefix']}_raw.annotation.tsv")
-                raw_adata = vp.anno.pp.markdup(raw_adata)
-                raw_adata.write(f"{cfg['prefix']}_raw.h5ad")
-                logger.info(f"Wrote {cfg['prefix']}_raw.h5ad")
+                    raw_adata = vp.anno.pp.read_anno(f"{cfg['prefix']}_raw.annotation.tsv")
+                    raw_adata = vp.anno.pp.markdup(raw_adata)
+                    raw_adata.write(f"{cfg['prefix']}_raw.h5ad")
+                    logger.info(f"Wrote {cfg['prefix']}_raw.h5ad")
 
         if not cfg.get("skip_report", False) and not is_empty:
             from vampire._report_utils import make_report, make_stats
 
             report_cfg = dict(cfg)
+            report_cfg["ksize"] = res.auto_ksize
             report_cfg["time_used"] = TIME_USED
             report_cfg["subcommand"] = "anno"
             if adata is not None:
@@ -688,7 +768,8 @@ def run_anno(cfg: dict[str, Any]) -> None:
 
         logger.info("Bye.")
     finally:
-        root_logger.removeHandler(file_handler)
-        file_handler.close()
+        if file_handler is not None:
+            vampire_logger.removeHandler(file_handler)
+            file_handler.close()
         if log_path.exists():
             shutil.copy2(log_path, f"{cfg['prefix']}.log")
