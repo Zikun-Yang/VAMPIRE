@@ -123,3 +123,113 @@ def anno_sequences(
     gpu: bool = False,
     gpu_strict: bool = False,
 ) -> PyAnnoResult: ...
+
+class PySimCopy:
+    start: int
+    end: int
+    motif_id: int
+    ref_motif: str
+    orientation: str
+    sequence: str
+    cigar: str
+    n_sub: int
+    n_ins: int
+    n_del: int
+
+class PySimBlock:
+    start: int
+    end: int
+    motif_id: int
+    motif: str
+    orientation: str
+    copy_number: float
+    ref_length: int
+    actual_length: int
+
+class PySimStats:
+    total_length: int
+    tr_length: int
+    n_copies: int
+    n_empty_copies: int
+    n_ref_bases: int
+    n_decisions: int
+    n_sub: int
+    n_ts: int
+    n_tv: int
+    n_ins_bases: int
+    n_del_bases: int
+    n_ins_events: int
+    n_del_events: int
+
+class PySimSequence:
+    chrom: str
+    sequence: str
+    tr_start: int
+    tr_end: int
+    blocks: list[PySimBlock]
+    copies: list[PySimCopy]
+    stats: PySimStats
+
+class PySimResult:
+    sequences: list[PySimSequence]
+    stats: PySimStats
+
+def simulate_tr(
+    motifs: list[str],
+    length: int | None = None,
+    copy_number: float | None = None,
+    mode: str = "block",
+    weights: list[float] | None = None,
+    blocks: int | None = None,
+    min_block_copies: int = 2,
+    pattern: list[tuple[int, bool, float]] | None = None,
+    sub_rate: float = 0.0,
+    ins_rate: float = 0.0,
+    del_rate: float = 0.0,
+    indel_ext_prob: float = 0.0,
+    max_indel_len: int | None = None,
+    ts_tv: float = 0.5,
+    keep_nonempty_copy: bool = False,
+    revcomp_prob: float = 0.0,
+    num_seqs: int = 1,
+    length_sd: float = 0.0,
+    copy_sd: float = 0.0,
+    flank_left: int = 0,
+    flank_right: int = 0,
+    flank_gc: float = 0.5,
+    seed: int = 42,
+    name_prefix: str = "sim",
+    threads: int = 1,
+    collect_copies: bool = True,
+) -> PySimResult: ...
+
+def simulate_tr_to_files(
+    prefix: str,
+    motifs: list[str],
+    length: int | None = None,
+    copy_number: float | None = None,
+    mode: str = "block",
+    weights: list[float] | None = None,
+    blocks: int | None = None,
+    min_block_copies: int = 2,
+    pattern: list[tuple[int, bool, float]] | None = None,
+    sub_rate: float = 0.0,
+    ins_rate: float = 0.0,
+    del_rate: float = 0.0,
+    indel_ext_prob: float = 0.0,
+    max_indel_len: int | None = None,
+    ts_tv: float = 0.5,
+    keep_nonempty_copy: bool = False,
+    revcomp_prob: float = 0.0,
+    num_seqs: int = 1,
+    length_sd: float = 0.0,
+    copy_sd: float = 0.0,
+    flank_left: int = 0,
+    flank_right: int = 0,
+    flank_gc: float = 0.5,
+    seed: int = 42,
+    name_prefix: str = "sim",
+    threads: int = 1,
+    one_based: bool = False,
+    skip_anno: bool = False,
+) -> PySimStats: ...

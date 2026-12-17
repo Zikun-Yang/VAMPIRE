@@ -229,20 +229,90 @@ def main():
     # ------------------------------------------------------------
     # generator
     # ------------------------------------------------------------
-    parser_generator = subparsers.add_parser("generator",
-                                            description="VAMPIRE generator\n"
-                                                        "Usage: vampire generator -m <motif> -l <length> -r <mutation_rate> -s <seed> -p <prefix>\n"
-                                                        "For example: vampire generator -m GGC -l 1000 -r 0 -p <prefix>\n"
-                                                        "             vampire generator -m GGC GGT -l 1000 -r 0 -p <prefix>\n",
-                                            formatter_class=argparse.RawTextHelpFormatter,
-                                            help="Generate tandem repeat sequences from reference motifs")
-    parser_generator.add_argument("-m", "--motifs", required=True, type=str, nargs="+", help="Input motif(s)")
-    parser_generator.add_argument("-l", "--length", default=1000, type=int, help="Length of simulated tandem repeat")
-    parser_generator.add_argument("-r", "--mutation-rate", default=0, type=float, help="Mutation rate, 0 - 1")
-    parser_generator.add_argument("-s", "--seed", default=42, type=int, help="Random seed, DEFAULT: 42")
-    parser_generator.add_argument("-p", "--prefix", required=True, type=str, help="Output prefix")
-    parser_generator.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
-    parser_generator.add_argument("--debug", action="store_true", help="Output debug info [False]")
+    parser_generator = subparsers.add_parser(
+        "generator",
+        description=(
+            "VAMPIRE generator — Rust-accelerated tandem repeat (TR) dataset simulator.\n\n"
+            "Usage:\n"
+            "  vampire generator -m <motif> ... -p <prefix> [options]\n\n"
+            "Examples:\n"
+            "  # 1. Pure single-motif TR (1000 bp)\n"
+            "  vampire generator -m GGC -l 1000 -r 0 -p sim\n\n"
+            "  # 2. Ordered multi-motif TR with 3:1 weights and 5% mutation\n"
+            "  vampire generator -m GGC GGT --mode ordered --weights 3 1 -l 5000 -r 0.05 -p sim\n\n"
+            "  # 3. HOR with fine-grained rates, mean 2 bp indels, and human-like Ts/Tv\n"
+            "  vampire generator -m AACGTT AACGGT --mode hor -c 100 \\\n"
+            "      --sub-rate 0.04 --ins-rate 0.01 --del-rate 0.01 --indel-ext-prob 0.5 --ts-tv 2.0 -p hor\n\n"
+            "  # 4. Custom block recipe (with reverse-strand block), flanks, and 20 haplotypes\n"
+            "  vampire generator -m GGC GGT --pattern 0:30,1:15,-0:20 \\\n"
+            "      --flank-left 500 --flank-right 500 -n 20 -t 4 -p pop"
+        ),
+        epilog=(
+            "Output files (written under <prefix>):\n"
+            "  <prefix>.fa              60 bp wrapped FASTA sequence(s)\n"
+            "  <prefix>.anno.tsv        Per-copy ground truth (source motif, orientation, extended CIGAR =/X/I/D)\n"
+            "  <prefix>.anno_woMut.tsv  Per-block ground truth (coordinates, motif, true copyNumber)\n"
+            "  <prefix>.bed             0-based half-open BED6 interval(s) of each TR locus\n\n"
+            "Indel length quick reference (--indel-ext-prob p -> mean length = 1/(1-p)):\n"
+            "  p=0.0 -> 1.0 bp | p=0.2 -> 1.25 bp | p=0.5 -> 2.0 bp | p=0.75 -> 4.0 bp | p=0.8 -> 5.0 bp | p=0.9 -> 10.0 bp"
+        ),
+        formatter_class=argparse.RawTextHelpFormatter,
+        help="Generate simulated tandem repeat datasets from reference motifs",
+    )
+
+    gen_io = parser_generator.add_argument_group("I/O Options")
+    gen_io.add_argument("-m", "--motifs", required=True, type=str, nargs="+", metavar="MOTIF", help="One or more input motifs (A/C/G/T, case-insensitive)")
+    gen_io.add_argument("-p", "--prefix", required=True, type=str, metavar="PREFIX", help="Output path prefix (parent directories created automatically)")
+    gen_io.add_argument("--name", type=str, default=None, metavar="STR", help="FASTA sequence ID prefix (<name> or <name>_1..N) [basename(prefix)]")
+    gen_io.add_argument("--coord-system", dest="coord_system", choices=["0-based", "1-based"], default="0-based", help="Annotation TSV coordinates: 0-based (half-open) or 1-based (closed, matches anno/scan) [0-based]")
+    gen_io.add_argument("--skip-anno", dest="skip_anno", action="store_true", default=False, help="Only write <prefix>.fa, skip TSV and BED files [False]")
+
+    gen_struct = parser_generator.add_argument_group("Size & Structure Options")
+    gen_struct.add_argument("-l", "--length", default=None, type=int, metavar="BP", help="Exact target TR length in bp (mutually exclusive with -c/--pattern) [1000]")
+    gen_struct.add_argument("-c", "--copy-number", dest="copy_number", default=None, type=float, metavar="FLOAT", help="Target TR copy number, float allowed (mutually exclusive with -l/--pattern) [None]")
+    gen_struct.add_argument(
+        "--mode",
+        choices=["block", "ordered", "interleaved", "hor", "pattern"],
+        default="block",
+        help=(
+            "Multi-motif layout mode [block]:\n"
+            "  block       - random contiguous blocks (motif-aligned, no adjacent duplicates)\n"
+            "  ordered     - contiguous blocks in input motif order\n"
+            "  interleaved - per-copy weighted random mixing\n"
+            "  hor         - cyclic higher-order repeat (M0 M1 ... Mk-1)\n"
+            "  pattern     - exact custom recipe specified via --pattern"
+        ),
+    )
+    gen_struct.add_argument("--weights", type=float, nargs="+", default=None, metavar="W", help="Relative motif weights (> 0, count must match -m) [uniform]")
+    gen_struct.add_argument("--blocks", type=int, default=None, metavar="INT", help="Number of blocks in 'block' mode [auto]")
+    gen_struct.add_argument("--min-block-copies", dest="min_block_copies", type=int, default=2, metavar="INT", help="Minimum copies per block in 'block' mode [2]")
+    gen_struct.add_argument("--pattern", type=str, default=None, metavar="SPEC", help="Exact recipe '<idx>:<copies>,...' (prefix '-' for reverse strand, e.g. '0:20,1:10,-0:15') [None]")
+    gen_struct.add_argument("--revcomp-prob", dest="revcomp_prob", type=float, default=0.0, metavar="PROB", help="Probability in [0, 1] of reverse-complement orientation per block/sequence [0.0]")
+
+    gen_mut = parser_generator.add_argument_group("Mutation Model Options")
+    gen_mut.add_argument("-r", "--mutation-rate", dest="mutation_rate", default=None, type=float, metavar="RATE", help="Shortcut total mutation event rate in [0, 1] (mutually exclusive with --sub/ins/del-rate) [0.0]")
+    gen_mut.add_argument("--indel-ratio", dest="indel_ratio", default=0.2, type=float, metavar="FRAC", help="Indel share f in shortcut -r mode: sub=r*(1-f), ins=del=r*f/2 (0.0 = sub only) [0.2]")
+    gen_mut.add_argument("--sub-rate", dest="sub_rate", default=None, type=float, metavar="RATE", help="Fine-grained substitution event rate in [0, 1] (sub+del <= 1; unspecified rates default to 0) [None]")
+    gen_mut.add_argument("--ins-rate", dest="ins_rate", default=None, type=float, metavar="RATE", help="Fine-grained insertion event initiation rate in [0, 1] [None]")
+    gen_mut.add_argument("--del-rate", dest="del_rate", default=None, type=float, metavar="RATE", help="Fine-grained deletion event initiation rate in [0, 1] [None]")
+    gen_mut.add_argument("--indel-ext-prob", dest="indel_ext_prob", default=0.0, type=float, metavar="PROB", help="Geometric indel extension prob p in [0, 0.95); mean len = 1/(1-p) (0.0->1bp, 0.5->2bp, 0.75->4bp) [0.0]")
+    gen_mut.add_argument("--max-indel-len", dest="max_indel_len", default=None, type=int, metavar="BP", help="Optional hard cap on single indel length (>= 1) [None]")
+    gen_mut.add_argument("--ts-tv", dest="ts_tv", default=0.5, type=float, metavar="RATIO", help="Literal transition/transversion ratio Ts/Tv (> 0; 0.5 = uniform, 2.0 = human-like) [0.5]")
+    gen_mut.add_argument("--keep-nonempty-copy", dest="keep_nonempty_copy", action="store_true", default=False, help="Keep >= 1 bp per copy under high deletion rates (may truncate deletions on short motifs) [False]")
+
+    gen_pop = parser_generator.add_argument_group("Population & Flanking Options")
+    gen_pop.add_argument("-n", "--num-seqs", dest="num_seqs", type=int, default=1, metavar="INT", help="Number of independent sequences/haplotypes to generate [1]")
+    gen_pop.add_argument("--length-sd", dest="length_sd", type=float, default=0.0, metavar="BP", help="Std dev of TR length across sequences (-l mode, -n > 1) [0.0]")
+    gen_pop.add_argument("--copy-sd", dest="copy_sd", type=float, default=0.0, metavar="FLOAT", help="Std dev of TR copy number across sequences (-c mode, -n > 1) [0.0]")
+    gen_pop.add_argument("--flank-left", dest="flank_left", type=int, default=0, metavar="BP", help="Random non-repetitive left flanking DNA length in bp [0]")
+    gen_pop.add_argument("--flank-right", dest="flank_right", type=int, default=0, metavar="BP", help="Random non-repetitive right flanking DNA length in bp [0]")
+    gen_pop.add_argument("--flank-gc", dest="flank_gc", type=float, default=0.5, metavar="FRAC", help="GC content of random flanking DNA in [0, 1] [0.5]")
+
+    gen_general = parser_generator.add_argument_group("General Options")
+    gen_general.add_argument("-s", "--seed", default=42, type=int, metavar="INT", help="Random seed (>= 0, deterministic & thread-count independent) [42]")
+    gen_general.add_argument("-t", "--thread", "--threads", dest="threads", type=int, default=1, metavar="INT", help="Number of CPU threads for multi-sequence generation [1]")
+    gen_general.add_argument("-j", "--job", type=str, default=None, metavar="DIR", help="Job directory for temporary log files [None]")
+    gen_general.add_argument("--debug", action="store_true", help="Output debug logs and keep job directory [False]")
 
     # ------------------------------------------------------------
     # evaluate

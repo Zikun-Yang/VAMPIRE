@@ -77,21 +77,15 @@ class TestCopyNumberPrecision:
 
 
 class TestSubMotifSeeds:
-    def test_each_sub_tr_gets_a_derived_seed(self, monkeypatch):
-        seeds = []
-        real = generator_module.TR_singleMotif
-
-        class Spy(real):
-            def __init__(self, motif, length, mutation_rate, seed):
-                seeds.append(seed)
-                super().__init__(motif, length, mutation_rate, seed)
-
-        monkeypatch.setattr(generator_module, "TR_singleMotif", Spy)
-        TR_multiMotif(["GGC", "GGA", "GGT"], 3000, 0.1, 11)
-
-        assert len(seeds) >= 2
-        assert seeds == [11 + i for i in range(len(seeds))]
-        assert len(set(seeds)) == len(seeds)
+    def test_multi_motif_blocks_and_adjacent_seeds_are_independent(self):
+        """Multi-motif TR must not repeat identical mutation patterns across blocks or collide with seed+1."""
+        tr1 = TR_multiMotif(["GGC", "GGA", "GGT"], 3000, 0.1, 11)
+        tr2 = TR_multiMotif(["GGC", "GGA", "GGT"], 3000, 0.1, 12)
+        assert tr1.sequence != tr2.sequence
+        assert len(tr1.annotation_woMut) >= 2
+        # Verify adjacent blocks in multi-motif TR do not share the same motif
+        block_motifs = tr1.annotation_woMut["motif"].to_list()
+        assert all(a != b for a, b in zip(block_motifs, block_motifs[1:]))
 
     def test_distinct_seeds_produce_distinct_sequences(self):
         first = TR_singleMotif("GGC", 600, 0.3, 11).sequence

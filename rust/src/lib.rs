@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 pub mod anno;
@@ -9,6 +9,7 @@ pub mod dp;
 pub mod scan;
 pub mod seed;
 pub mod seq;
+pub mod sim;
 
 #[pyfunction]
 fn core_version() -> &'static str {
@@ -441,6 +442,401 @@ fn anno_sequences(
     })
 }
 
+#[pyclass(get_all)]
+#[derive(Clone, Debug)]
+struct PySimCopy {
+    start: usize,
+    end: usize,
+    motif_id: usize,
+    ref_motif: String,
+    orientation: String,
+    sequence: String,
+    cigar: String,
+    n_sub: usize,
+    n_ins: usize,
+    n_del: usize,
+}
+
+#[pyclass(get_all)]
+#[derive(Clone, Debug)]
+struct PySimBlock {
+    start: usize,
+    end: usize,
+    motif_id: usize,
+    motif: String,
+    orientation: String,
+    copy_number: f64,
+    ref_length: usize,
+    actual_length: usize,
+}
+
+#[pyclass(get_all)]
+#[derive(Clone, Debug)]
+struct PySimStats {
+    total_length: usize,
+    tr_length: usize,
+    n_copies: usize,
+    n_empty_copies: usize,
+    n_ref_bases: usize,
+    n_decisions: usize,
+    n_sub: usize,
+    n_ts: usize,
+    n_tv: usize,
+    n_ins_bases: usize,
+    n_del_bases: usize,
+    n_ins_events: usize,
+    n_del_events: usize,
+}
+
+impl From<sim::SimStats> for PySimStats {
+    fn from(s: sim::SimStats) -> Self {
+        Self {
+            total_length: s.total_length,
+            tr_length: s.tr_length,
+            n_copies: s.n_copies,
+            n_empty_copies: s.n_empty_copies,
+            n_ref_bases: s.n_ref_bases,
+            n_decisions: s.n_decisions,
+            n_sub: s.n_sub,
+            n_ts: s.n_ts,
+            n_tv: s.n_tv,
+            n_ins_bases: s.n_ins_bases,
+            n_del_bases: s.n_del_bases,
+            n_ins_events: s.n_ins_events,
+            n_del_events: s.n_del_events,
+        }
+    }
+}
+
+#[pyclass(get_all)]
+#[derive(Clone, Debug)]
+struct PySimSequence {
+    chrom: String,
+    sequence: String,
+    tr_start: usize,
+    tr_end: usize,
+    blocks: Vec<PySimBlock>,
+    copies: Vec<PySimCopy>,
+    stats: PySimStats,
+}
+
+#[pyclass(get_all)]
+#[derive(Clone, Debug)]
+struct PySimResult {
+    sequences: Vec<PySimSequence>,
+    stats: PySimStats,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sim_config(
+    motifs: Vec<String>,
+    length: Option<usize>,
+    copy_number: Option<f64>,
+    mode: &str,
+    weights: Option<Vec<f64>>,
+    blocks: Option<usize>,
+    min_block_copies: usize,
+    pattern: Option<Vec<(usize, bool, f64)>>,
+    sub_rate: f64,
+    ins_rate: f64,
+    del_rate: f64,
+    indel_ext_prob: f64,
+    max_indel_len: Option<usize>,
+    ts_tv: f64,
+    keep_nonempty_copy: bool,
+    revcomp_prob: f64,
+    num_seqs: usize,
+    length_sd: f64,
+    copy_sd: f64,
+    flank_left: usize,
+    flank_right: usize,
+    flank_gc: f64,
+    seed: u64,
+    name_prefix: String,
+    threads: usize,
+    collect_copies: bool,
+) -> PyResult<sim::SimConfig> {
+    let parsed_mode = sim::LayoutMode::parse(mode).map_err(PyValueError::new_err)?;
+    let n_motifs = motifs.len();
+    let weights_vec = weights.unwrap_or_else(|| vec![1.0; n_motifs]);
+    let pattern_vec = pattern
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(motif_id, is_rc, copies)| sim::PatternItem {
+            motif_id,
+            is_rc,
+            copies,
+        })
+        .collect();
+
+    Ok(sim::SimConfig {
+        motifs,
+        length,
+        copy_number,
+        mode: parsed_mode,
+        weights: weights_vec,
+        blocks,
+        min_block_copies,
+        pattern: pattern_vec,
+        sub_rate,
+        ins_rate,
+        del_rate,
+        indel_ext_prob,
+        max_indel_len,
+        ts_tv,
+        keep_nonempty_copy,
+        revcomp_prob,
+        num_seqs,
+        length_sd,
+        copy_sd,
+        flank_left,
+        flank_right,
+        flank_gc,
+        seed,
+        name_prefix,
+        threads,
+        collect_copies,
+    })
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    motifs,
+    length = None,
+    copy_number = None,
+    mode = "block",
+    weights = None,
+    blocks = None,
+    min_block_copies = 2,
+    pattern = None,
+    sub_rate = 0.0,
+    ins_rate = 0.0,
+    del_rate = 0.0,
+    indel_ext_prob = 0.0,
+    max_indel_len = None,
+    ts_tv = 0.5,
+    keep_nonempty_copy = false,
+    revcomp_prob = 0.0,
+    num_seqs = 1,
+    length_sd = 0.0,
+    copy_sd = 0.0,
+    flank_left = 0,
+    flank_right = 0,
+    flank_gc = 0.5,
+    seed = 42,
+    name_prefix = "sim",
+    threads = 1,
+    collect_copies = true,
+))]
+fn simulate_tr(
+    py: Python<'_>,
+    motifs: Vec<String>,
+    length: Option<usize>,
+    copy_number: Option<f64>,
+    mode: &str,
+    weights: Option<Vec<f64>>,
+    blocks: Option<usize>,
+    min_block_copies: usize,
+    pattern: Option<Vec<(usize, bool, f64)>>,
+    sub_rate: f64,
+    ins_rate: f64,
+    del_rate: f64,
+    indel_ext_prob: f64,
+    max_indel_len: Option<usize>,
+    ts_tv: f64,
+    keep_nonempty_copy: bool,
+    revcomp_prob: f64,
+    num_seqs: usize,
+    length_sd: f64,
+    copy_sd: f64,
+    flank_left: usize,
+    flank_right: usize,
+    flank_gc: f64,
+    seed: u64,
+    name_prefix: &str,
+    threads: usize,
+    collect_copies: bool,
+) -> PyResult<PySimResult> {
+    let cfg = build_sim_config(
+        motifs,
+        length,
+        copy_number,
+        mode,
+        weights,
+        blocks,
+        min_block_copies,
+        pattern,
+        sub_rate,
+        ins_rate,
+        del_rate,
+        indel_ext_prob,
+        max_indel_len,
+        ts_tv,
+        keep_nonempty_copy,
+        revcomp_prob,
+        num_seqs,
+        length_sd,
+        copy_sd,
+        flank_left,
+        flank_right,
+        flank_gc,
+        seed,
+        name_prefix.to_string(),
+        threads,
+        collect_copies,
+    )?;
+
+    let res = py
+        .allow_threads(move || sim::simulate_tr_rs(&cfg))
+        .map_err(PyValueError::new_err)?;
+
+    Ok(PySimResult {
+        sequences: res
+            .sequences
+            .into_iter()
+            .map(|s| PySimSequence {
+                chrom: s.chrom,
+                sequence: s.sequence,
+                tr_start: s.tr_start,
+                tr_end: s.tr_end,
+                blocks: s
+                    .blocks
+                    .into_iter()
+                    .map(|b| PySimBlock {
+                        start: b.start,
+                        end: b.end,
+                        motif_id: b.motif_id,
+                        motif: b.motif,
+                        orientation: b.orientation,
+                        copy_number: b.copy_number,
+                        ref_length: b.ref_length,
+                        actual_length: b.actual_length,
+                    })
+                    .collect(),
+                copies: s
+                    .copies
+                    .into_iter()
+                    .map(|c| PySimCopy {
+                        start: c.start,
+                        end: c.end,
+                        motif_id: c.motif_id,
+                        ref_motif: c.ref_motif,
+                        orientation: c.orientation,
+                        sequence: c.sequence,
+                        cigar: c.cigar,
+                        n_sub: c.n_sub,
+                        n_ins: c.n_ins,
+                        n_del: c.n_del,
+                    })
+                    .collect(),
+                stats: s.stats.into(),
+            })
+            .collect(),
+        stats: res.stats.into(),
+    })
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    prefix,
+    motifs,
+    length = None,
+    copy_number = None,
+    mode = "block",
+    weights = None,
+    blocks = None,
+    min_block_copies = 2,
+    pattern = None,
+    sub_rate = 0.0,
+    ins_rate = 0.0,
+    del_rate = 0.0,
+    indel_ext_prob = 0.0,
+    max_indel_len = None,
+    ts_tv = 0.5,
+    keep_nonempty_copy = false,
+    revcomp_prob = 0.0,
+    num_seqs = 1,
+    length_sd = 0.0,
+    copy_sd = 0.0,
+    flank_left = 0,
+    flank_right = 0,
+    flank_gc = 0.5,
+    seed = 42,
+    name_prefix = "sim",
+    threads = 1,
+    one_based = false,
+    skip_anno = false,
+))]
+fn simulate_tr_to_files(
+    py: Python<'_>,
+    prefix: &str,
+    motifs: Vec<String>,
+    length: Option<usize>,
+    copy_number: Option<f64>,
+    mode: &str,
+    weights: Option<Vec<f64>>,
+    blocks: Option<usize>,
+    min_block_copies: usize,
+    pattern: Option<Vec<(usize, bool, f64)>>,
+    sub_rate: f64,
+    ins_rate: f64,
+    del_rate: f64,
+    indel_ext_prob: f64,
+    max_indel_len: Option<usize>,
+    ts_tv: f64,
+    keep_nonempty_copy: bool,
+    revcomp_prob: f64,
+    num_seqs: usize,
+    length_sd: f64,
+    copy_sd: f64,
+    flank_left: usize,
+    flank_right: usize,
+    flank_gc: f64,
+    seed: u64,
+    name_prefix: &str,
+    threads: usize,
+    one_based: bool,
+    skip_anno: bool,
+) -> PyResult<PySimStats> {
+    let cfg = build_sim_config(
+        motifs,
+        length,
+        copy_number,
+        mode,
+        weights,
+        blocks,
+        min_block_copies,
+        pattern,
+        sub_rate,
+        ins_rate,
+        del_rate,
+        indel_ext_prob,
+        max_indel_len,
+        ts_tv,
+        keep_nonempty_copy,
+        revcomp_prob,
+        num_seqs,
+        length_sd,
+        copy_sd,
+        flank_left,
+        flank_right,
+        flank_gc,
+        seed,
+        name_prefix.to_string(),
+        threads,
+        !skip_anno,
+    )?;
+    let prefix_owned = prefix.to_string();
+
+    let stats = py
+        .allow_threads(move || sim::simulate_tr_to_files_rs(&cfg, &prefix_owned, one_based, skip_anno))
+        .map_err(PyValueError::new_err)?;
+
+    Ok(stats.into())
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(core_version, m)?)?;
@@ -457,6 +853,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(phase_difference, m)?)?;
     m.add_function(wrap_pyfunction!(compute_motif_distances, m)?)?;
     m.add_function(wrap_pyfunction!(cuda_info, m)?)?;
+    m.add_function(wrap_pyfunction!(simulate_tr, m)?)?;
+    m.add_function(wrap_pyfunction!(simulate_tr_to_files, m)?)?;
     m.add_class::<PyScanHit>()?;
     m.add_class::<PyScanStats>()?;
     m.add_class::<PyAnnoMotif>()?;
@@ -464,5 +862,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAnnoRow>()?;
     m.add_class::<PyAnnoConciseRow>()?;
     m.add_class::<PyAnnoResult>()?;
+    m.add_class::<PySimCopy>()?;
+    m.add_class::<PySimBlock>()?;
+    m.add_class::<PySimStats>()?;
+    m.add_class::<PySimSequence>()?;
+    m.add_class::<PySimResult>()?;
     Ok(())
 }
