@@ -1,15 +1,23 @@
 # Basics
 
 ```{toctree}
-:hidden:
+:hidden: true
 :maxdepth: 1
 
+cli_workflow
 wdr7_analysis
 cen1_analysis
 ```
 
-::::{grid} 1 2 2 2
+::::{grid} 1 2 3 3
 :gutter: 2
+
+:::{grid-item-card} CLI Quickstart & Parameter Guide
+:link: cli_workflow
+:link-type: doc
+
+Hands-on guide to choosing VAMPIRE CLI commands and tuning parameters for your task.
+:::
 
 :::{grid-item-card} STR/VNTR analysis across populations
 :link: wdr7_analysis

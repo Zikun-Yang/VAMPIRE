@@ -526,8 +526,9 @@ def haplotype_neighbor(
     Build a fused kNN graph from aligned motif arrays for haplotype analysis.
 
     Computes the requested pairwise distance matrices from aligned motif
-    arrays, converts each into an adaptive kNN similarity graph, fuses the
-    graphs, and stores the fused connectivities in ``adata.obsp``.
+    arrays, combines them in distance space (after median non-zero rescaling),
+    converts the combined distance matrix into an order-invariant adaptive
+    kNN similarity graph, and stores the connectivities in ``adata.obsp``.
 
     Parameters
     ----------

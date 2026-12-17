@@ -366,11 +366,19 @@ def read_anno(
     Parameters
     ----------
     file : str
-        Path to the input annotation result file. e.g. example.annotation.tsv
-    use_raw: bool
-        Whether to read the real sequences instead of annotated motifs.
-        This may dramatically increase the number of motifs. 
-        Default is False.
+        Path to the input annotation result file, e.g. ``example.annotation.tsv``.
+    use_raw : bool, default=False
+        Whether to build the motif catalog from the observed copy sequences
+        instead of the canonicalized motifs. This preserves rare variants
+        but may substantially increase the number of motifs.
+    match_score : int, default=2
+        Match score used when computing pairwise distances in ``use_raw=True`` mode.
+    mismatch_penalty : int, default=4
+        Mismatch penalty used when computing pairwise distances in ``use_raw=True`` mode.
+    gap_open_penalty : int, default=7
+        Gap opening penalty used when computing pairwise distances in ``use_raw=True`` mode.
+    gap_extend_penalty : int, default=4
+        Gap extension penalty used when computing pairwise distances in ``use_raw=True`` mode.
 
     Returns
     -------

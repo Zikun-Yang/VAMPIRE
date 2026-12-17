@@ -130,7 +130,7 @@ Results are written with the provided `<prefix>`:
   - `trf` (default, 17 columns, 1-based closed coordinates): `chrom`, `start`, `end`, `period`, `copyNumber`, `consensusSize`, `percentMatches`, `percentIndels`, `score`, `A`, `C`, `G`, `T`, `entropy`, `motif`, `sequence`, `cigar`
   - `brief` (7 columns, 1-based closed coordinates): `chrom`, `start`, `end`, `period`, `copyNumber`, `score`, `motif`
   - `bed` (24 columns, 0-based `start` / 1-based `end`): BED12 columns (`chrom`, `start`, `end`, `motif`, `pseudoScore`, `strand`, `thickStart`, `thickEnd`, `itemRgb`, `blockCount`, `blockSizes`, `blockStarts`) followed by `period`, `copyNumber`, `percentMatches`, `percentIndels`, `score`, `A`, `C`, `G`, `T`, `entropy`, `sequence`, `cigar`
-- **`<prefix>.bed`** *(when `--format bed`)* — Headerless BED12+1 track sorted-ready for genome browsers: column 4 stores a compact label (`motif_summary|periodbp|copyNumber`), column 9 stores a batch-independent RGB color reflecting motif sequence and strand, and column 13 stores the full untruncated `motif`.
+- **`<prefix>.bed`** *(when `--format bed`)* — Headerless BED12+1 track sorted-ready for genome browsers: column 4 stores a compact label (`motif_summary|periodbp|copyNumber`), column 9 stores a batch-independent, direction-sensitive RGB color derived from the motif sequence (column 6 `strand` is `.`), and column 13 stores the full untruncated `motif`.
 - **`<prefix>.as`** *(when `--format bed`)* — UCSC AutoSql schema describing the BED12+1 format for BigBed conversion (`bedToBigBed -type=bed12+1 -as=<prefix>.as`).
 - **`<prefix>.web_summary.html`** — Interactive HTML report (omitted when `--skip-report` is set or no repeats are detected).
 - **`<prefix>.log`** — Run log.

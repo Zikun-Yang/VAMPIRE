@@ -19,11 +19,12 @@
    read_indexed_bed
 ```
 
-## `anno` Output Reading
+## `anno` Output Reading & Preprocessing
 ```{eval-rst}
 .. autosummary::
    :nosignatures:
    :toctree: ../generated/
 
    read_anno
+   markdup
 ```

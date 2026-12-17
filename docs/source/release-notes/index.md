@@ -10,23 +10,28 @@ tocdepth: 0
 
 | Status | Feature Description | Priority | Target Version |
 |:---|:---|:---:|:---:|
-| Planned   | Comprehensive metadata of human populational genome resources | P1 | v0.4 |
-| Planned   | Downstream analysis module for `scan` | P1 | v0.5 |
-| Discussed | Disease-associated expansion quantification | P3 | v0.5-0.6 |
-| Discussed | TR catalog generation pipeline | P3 | v0.5-0.6 |
+| Planned   | Downstream analysis module for `scan` (`vp.scan.{pp,tl,pl}`) | P1 | v0.6 |
+| Planned   | Reverse-strand (`-`) visual glyph option in `vp.anno.pl.waterfall` | P2 | v0.6 |
+| Discussed | Comprehensive metadata of human population genome resources | P2 | v0.6 |
+| Discussed | Disease-associated expansion quantification & TR catalog pipeline | P3 | v0.6+ |
 
 ## Versions
 
-### **Unreleased**
+### **[Latest] — v0.5.0**
 
 #### New Features
-- Rebuilt `vampire scan` with an in-memory Rust/Rayon engine (`_core`) and optional CUDA GPU acceleration (`--gpu`, `--gpu-strict`), eliminating intermediate temporary TSV files.
-- Added streaming gzipped FASTA (`.fa.gz`) input support for `vampire scan`.
-- Added BED12+1 (`<prefix>.bed`) and matching AutoSql (`<prefix>.as`) export under `scan --format bed` with batch-independent, motif- and strand-aware RGB coloring for genome browsers and `bedToBigBed`.
+- **Unified Rust/Rayon + CUDA core (`vampire._core`)**: Rebuilt `vampire scan`, `vampire anno`, and `vampire generator` on a native Rust extension with optional CUDA GPU acceleration (`--gpu`, `--gpu-strict`), eliminating intermediate temporary TSV files and dramatically accelerating genome-scale and population-scale runs.
+- **Streaming gzipped FASTA input**: Added direct `.fa.gz` streaming support for both `vampire scan` and `vampire anno`.
+- **BED12+1 genome browser export**: Added `<prefix>.bed` and matching AutoSql `<prefix>.as` export under `scan --format bed` with batch-independent, sequence- and orientation-sensitive OKLCH→RGB coloring for UCSC/IGV and `bedToBigBed`, plus `--skip-cigar`.
+- **TR simulator v2 (`vampire generator`)**: Rebuilt the synthetic TR generator in Rust with 5 structural layout modes (`block`, `ordered`, `interleaved`, `hor`, `pattern`), independent sub/ins/del rates with geometric multi-base indels, Ts/Tv substitution bias, flanking DNA, and multi-sample population simulation.
+- **Global version flag**: Added `vampire -V` / `--version` and `vampire.__version__`.
 
 #### Improvements
-- Upgraded `scan` alignment and post-processing with dynamic band unlocking, score-driven diffusion X-drop extension, same-strand overlap splicing and contained patching, and higher-order repeat (HOR) periodicity detection for accurate centromere annotation.
-- Removed the unused `--rolling-win-size` option from `vampire scan` and aligned `min_smoothness = 50` between the CLI and Python/Rust APIs.
+- **Updated post-processing CLIs**: Modernized `vampire evaluate`, `vampire refine`, and `vampire identity` for the v0.4+ annotation schema (`--annotation-min-similarity`, `--skip-h5ad`, `--mode {raw,invert}`, default `identity -t 8`, spawn-safe multiprocessing, auto-creation of nested output directories).
+- **Upgraded `scan` alignment & post-processing**: Dynamic band unlocking, score-driven diffusion X-drop extension, same-strand overlap splicing and contained patching, and higher-order repeat (HOR) periodicity detection for accurate centromere annotation; removed unused `--rolling-win-size` and aligned `min_smoothness = 50`.
+- **Clean temporary workspace management**: Default job workspaces now live under `$TMPDIR` with automatic cleanup on exit and `SIGTERM`; `--debug` preserves local `.vampire/<run_id>` logs, and `-j/--job` refuses to overwrite existing non-empty directories.
+- **Pruned unused runtime dependencies**: Removed `numba`, `networkx`, `pyahocorasick`, `pybktree`, `ete3`, and `mafft` for faster, lighter installs.
+- **Publication-grade plotting defaults**: Set pure black (`font_color="black"`) text and axis ticks in `set_default_plotstyle()`, centered heatmap colorbars under the heatmap core, added lossless downscaling for compact explicit `figsize`, enabled `zmid=0` for z-score heatmaps, smoothed `copy_number_stacked_violin` default/CSS color gradients, and naturally sorted `waterfall` annotation legends.
 
 #### Breaking changes
 - `anno.tl.haplotype_neighbor()` now combines the metrics in **distance space**
@@ -69,19 +74,12 @@ tocdepth: 0
   performs the graph-level fusion itself.
 
 #### Bug fixes
-- `anno.tl.haplotype_neighbor()` no longer produces graphs that depend on the
-  order of the samples.  `_distance_to_knn_graph()` excluded the self-distance
-  with `argsort(D)[:, 1:k+1]` and took a fixed number of neighbours, but
-  `argsort` resolves ties by position.  Distances are frequently tied (integer
-  copy-number differences produce repeated values), so the selected neighbours
-  -- and the resulting clusters -- changed when the input rows were reordered.
-  The kNN graph now masks the diagonal explicitly and keeps every neighbour
-  tied with the *k*-th nearest distance, which makes it order-invariant.  As a
-  consequence each node has *at least* `k` edges, and more when ties are
-  present.  Non-finite distances are now treated as infinitely far away instead
-  of propagating `NaN` through the whole graph.
+- **Homopolymer MSA sequence integrity**: Restricted homopolymer variant sliding in `anno.tl.sample_msa()` and `anno.tl.motif_msa()` to pure gap (`"-"`) runs so non-gap substitutions and motif orders are never altered; preserved ambiguous `'N'` bases with a warning instead of silently dropping them.
+- **Strand-aware structural distance**: Updated `anno.tl.haplotype_neighbor()` (`structural` metric) to incorporate `aligned_orientation_array` and `varp["rc_motif_distance"]`, and ensured `n_unique == 1` still populates zero `obsp` distance matrices.
+- **Order-invariant kNN graph**: `anno.tl.haplotype_neighbor()` no longer produces graphs that depend on the order of the samples. `_distance_to_knn_graph()` now masks the diagonal explicitly and keeps every neighbour tied with the *k*-th nearest distance, while treating non-finite distances as infinitely far away.
+- **IO & plotting edge cases**: Hardened `read_anno()` schema overrides and exact unrounded per-block copy numbers (`X.sum(axis=1)` matches `obs["copy_number"]`); fixed `read_indexed_bed()` for `.` null scores, BED12+N files, and `pathlib.Path` inputs; fixed `pl.motif_msa()` same-position multi-variant row bleed and circular `phase > 0` end insertions; fixed `pl.motif_abundance_pca()` spurious `"Samples"` legend; fixed `pl.tracksplot()` value clipping and degenerate y-ranges; removed duplicate `#f2b668` in `_GLASBEY_COLORMAP`.
 
-### **[Latest] — v0.4.3 (2026-07-14)**
+### v0.4.3 (2026-07-14)
 
 #### New Features
 - Added automatic k-size selection for `anno`. The tool runs a quick internal `scan`, estimates the motif period range, and picks the k-size whose distance-derived periodicity best matches the expected period.

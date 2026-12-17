@@ -13,11 +13,8 @@
   </defs>
 </svg>
 
-::::{grid} 1
-:gutter: 2
-
 <div style="display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem;">
-  <img src="https://github.com/Zikun-Yang.png" onerror="this.src='_static/contributors/zikun_yang.png'" style="width: 64px; height: 64px; border-radius: 50%; object-fit: cover;">
+  <img src="https://github.com/Zikun-Yang.png" alt="Zikun Yang" style="width: 64px; height: 64px; border-radius: 50%; object-fit: cover;">
   <div>
     <div style="font-weight: 600; line-height: 1.5;">
         Zikun Yang 杨子坤
@@ -40,7 +37,7 @@
 </div>
 
 <div style="display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem;">
-  <img src="https://github.com/zhang-shilong.png" onerror="this.src='_static/contributors/zhang-shilong.png'" style="width: 64px; height: 64px; border-radius: 50%; object-fit: cover;">
+  <img src="https://github.com/zhang-shilong.png" alt="Shilong Zhang" style="width: 64px; height: 64px; border-radius: 50%; object-fit: cover;">
   <div>
     <div style="font-weight: 600; line-height: 1.5;">
         Shilong Zhang 张世龙
@@ -59,7 +56,7 @@
 </div>
 
 <div style="display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem;">
-  <img src="https://github.com/luo-zilan.png" onerror="this.src='_static/contributors/zilan_luo.png'" style="width: 64px; height: 64px; border-radius: 50%; object-fit: cover;">
+  <img src="https://github.com/luo-zilan.png" alt="Zilan Luo" style="width: 64px; height: 64px; border-radius: 50%; object-fit: cover;">
   <div>
     <div style="font-weight: 600; line-height: 1.5;">
         Zilan Luo 罗子兰

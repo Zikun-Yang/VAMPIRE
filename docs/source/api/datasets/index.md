@@ -19,11 +19,20 @@ The datasets module provides access to bundled example data.
    ancestry
 ```
 
-## TR Populational Annotation Results from `anno` subcommand
+## TR Population Annotation Results from `anno` subcommand
 ```{eval-rst}
 .. autosummary::
    :nosignatures:
    :toctree: ../generated/
 
    wdr7_hprc
+```
+
+## Centromere Multi-Track Visualization Datasets
+```{eval-rst}
+.. autosummary::
+   :nosignatures:
+   :toctree: ../generated/
+
+   chm13_cen1_tracks
 ```

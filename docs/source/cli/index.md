@@ -12,7 +12,7 @@ refine
 identity
 ```
 
-This section documents the command-line interface (CLI) subcommands provided by VAMPIRE.
+This section documents the command-line interface (CLI) subcommands provided by VAMPIRE. Run `vampire -V` / `vampire --version` to print the installed version, or `vampire <subcommand> --help` for full option details.
 
 ::::{grid} 1
 :gutter: 2
@@ -50,7 +50,7 @@ Refine motif annotation.
 :::{grid-item-card} `identity`
 :link: identity
 :link-type: doc
-Calculate identify matrix across repeat units.
+Calculate sequence identity matrix across repeat units.
 :::
 
 ::::

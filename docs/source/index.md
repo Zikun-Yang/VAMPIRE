@@ -25,27 +25,34 @@ By representing TR arrays as hierarchical motif compositions and quantifying cop
 
 Read [the documentation](https://vampire-tr.readthedocs.io/en/latest/index.html). Open an issue or create a pull request if you would like to contribute.
 
-**Version:** v0.4.3
+**Version:** v0.5.0
 
 ## Quick Start
 
 Not sure where to begin? Select the workflow that matches your data:
 
-::::{grid} 1 2 2 2
+::::{grid} 1 2 3 3
 :gutter: 2
+
+:::{grid-item-card} CLI Quickstart & Parameter Guide
+:link: tutorials/basic/cli_workflow
+:link-type: doc
+
+Hands-on guide to choosing commands and key parameters for your task.
+:::
 
 :::{grid-item-card} Annotate multiple TRs on genome
 :link: cli/scan
 :link-type: doc
 
-*De novo* TR discovery from genome assembly.
+*De novo* TR discovery from genome assembly (`vampire scan`).
 :::
 
 :::{grid-item-card} Annotate single TR locus across population
 :link: cli/anno
 :link-type: doc
 
-TR variation profiling across samples at target loci.
+TR variation profiling across samples at target loci (`vampire anno`).
 :::
 
 ::::

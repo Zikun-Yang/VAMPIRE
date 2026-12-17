@@ -24,7 +24,7 @@ This section documents the downstream analysis offered by VAMPIRE.
 :::{grid-item-card} `vp.datasets`
 :link: datasets/index
 :link-type: doc
-Vampire Built-in dataset.
+VAMPIRE built-in datasets.
 :::
 
 :::{grid-item-card} `vp.anno.pp`
@@ -33,16 +33,16 @@ Vampire Built-in dataset.
 Preprocessing module of `anno` downstream analysis.
 :::
 
-:::{grid-item-card} `vp.anno.pl`
-:link: anno/pl/index
-:link-type: doc
-Plotting module of `anno` downstream analysis.
-:::
-
 :::{grid-item-card} `vp.anno.tl`
 :link: anno/tl/index
 :link-type: doc
 Tool module of `anno` downstream analysis.
+:::
+
+:::{grid-item-card} `vp.anno.pl`
+:link: anno/pl/index
+:link-type: doc
+Plotting module of `anno` downstream analysis.
 :::
 
 ::::

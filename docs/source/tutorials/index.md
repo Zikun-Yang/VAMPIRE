@@ -9,8 +9,15 @@ basic/index
 
 ## Basics
 
-::::{grid} 1 2 2 2
+::::{grid} 1 2 3 3
 :gutter: 2
+
+:::{grid-item-card} CLI Quickstart & Parameter Guide
+:link: basic/cli_workflow
+:link-type: doc
+
+Hands-on guide to choosing VAMPIRE CLI commands and tuning parameters for your task.
+:::
 
 :::{grid-item-card} STR/VNTR analysis across populations
 :link: basic/wdr7_analysis

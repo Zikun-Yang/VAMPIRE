@@ -54,9 +54,9 @@ extensions = [
 
 # -- Options for myst-nb (Jupyter Notebook support) --------------------------
 
-# Execution mode: "auto" = execute if no outputs present, "force" = always execute,
-# "off" = never execute, "cache" = execute and cache outputs.
-nb_execution_mode = "auto"
+# Execution mode: "off" uses pre-executed notebook outputs checked into git so
+# Read the Docs builds remain fast and deterministic.
+nb_execution_mode = "off"
 
 # Exclude patterns from execution (e.g., long-running notebooks)
 # nb_execution_excludepatterns = ["tutorials/analysis/*.ipynb"]
@@ -90,7 +90,6 @@ myst_enable_extensions = [
     "html_admonition",
 ]
 
-templates_path = ['_templates']
 exclude_patterns = []
 
 bibtex_bibfiles = ["references.bib"]
@@ -132,14 +131,3 @@ html_theme_options = {
         "image_dark": "_static/img/VAMPIRE_logo_with_name_dark.png",
     },
 }
-
-# -- Options for turtorials -------------------------------------------------
-nb_execution_mode = "off"
-
-# -- Options for plot -------------------------------------------------------
-
-"""plot_include_source = True
-plot_formats = [("png", 90)]
-plot_html_show_formats = False
-plot_html_show_source_link = False
-plot_working_directory = ROOT  # Project root"""

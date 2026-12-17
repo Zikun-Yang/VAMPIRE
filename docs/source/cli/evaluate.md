@@ -1,38 +1,54 @@
 # evaluate
 
-Evaluate tandem repeat annotation accuracy against a reference.
+Evaluate motif-level annotation quality for a `vampire anno` result set.
 
-This subcommand compares annotated motifs (or loci) against a ground-truth reference to compute accuracy metrics. It is useful for benchmarking VAMPIRE on simulated or manually curated datasets.
+This subcommand computes rotation-aware edit distances between every observed repeat copy (`sequence` in `<prefix>.annotation.tsv`) and every motif in `<prefix>.motif.tsv`. It outputs distance matrices and heatmaps across four views (`raw` vs. reference-distance-`normalized` distance × `merged` vs. `separate` strand), making it easy to spot over-split motifs, misassigned copies, or strand-specific divergence before running `vampire refine`.
 
 ## Usage
 
 ```bash
-vampire evaluate [options] <input_prefix> <output_prefix>
+vampire evaluate [options] <anno_prefix> <output_prefix>
 ```
 
-## Example
+## Examples
 
 ```bash
-vampire evaluate -t 6 results/scan results/eval
+# Evaluate a vampire anno run using 6 threads
+vampire evaluate -t 6 results/locus_anno results/locus_eval
+
+# Overlay exact numeric distances on the heatmaps and cap colormap at the 90th percentile
+vampire evaluate -t 8 -p 90 -s results/locus_anno results/locus_eval
 ```
 
 ## Arguments
 
 | Argument | Description |
 |----------|-------------|
-| `prefix` | Input prefix of raw annotation results |
-| `output` | Output prefix for evaluation results |
+| `prefix` | Input prefix of a `vampire anno` run (expects `<prefix>.annotation.tsv` and `<prefix>.motif.tsv`) |
+| `output` | Output prefix for evaluation tables and PDF heatmaps |
 
 ## Options
 
+### General Options
+
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-t, --thread, --threads` | `6` | Number of threads |
-| `-p, --percentage` | `75` | Threshold percentile for flagging abnormal values (0–100) |
-| `-s, --show-distance` | `False` | Show detailed edit distances on the heatmap |
+| `-t, --thread, --threads` | `6` | Number of worker processes |
+| `-j, --job` | `None` | Temporary job directory (default: auto-cleaned workspace in `$TMPDIR`) |
+| `--debug` | `False` | Output debug logs and keep local `.vampire/<run_id>` workspace |
+
+### Evaluation & Plotting Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `-p, --percentage` | `75` | Upper percentile (`0–100`) used as heatmap `vmax` color cap |
+| `-s, --show-distance` | `False` | Annotate each heatmap cell with its numeric mean edit distance |
 
 ## Output Files
 
-Results are written with the provided `<output>` prefix:
+Results are written with the provided `<output>` prefix (8 files total):
 
-- Evaluation tables and distance heatmaps comparing annotated vs. reference motifs.
+- `<output>_raw_merged_distance.tsv` / `<output>_raw_merged.pdf` — Mean raw edit distance, strands merged per motif
+- `<output>_raw_separate_distance.tsv` / `<output>_raw_separate.pdf` — Mean raw edit distance, `+` and `-` strands separated
+- `<output>_normalized_merged_distance.tsv` / `<output>_normalized_merged.pdf` — Reference-distance-normalized edit distance (`|dist(copy, motif) - dist(assigned_motif, motif)|`), strands merged
+- `<output>_normalized_separate_distance.tsv` / `<output>_normalized_separate.pdf` — Reference-distance-normalized edit distance (`|dist(copy, motif) - dist(assigned_motif, motif)|`), strands separated
