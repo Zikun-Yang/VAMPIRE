@@ -115,57 +115,66 @@ def prepare_view(
     annotation: pd.DataFrame,
     motif: pd.DataFrame,
     strand_mode: str,
-) -> tuple[pd.DataFrame, list[str], dict[str, str]]:
+) -> tuple[pd.DataFrame, list[tuple[str, str]]]:
     """Project the annotation onto one strand convention.
 
-    Returns ``(annotation, annotated_motif, motif2id)`` where ``annotation`` is
-    a copy whose ``sequence``/``motif`` columns are on the plus strand and
-    ``annotated_motif`` is the ordered, de-duplicated list of reference motifs
-    (plus reverse complements when ``strand_mode == "separate"``).
+    Returns ``(annotation, ref_entries)`` where ``annotation`` carries
+    ``sequence``, ``motif`` (reference sequence on the compared strand), and
+    ``ref_label`` (unique motif-id / strand label), and ``ref_entries`` is the
+    ordered list of ``(label, motif_seq)`` pairs (avoiding collisions when a
+    motif is palindromic or two distinct motif IDs are reverse complements).
     """
     annotation = annotation.copy()
 
     # map motif id -> motif sequence; annotation['motif'] stores motif ids
     id2motif = {int(row["id"]): row["motif"] for _, row in motif.iterrows()}
-    annotation["motif"] = annotation["motif"].astype(int).map(id2motif)
+    motif_ids = annotation["motif"].astype(int)
+    annotation["motif"] = motif_ids.map(id2motif)
     if annotation["motif"].isna().any():
         missing = annotation.loc[annotation["motif"].isna()].index.tolist()
         raise ValueError(
             f"annotation rows {missing} reference motif ids missing from the motif table"
         )
 
-    # ordered, de-duplicated reference motifs
-    annotated_motif = list(dict.fromkeys(motif["motif"].tolist()))
-    motif2id = {
-        m: (f"{i}+" if strand_mode == "separate" else f"{i}")
-        for i, m in id2motif.items()
-    }
-
     if strand_mode == "separate":
-        # minus-strand copies are compared against the reverse complement of
-        # their reference motif, labelled "<id>-"
-        minus_mask = annotation["orientation"] == "-"
-        for m in annotation.loc[minus_mask, "motif"].unique():
-            m_rc = rc(m)
-            motif2id[m_rc] = motif2id[m].replace("+", "-")
-            if m_rc not in annotated_motif:
-                annotated_motif.append(m_rc)
+        annotation["ref_label"] = [
+            f"{mid}{ori}" for mid, ori in zip(motif_ids.tolist(), annotation["orientation"].tolist())
+        ]
+    else:
+        annotation["ref_label"] = motif_ids.astype(str)
+
+    # ordered reference entries (label, seq); deduplicated by label
+    ref_entries: list[tuple[str, str]] = []
+    seen_labels: set[str] = set()
+    for _, row in motif.iterrows():
+        mid = int(row["id"])
+        mseq = row["motif"]
+        lbl = f"{mid}+" if strand_mode == "separate" else f"{mid}"
+        if lbl not in seen_labels:
+            seen_labels.add(lbl)
+            ref_entries.append((lbl, mseq))
 
     minus_mask = annotation["orientation"] == "-"
-    if strand_mode == "merged":
-        annotation.loc[minus_mask, "sequence"] = annotation.loc[minus_mask, "sequence"].apply(rc)
-    else:
+    if strand_mode == "separate":
+        for mid in motif_ids.loc[minus_mask].unique():
+            lbl = f"{int(mid)}-"
+            if lbl not in seen_labels:
+                seen_labels.add(lbl)
+                ref_entries.append((lbl, rc(id2motif[int(mid)])))
         annotation.loc[minus_mask, "motif"] = annotation.loc[minus_mask, "motif"].apply(rc)
+    else:
+        annotation.loc[minus_mask, "sequence"] = annotation.loc[minus_mask, "sequence"].apply(rc)
 
-    return annotation, annotated_motif, motif2id
+    return annotation, ref_entries
 
 
-def _collect_pairs(view: pd.DataFrame, annotated_motif: list[str]) -> set[tuple]:
+def _collect_pairs(view: pd.DataFrame, ref_entries: list[tuple[str, str]]) -> set[tuple]:
     """Every (sequence, reference motif) pair needed to encode this view."""
     pairs: set[tuple] = set()
     sequences = set(view["motif"].unique().tolist()) | set(view["sequence"].unique().tolist())
+    ref_seqs = list(dict.fromkeys(seq for _, seq in ref_entries))
     for seq in sequences:
-        for m in annotated_motif:
+        for m in ref_seqs:
             pairs.add(_pair_key(seq, m))
     return pairs
 
@@ -196,15 +205,15 @@ def run_evaluate(cfg: dict[str, Any]) -> None:
         return
 
     strand_modes = ["merged", "separate"]
-    views: dict[str, tuple[pd.DataFrame, list[str], dict[str, str]]] = {}
+    views: dict[str, tuple[pd.DataFrame, list[tuple[str, str]]]] = {}
     for strand_mode in strand_modes:
         views[strand_mode] = prepare_view(annotation, motif, strand_mode)
 
     # one alignment pass over the union of all (sequence, motif) pairs
     pairs: set[tuple] = set()
     for strand_mode in strand_modes:
-        view, annotated_motif, _ = views[strand_mode]
-        pairs |= _collect_pairs(view, annotated_motif)
+        view, ref_entries = views[strand_mode]
+        pairs |= _collect_pairs(view, ref_entries)
     pair_list = sorted(pairs)
     logger.info(f"evaluate: {len(pair_list)} unique sequence pairs to align")
 
@@ -225,41 +234,32 @@ def run_evaluate(cfg: dict[str, Any]) -> None:
     for mode in ["raw", "normalized"]:
         for strand_mode in strand_modes:
             logger.info(f"evaluate: mode={mode}, strand={strand_mode}")
-            view, annotated_motif, motif2id = views[strand_mode]
+            view, ref_entries = views[strand_mode]
+            ref_labels = [lbl for lbl, _ in ref_entries]
 
-            rows = [
-                (actual, ref)
-                for actual, ref in zip(view["sequence"].tolist(), view["motif"].tolist())
-            ]
+            rows = list(
+                zip(
+                    view["sequence"].tolist(),
+                    view["motif"].tolist(),
+                    view["ref_label"].tolist(),
+                )
+            )
             values = []
-            for actual, ref in rows:
-                row = [actual, ref]
-                for m in annotated_motif:
-                    d_actual = dist_cache[_pair_key(actual, m)]
+            for actual, ref_seq, ref_lbl in rows:
+                row = [actual, ref_lbl]
+                for _, m_seq in ref_entries:
+                    d_actual = dist_cache[_pair_key(actual, m_seq)]
                     if mode == "normalized":
-                        d_ref = dist_cache[_pair_key(ref, m)]
+                        d_ref = dist_cache[_pair_key(ref_seq, m_seq)]
                         row.append(abs(d_actual - d_ref))
                     else:
                         row.append(d_actual)
                 values.append(row)
-            stats = pd.DataFrame(values, columns=["actual_motif", "ref_motif"] + annotated_motif)
+            stats = pd.DataFrame(values, columns=["actual_motif", "ref_motif"] + ref_labels)
 
             # get average distances
-            average_dist = stats.groupby("ref_motif")[annotated_motif].mean().reset_index()
+            average_dist = stats.groupby("ref_motif")[ref_labels].mean().reset_index()
 
-            # ------------------------------------------------------------
-            # replace long motif with id
-            # ------------------------------------------------------------
-            def shorten_motif(m: str) -> str:
-                if m in ["actual_motif", "ref_motif"]:
-                    return m
-                if m not in motif2id:
-                    raise ValueError(f"motif {m} not in motif2id")
-                return str(motif2id[m])
-
-            # replace names of row and column
-            average_dist["ref_motif"] = average_dist["ref_motif"].apply(shorten_motif)
-            average_dist.columns = [shorten_motif(col) for col in average_dist.columns]
             # set row and column same
             rownames = average_dist["ref_motif"].to_list()
             average_dist = average_dist.loc[:, ["ref_motif"] + rownames]

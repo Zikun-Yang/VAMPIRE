@@ -32,15 +32,11 @@ pl.Config.set_tbl_cols(-1)
 
 logger = logging.getLogger(__name__)
 
-# Global scoring parameters updated per run (and mutated directly in conftest fixtures).
+# Global scoring parameters used by split_ops / make_raw (and conftest fixtures).
 MATCH_SCORE: int = 2
 MISMATCH_PENALTY: int = 4
 GAP_OPEN_PENALTY: int = 7
 GAP_EXTEND_PENALTY: int = 4
-SEQ_WIN_SIZE: int = 5000
-SEQ_OVLP_SIZE: int = 1000
-JOB_DIR: str = ""
-CFG: dict[str, Any] = {}
 
 
 def split_ops(
@@ -135,14 +131,6 @@ def calculate_edit_distance_between_motifs(m1: np.ndarray | str, m2: np.ndarray 
     s1 = _encoded_or_str_to_dna(m1)
     s2 = _encoded_or_str_to_dna(m2)
     dist, _ = _core_cyclic_edit_distance(s1, s2)
-    return int(dist)
-
-
-def calculate_rotation_invariant_distance(a: str, b: str) -> int:
-    """
-    Calculate rotation-invariant edit distance between two motif strings.
-    """
-    dist, _ = _core_cyclic_edit_distance(a.upper(), b.upper())
     return int(dist)
 
 
@@ -387,7 +375,6 @@ def make_raw(
             pl.col("orientation").drop_nulls().str.join(",").alias("orientation"),
             pl.col("score").sum().alias("score"),
             pl.col("cigar").str.join("").alias("cigar"),
-            pl.col("motif").drop_nulls().last().alias("last_motif"),
             pl.col("copyNumber").sum().round(1).alias("copyNumber"),
         )
     )
@@ -425,7 +412,8 @@ def _stream_fasta_records(path: Path | str) -> list[tuple[str, str]]:
             if line.startswith(">"):
                 if cur_name is not None:
                     records.append((cur_name, "".join(chunks)))
-                cur_name = line[1:].split(None, 1)[0]
+                parts = line[1:].split(None, 1)
+                cur_name = parts[0] if parts else f"seq_{len(records) + 1}"
                 chunks = []
             else:
                 chunks.append(line.upper())
@@ -504,12 +492,11 @@ def run_anno(cfg: dict[str, Any]) -> None:
         - <prefix>.h5ad (unless --skip-h5ad)
         - <prefix>.web_summary.html (unless --skip-report)
     """
-    global JOB_DIR, MATCH_SCORE, MISMATCH_PENALTY, GAP_OPEN_PENALTY, GAP_EXTEND_PENALTY
-    global SEQ_WIN_SIZE, SEQ_OVLP_SIZE, CFG
+    global MATCH_SCORE, MISMATCH_PENALTY, GAP_OPEN_PENALTY, GAP_EXTEND_PENALTY
 
-    JOB_DIR = str(cfg["job_dir"])
-    Path(JOB_DIR).mkdir(parents=True, exist_ok=True)
-    log_path = Path(JOB_DIR) / "log.log"
+    job_dir = str(cfg["job_dir"])
+    Path(job_dir).mkdir(parents=True, exist_ok=True)
+    log_path = Path(job_dir) / "log.log"
     resolved_log = log_path.resolve()
     root_has_log = any(
         isinstance(h, logging.FileHandler)
@@ -529,10 +516,9 @@ def run_anno(cfg: dict[str, Any]) -> None:
         MISMATCH_PENALTY = int(cfg.get("mismatch_penalty", 4))
         GAP_OPEN_PENALTY = int(cfg.get("gap_open_penalty", 7))
         GAP_EXTEND_PENALTY = int(cfg.get("gap_extend_penalty", 4))
-        SEQ_WIN_SIZE = int(cfg.get("seq_win_size", 5000))
-        SEQ_OVLP_SIZE = int(cfg.get("seq_ovlp_size", 1000))
-        THREADS = int(cfg.get("threads", 1))
-        CFG = cfg
+        seq_win_size = int(cfg.get("seq_win_size", 5000))
+        seq_ovlp_size = int(cfg.get("seq_ovlp_size", 1000))
+        threads = int(cfg.get("threads", 1))
 
         try:
             max_limit: int = min(int(cfg.get("resource", 50)) * (1024 ** 3), sys.maxsize)
@@ -590,8 +576,8 @@ def run_anno(cfg: dict[str, Any]) -> None:
             kmin=int(cfg.get("kmin", 1)),
             lmin=lmin,
             lmax=lmax,
-            seq_win_size=SEQ_WIN_SIZE,
-            seq_ovlp_size=SEQ_OVLP_SIZE,
+            seq_win_size=seq_win_size,
+            seq_ovlp_size=seq_ovlp_size,
             auto=not bool(cfg.get("no_auto", False)),
             no_denovo=bool(cfg.get("no_denovo", False)),
             force=bool(cfg.get("force", False)),
@@ -602,7 +588,7 @@ def run_anno(cfg: dict[str, Any]) -> None:
             mismatch_penalty=MISMATCH_PENALTY,
             gap_open_penalty=GAP_OPEN_PENALTY,
             gap_extend_penalty=GAP_EXTEND_PENALTY,
-            threads=THREADS,
+            threads=threads,
             gpu=bool(cfg.get("gpu", False)),
             gpu_strict=bool(cfg.get("gpu_strict", False)),
         )
@@ -758,12 +744,12 @@ def run_anno(cfg: dict[str, Any]) -> None:
                 report_cfg["_adata"] = adata
             data: dict[str, Any] = make_stats(report_cfg)
             make_report(
-                JOB_DIR,
+                job_dir,
                 str(files("vampire.resources").joinpath("anno_web_summary_template.html")),
                 data,
             )
             web_summary_dst = f"{cfg['prefix']}.web_summary.html"
-            shutil.copy2(f"{JOB_DIR}/web_summary.html", web_summary_dst)
+            shutil.copy2(f"{job_dir}/web_summary.html", web_summary_dst)
             logger.info(f"Generated web summary: {web_summary_dst}")
 
         logger.info("Bye.")
@@ -771,5 +757,6 @@ def run_anno(cfg: dict[str, Any]) -> None:
         if file_handler is not None:
             vampire_logger.removeHandler(file_handler)
             file_handler.close()
-        if log_path.exists():
-            shutil.copy2(log_path, f"{cfg['prefix']}.log")
+        out_log = Path(f"{cfg['prefix']}.log")
+        if log_path.exists() and out_log.parent.exists():
+            shutil.copy2(log_path, out_log)

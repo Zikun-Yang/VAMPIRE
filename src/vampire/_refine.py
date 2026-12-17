@@ -451,7 +451,7 @@ def _write_outputs(out: str, annotation: pd.DataFrame, motif: pd.DataFrame) -> N
     motif_out = motif[motif["id"].isin(old2new)].copy()
     motif_out["copyNumber"] = motif_out["id"].map(counts)
     motif_out["id"] = motif_out["id"].map(old2new)
-    motif_out = motif_out.sort_values("copyNumber", ascending=False)
+    motif_out = motif_out.sort_values("id", ascending=True)
     motif_out = motif_out[["id", "motif", "copyNumber", "label"]]
     motif_out.to_csv(f"{out}.motif.tsv", sep="\t", index=False, na_rep=".")
     logger.info(f"Wrote {out}.motif.tsv")

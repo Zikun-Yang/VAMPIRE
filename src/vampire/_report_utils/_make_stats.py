@@ -2,7 +2,6 @@ import json
 import logging
 from pathlib import Path
 from datetime import datetime
-from importlib.metadata import version
 import polars as pl
 
 # plotting
@@ -10,17 +9,12 @@ import plotly.graph_objects as go
 import vampire as vp
 
 # custom functions
-from ._read import (
-    read_tr_file,
-    read_smoothness_file
-)
+from ._read import read_tr_file
 from ._stats_basic import (
     format_time, 
     get_full_command_line, 
     get_representative_motifs, 
     make_fasta_metainfo, 
-    get_number_of_raw_trs, 
-    get_number_of_polished_trs, 
     calculate_smoothness_coverage
 )
 from ._plot import (
@@ -50,7 +44,7 @@ def make_stats(params: dict) -> dict:
         "COMMAND": get_full_command_line(),
         "INPUT": params["input"],
         "OUTPUT": params["prefix"],
-        "VERSION": version("vampire-tr"),
+        "VERSION": vp.__version__,
         "JOB_NAME": params["job_dir"],
         "TIME": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "TOTAL_RUNNING_TIME": format_time(params["time_used"]),
@@ -81,30 +75,17 @@ def make_stats(params: dict) -> dict:
                 df = df.with_columns(pl.lit(0).alias("percentIndels"))
             df = get_representative_motifs(df)
 
-            if scan_stats and scan_stats.get("smoothness_histograms"):
-                smoothness: dict[int, pl.DataFrame] = {}
-                for ksize, counts in sorted(scan_stats["smoothness_histograms"].items()):
-                    smoothness[int(ksize)] = pl.DataFrame({
-                        "score": list(range(len(counts))),
-                        "count": [int(c) for c in counts],
-                    })
-                fasta_metainfo = scan_stats.get("fasta_metainfo") or make_fasta_metainfo(params["input"])
-                n_raw_trs = f"{int(scan_stats.get('n_raw_trs', 0)):,}"
-                n_polished_trs = f"{int(scan_stats.get('n_polished_trs', 0)):,}"
-            else:
-                # fallback: read smoothness score from disk (legacy path)
-                stats_path = Path(params["job_dir"]) / "stats"
-                file_list: list[Path] = list(stats_path.glob("smoothness_distribution_*.txt"))
-                ksize_list: list[int] = [int(file.stem.split("_")[-1]) for file in file_list]
-                file_ksize_tuple = sorted(zip(file_list, ksize_list), key=lambda x: x[1])
-                if not file_ksize_tuple:
-                    raise FileNotFoundError(f"No smoothness files found in {stats_path}")
-                smoothness = {}
-                for file, ksize in file_ksize_tuple:
-                    smoothness[ksize] = read_smoothness_file(file)
-                fasta_metainfo = make_fasta_metainfo(params["input"])
-                n_raw_trs = get_number_of_raw_trs(params["job_dir"])
-                n_polished_trs = get_number_of_polished_trs(params["job_dir"])
+            if not (scan_stats and scan_stats.get("smoothness_histograms")):
+                raise ValueError("scan_stats with smoothness_histograms is required for scan report generation")
+            smoothness: dict[int, pl.DataFrame] = {}
+            for ksize, counts in sorted(scan_stats["smoothness_histograms"].items()):
+                smoothness[int(ksize)] = pl.DataFrame({
+                    "score": list(range(len(counts))),
+                    "count": [int(c) for c in counts],
+                })
+            fasta_metainfo = scan_stats.get("fasta_metainfo") or make_fasta_metainfo(params["input"])
+            n_raw_trs = f"{int(scan_stats.get('n_raw_trs', 0)):,}"
+            n_polished_trs = f"{int(scan_stats.get('n_polished_trs', 0)):,}"
             logger.debug("Read and processed smoothness score")
 
             scan_extra = {

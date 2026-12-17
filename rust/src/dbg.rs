@@ -83,8 +83,6 @@ pub struct DbgConfig {
     pub lmax: Option<usize>,
     pub reverse: bool,
     pub auto: bool,
-    pub seq_win_size: usize,
-    pub seq_ovlp_size: usize,
     pub scoring: ScoringParams,
     pub threads: usize,
 }
@@ -100,8 +98,6 @@ impl Default for DbgConfig {
             lmax: None,
             reverse: false,
             auto: true,
-            seq_win_size: 5000,
-            seq_ovlp_size: 1000,
             scoring: ScoringParams::anno_default(),
             threads: 1,
         }
@@ -143,7 +139,7 @@ pub fn strand_canonical_key(canon_seq: &str, reverse: bool) -> String {
         return canon_seq.to_string();
     }
     let rc_canon = booth_canonicalize(&reverse_complement(canon_seq));
-    if rc_canon < canon_seq.to_string() {
+    if rc_canon.as_str() < canon_seq {
         rc_canon
     } else {
         canon_seq.to_string()
@@ -2183,7 +2179,6 @@ pub fn auto_select_ksize(
     let mut k = match dominant_period {
         Some(p) if p <= 4 => 3,
         Some(p) if p <= 16 => p.clamp(5, 13),
-        Some(p) if p <= 30 => 9,
         Some(_) => 9,
         None => default_k,
     };

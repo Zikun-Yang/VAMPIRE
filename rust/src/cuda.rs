@@ -1212,7 +1212,7 @@ impl PinSlab {
         if req <= self.cap && !self.ptr.is_null() {
             return Ok(());
         }
-        let new_cap = req.next_power_of_two().max(req);
+        let new_cap = req.checked_next_power_of_two().unwrap_or(req);
         let mut raw: *mut c_void = ptr::null_mut();
         api.check(
             unsafe { (api.cu_mem_host_alloc)(&mut raw, new_cap, CU_MEMHOSTALLOC_PORTABLE) },
@@ -1269,7 +1269,7 @@ impl DevSlab {
         if req <= self.cap && self.ptr != 0 {
             return Ok(());
         }
-        let new_cap = req.next_power_of_two().max(req);
+        let new_cap = req.checked_next_power_of_two().unwrap_or(req);
         let mut dptr: CUdeviceptr = 0;
         api.check(unsafe { (api.cu_mem_alloc)(&mut dptr, new_cap) }, "cuMemAlloc(slab)")?;
         if self.ptr != 0 {
@@ -1699,13 +1699,28 @@ impl CudaBackend {
 
         let mut free_bytes: usize = 0;
         let mut total_bytes: usize = 0;
-        api.check(
+        if let Err(e) = api.check(
             unsafe { (api.cu_mem_get_info)(&mut free_bytes, &mut total_bytes) },
             "cuMemGetInfo",
-        )?;
+        ) {
+            drop(_guard);
+            unsafe {
+                (api.cu_device_primary_ctx_release)(dev);
+            }
+            return Err(e);
+        }
 
         let (module, compiler_mode, cache_path) =
-            Self::load_or_compile_module(&api, driver_version, cc_maj, cc_min)?;
+            match Self::load_or_compile_module(&api, driver_version, cc_maj, cc_min) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(_guard);
+                    unsafe {
+                        (api.cu_device_primary_ctx_release)(dev);
+                    }
+                    return Err(e);
+                }
+            };
 
         let get_fn = |name: &str| -> Result<CUfunction, String> {
             let cname = CString::new(name).unwrap();
@@ -3442,6 +3457,12 @@ impl CudaBackend {
 
         let lane = &self.lanes[0];
         let _lock = lane.pool.lock().map_err(|_| "CUDA lane mutex poisoned")?;
+        if max_lb > MAX_GPU_EDIT_LEN {
+            return Err(format!(
+                "edit distance motif length {max_lb} exceeds MAX_GPU_EDIT_LEN ({MAX_GPU_EDIT_LEN})"
+            ));
+        }
+
         let _ctx = CtxGuard::enter(&self.api, self.ctx)?;
 
         let mut h_raw: PinnedBuf<u8> = PinnedBuf::alloc(&self.api, raw_buf.len())?;
@@ -3461,6 +3482,16 @@ impl CudaBackend {
         let d_best = DeviceBuf::alloc(&self.api, num_pairs * std::mem::size_of::<u32>())?;
 
         let st = lane.streams[0];
+        // Declared AFTER buffers so Drop runs first and drains async DMA before freeing host/device memory.
+        struct SingleStreamDrain<'a>(&'a DriverApi, CUstream);
+        impl Drop for SingleStreamDrain<'_> {
+            fn drop(&mut self) {
+                unsafe {
+                    (self.0.cu_stream_synchronize)(self.1);
+                }
+            }
+        }
+        let _drain = SingleStreamDrain(&self.api, st);
         self.api.check(
             unsafe {
                 (self.api.cu_memcpy_htod_async)(
@@ -4686,7 +4717,7 @@ impl CudaBackend {
         let mut stage: Vec<u8> = vec![0u8; num_tasks];
         let mut outcomes: Vec<StagedRefineOutcome> = vec![StagedRefineOutcome::default(); num_tasks];
         // Match `dp.rs:649`: sample_cap computed once from init_motif.len().
-        let sample_lens: Vec<usize> = tasks
+        let mut sample_lens: Vec<usize> = tasks
             .iter()
             .map(|t| {
                 let cap = (20 * t.init_motif.len()).max(4000).min(4800);
@@ -4719,6 +4750,12 @@ impl CudaBackend {
                                 stage[ti] = 1;
                                 rem_iters[ti] = 1;
                                 cur_relaxed[ti] = false;
+                                let new_cap = (20 * cur_motifs[ti].len()).max(4000).min(4800);
+                                let new_len = tasks[ti].len.min(new_cap);
+                                if new_len != sample_lens[ti] {
+                                    sample_lens[ti] = new_len;
+                                    resident_uniq_seq = None;
+                                }
                                 continue;
                             }
                         } else {
@@ -6575,11 +6612,12 @@ impl CudaBackend {
 
 fn env_key() -> String {
     format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         std::env::var("VAMPIRE_CUDA_LIB").unwrap_or_default(),
         std::env::var("VAMPIRE_NVRTC_LIB").unwrap_or_default(),
         std::env::var("VAMPIRE_CUDA_FORCE_PTX").unwrap_or_default(),
         std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_default(),
+        std::env::var("VAMPIRE_CUDA_DEVICE").unwrap_or_default(),
         std::env::var("VAMPIRE_CUDA_CACHE_DIR").unwrap_or_default(),
     )
 }

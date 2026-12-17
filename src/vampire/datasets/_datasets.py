@@ -14,7 +14,7 @@ _DATA_FETCHER = pooch.create(
         "releases/download/v0.4.0a2/"
     ),
     registry={
-        "chm13_cen1_tracks.pkl": "sha256:ffa6c087468d63f3259da10e2500e9f288973737816d2b8ed304c4ea0eb32b57",  # <-- FILL IN hash after upload
+        "chm13_cen1_tracks.pkl": "sha256:ffa6c087468d63f3259da10e2500e9f288973737816d2b8ed304c4ea0eb32b57",
     },
 )
 
@@ -56,7 +56,6 @@ def wdr7_hprc() -> ad.AnnData:
     ad.AnnData
         Raw AnnData object without any processing.
     """
-    from pathlib import Path
     import anndata as ad
 
     path = _get_data_path("wdr7_hprc.h5ad")

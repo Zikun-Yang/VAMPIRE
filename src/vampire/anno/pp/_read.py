@@ -7,22 +7,12 @@ import numpy as np
 from vampire._anno import make_raw
 
 if TYPE_CHECKING:
-    import warnings
-    import pyarrow
     import numpy as np
     import pandas as pd
     from pathlib import Path
     import anndata as ad
-    from vampire._report_utils import(
-        get_copy_number
-    )
 
 logger = logging.getLogger(__name__)
-
-MATCH_SCORE = 2
-MISMATCH_PENALTY = 4
-GAP_OPEN_PENALTY = 7
-GAP_EXTEND_PENALTY = 4
 
 ###
 #
@@ -145,7 +135,7 @@ def read_bed(
     columns: dict[str, pl.DataType] = BED_COLS,
 ) -> pl.LazyFrame:
     """
-    Read a BED or BED.GZ file using pysam and polars.
+    Lazily read a BED or BED.GZ file using Polars.
 
     This function returns a :class:`polars.LazyFrame`.
 
@@ -227,14 +217,14 @@ def read_bed(
     return lf
 
 def read_indexed_bed(
-    bed_file: str, 
-    chrom: str, 
-    start: int = 0, 
-    end: int = 1e9,
+    bed_file: str,
+    chrom: str,
+    start: int = 0,
+    end: int | None = None,
     columns: dict[str, pl.DataType] = BED_COLS,
 ) -> pl.LazyFrame:
     """
-    Read a indexed BED.GZ file using pysam and polars.
+    Read an indexed BED.GZ file using pysam and polars.
 
     This function returns a :class:`polars.LazyFrame` and does **not**
     read or parse the file immediately. The file will only be read
@@ -261,8 +251,8 @@ def read_indexed_bed(
     start : int
         Start coordinate of a region to read. Default is 0.
 
-    end : int
-        End coordinate of a region to read. Default is 1e9.
+    end : int | None
+        End coordinate of a region to read. Default is ``None`` (to end of chromosome).
 
     columns : dict[str, pl.DataType]
         Column names and data types to read.
@@ -295,41 +285,33 @@ def read_indexed_bed(
     if not index_file.exists():
         raise FileNotFoundError(index_file)
 
-    # open bed file
-    bed = pysam.TabixFile(str(bed_file))
-
     empty_frame = pl.DataFrame(
         {col: pl.Series([], dtype=dtype) for col, dtype in columns.items()}
     ).lazy()
 
-    # a single fetch iterator: the first record is used to size the schema and
-    # then re-yielded from the *same* iterator (calling bed.fetch() twice would
-    # restart the scan and duplicate the first row)
-    try:
-        records = bed.fetch(chrom, start, end)
-        first_line = next(records, None)
-    except ValueError:
-        # pysam raises for a contig that is not present in the index
-        logger.debug(f"No BED records in {bed_file} for {chrom}:{start}-{end}")
-        return empty_frame
-    if first_line is None:
-        logger.debug(f"No BED records in {bed_file} for {chrom}:{start}-{end}")
-        return empty_frame
+    # Open TabixFile in a context manager so the file descriptor is always closed
+    # once rows are materialized into the DataFrame.
+    with pysam.TabixFile(str(bed_file)) as bed:
+        try:
+            records = bed.fetch(chrom, start, end)
+            first_line = next(records, None)
+        except ValueError:
+            # pysam raises for a contig that is not present in the index
+            logger.debug(f"No BED records in {bed_file} for {chrom}:{start}-{end}")
+            return empty_frame
+        if first_line is None:
+            logger.debug(f"No BED records in {bed_file} for {chrom}:{start}-{end}")
+            return empty_frame
 
-    # get number of columns
-    num_cols = len(first_line.strip().split("\t"))
-    schema = list(columns.keys())[:num_cols]
+        num_cols = len(first_line.strip().split("\t"))
+        schema = list(columns.keys())[:num_cols]
 
-    # build generator to convert tabix fetch output to tuple
-    def fetch_to_rows():
-        # first line already fetched, yield it
-        yield tuple(first_line.strip().split("\t"))
-        # remaining lines (same iterator, no restart)
-        for line in records:
-            yield tuple(line.strip().split("\t"))
+        def fetch_to_rows():
+            yield tuple(first_line.strip().split("\t"))
+            for line in records:
+                yield tuple(line.strip().split("\t"))
 
-    # build lazy dataframe
-    lf = pl.DataFrame(fetch_to_rows(), schema=schema).lazy()
+        lf = pl.DataFrame(fetch_to_rows(), schema=schema).lazy()
 
     existing_cols = set(lf.collect_schema().names())
 
@@ -360,7 +342,7 @@ def read_anno(
     gap_extend_penalty: int = 4,
 ) -> ad.AnnData:
     """
-    Read a vampire annotation result file using pysam and polars.
+    Read a VAMPIRE ``anno`` result set into an :class:`anndata.AnnData` object.
 
     Parameters
     ----------
@@ -415,7 +397,6 @@ def read_anno(
             - motif_array : dict[str, list[str]]
             - orientation_array : dict[str, list[str]]
     """
-    import pyarrow
     import numpy as np
     import pandas as pd
     import anndata as ad
@@ -427,16 +408,17 @@ def read_anno(
     # check file existence
     if not file.endswith(".annotation.tsv"):
         raise ValueError(f"Input file should be *.annotation.tsv, but found: {file}")
+    prefix_base = file.removesuffix(".annotation.tsv")
     anno_file = Path(file)
     if not anno_file.exists():
         raise FileNotFoundError(anno_file)
-    concise_file = Path(file.replace(".annotation.tsv", ".concise.tsv"))
+    concise_file = Path(f"{prefix_base}.concise.tsv")
     if not concise_file.exists():
         raise FileNotFoundError(concise_file)
-    motif_file = Path(file.replace(".annotation.tsv", ".motif.tsv"))
+    motif_file = Path(f"{prefix_base}.motif.tsv")
     if not motif_file.exists():
         raise FileNotFoundError(motif_file)
-    dist_file = Path(file.replace(".annotation.tsv", ".distance.tsv"))
+    dist_file = Path(f"{prefix_base}.distance.tsv")
     if not dist_file.exists():
         raise FileNotFoundError(dist_file)
     if match_score < 0:
@@ -448,11 +430,57 @@ def read_anno(
     if gap_extend_penalty < 0:
         raise ValueError("gap_extend_penalty must be positive!")
 
-    # read
-    anno_df: pl.DataFrame = pl.read_csv(anno_file, separator = "\t", has_header = True, null_values=".")
-    concise_df: pl.DataFrame = pl.read_csv(concise_file, separator = "\t", has_header = True, null_values=".")
-    motif_df: pl.DataFrame = pl.read_csv(motif_file, separator = "\t", has_header = True, null_values=".")
-    dist_df: pl.DataFrame = pl.read_csv(dist_file, separator = "\t", has_header = True, null_values=".")
+    # Explicit schema_overrides prevent Polars from inferring single-copy motif
+    # columns (no commas) or numeric FASTA IDs as integers instead of strings.
+    anno_df: pl.DataFrame = pl.read_csv(
+        anno_file,
+        separator="\t",
+        has_header=True,
+        null_values=".",
+        schema_overrides={
+            "chrom": pl.Utf8,
+            "motif": pl.Utf8,
+            "orientation": pl.Utf8,
+            "sequence": pl.Utf8,
+            "cigar": pl.Utf8,
+        },
+    )
+    concise_df: pl.DataFrame = pl.read_csv(
+        concise_file,
+        separator="\t",
+        has_header=True,
+        null_values=".",
+        schema_overrides={
+            "chrom": pl.Utf8,
+            "motif": pl.Utf8,
+            "orientation": pl.Utf8,
+            "cigar": pl.Utf8,
+        },
+    )
+    motif_df: pl.DataFrame = pl.read_csv(
+        motif_file,
+        separator="\t",
+        has_header=True,
+        null_values=".",
+        schema_overrides={
+            "id": pl.Int64,
+            "motif": pl.Utf8,
+            "copyNumber": pl.Float64,
+            "label": pl.Utf8,
+        },
+    )
+    dist_df: pl.DataFrame = pl.read_csv(
+        dist_file,
+        separator="\t",
+        has_header=True,
+        null_values=".",
+        schema_overrides={
+            "target": pl.Int64,
+            "query": pl.Int64,
+            "distance": pl.Int64,
+            "is_rc": pl.Boolean,
+        },
+    )
 
     # apply use_raw, this need to calculate motifs again
     if use_raw:
@@ -593,18 +621,18 @@ def read_anno(
     logger.debug("added .uns['block_copy_number']")
 
     # make varp (pairwise) - motif distance
-    target_idx: np.ndarray = dist_df["target"].to_numpy()
-    query_idx: np.ndarray = dist_df["query"].to_numpy()
-    distance: np.ndarray = dist_df["distance"].to_numpy()
-    is_rc: np.ndarray = dist_df["is_rc"].to_numpy()
-
-    n: int = max(target_idx.max(), query_idx.max()) + 1
+    n: int = len(var)
     mat_false: np.ndarray = np.zeros((n, n))
-    mat_true: np.ndarray  = np.zeros((n, n))
-    mat_false[target_idx[~is_rc], query_idx[~is_rc]] = distance[~is_rc]
-    mat_false[query_idx[~is_rc], target_idx[~is_rc]] = distance[~is_rc]
-    mat_true[target_idx[is_rc], query_idx[is_rc]] = distance[is_rc]
-    mat_true[query_idx[is_rc], target_idx[is_rc]] = distance[is_rc]
+    mat_true: np.ndarray = np.zeros((n, n))
+    if dist_df.height > 0:
+        target_idx: np.ndarray = dist_df["target"].to_numpy()
+        query_idx: np.ndarray = dist_df["query"].to_numpy()
+        distance: np.ndarray = dist_df["distance"].to_numpy()
+        is_rc: np.ndarray = dist_df["is_rc"].to_numpy()
+        mat_false[target_idx[~is_rc], query_idx[~is_rc]] = distance[~is_rc]
+        mat_false[query_idx[~is_rc], target_idx[~is_rc]] = distance[~is_rc]
+        mat_true[target_idx[is_rc], query_idx[is_rc]] = distance[is_rc]
+        mat_true[query_idx[is_rc], target_idx[is_rc]] = distance[is_rc]
     adata.varp["motif_distance"] = mat_false
     adata.varp["rc_motif_distance"] = mat_true
     logger.debug("added .varp['motif_distance'] and .varp['rc_motif_distance']")

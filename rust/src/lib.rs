@@ -128,6 +128,15 @@ fn scan_sequences(
     gpu: bool,
     gpu_strict: bool,
 ) -> PyResult<(Vec<PyScanHit>, PyScanStats)> {
+    if match_score <= 0
+        || mismatch_penalty < 0
+        || gap_open_penalty < 0
+        || gap_extend_penalty < 0
+    {
+        return Err(PyValueError::new_err(
+            "match_score must be > 0 and mismatch/gap penalties must be >= 0",
+        ));
+    }
     let cfg = scan::ScanConfig {
         ksizes,
         max_period,
@@ -356,6 +365,15 @@ fn anno_sequences(
     gpu: bool,
     gpu_strict: bool,
 ) -> PyResult<PyAnnoResult> {
+    if match_score <= 0
+        || mismatch_penalty < 0
+        || gap_open_penalty < 0
+        || gap_extend_penalty < 0
+    {
+        return Err(PyValueError::new_err(
+            "match_score must be > 0 and mismatch/gap penalties must be >= 0",
+        ));
+    }
     let cfg = anno::AnnoConfig {
         ksize,
         motifnum,

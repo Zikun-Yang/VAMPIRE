@@ -75,7 +75,7 @@ def ops_to_cigar(ops: List[str], m: int) -> str:
 
     return "".join(cigar)
 
-def get_copy_number(cigar: str, m: int | None) -> float:
+def get_copy_number(cigar: str, m: int | None) -> float | None:
     """
     Get the copy number of the region
     Inputs:

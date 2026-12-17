@@ -544,7 +544,7 @@ def plot_entropy_distribution(df: pl.DataFrame, bin_width: float = 0.02) -> go.F
 
     return fig
 
-def plot_length_period_distribution(df: pl.DataFrame, nbin: int = 100) -> go.Figure:
+def plot_length_period_distribution(df: pl.DataFrame, nbin: int = 100, zero_based: bool = False) -> go.Figure:
     """
     Plot the length/period distribution
     Input:
@@ -552,9 +552,11 @@ def plot_length_period_distribution(df: pl.DataFrame, nbin: int = 100) -> go.Fig
     Output:
         fig: go.Figure (histogram plot)
     """
+    is_zero_based = zero_based or ("itemRgb" in df.columns)
+    length_expr = (pl.col("end") - pl.col("start")) if is_zero_based else (pl.col("end") - pl.col("start") + 1)
     # prepare data
     df = df.with_columns([
-        (pl.col("end") - pl.col("start") + 1).alias("length")])
+        length_expr.alias("length")])
     df = df.with_columns([
         (pl.col("length").log10()).alias("log10_length"),
         (pl.col("period").log10()).alias("log10_period")
@@ -667,8 +669,8 @@ def plot_smoothness_score_distribution(smoothness: Dict[int, pl.DataFrame]) -> g
         data = smoothness[ksize]
         # set visibility
         visible = True if ksize == max_ksize else False
-        subfig = go.Bar(x=data["score"][1:100],
-                        y=data["count"][1:100],
+        subfig = go.Bar(x=data["score"][1:101],
+                        y=data["count"][1:101],
                         name=f"k={ksize}",
                         visible=visible,
                         marker=dict(color="#C1121F"), # red
@@ -709,8 +711,8 @@ def plot_smoothness_score_distribution(smoothness: Dict[int, pl.DataFrame]) -> g
         paper_bgcolor='rgba(0,0,0,0)',
         # grid color
         xaxis=dict(
-            title="Smoothness",
-            range=[0, 100],
+            title="Smoothness (1–100)",
+            range=[0.5, 100.5],
             showline=True,       # show axis line
             linecolor='black',   # axis line color
             showgrid=True,
@@ -720,7 +722,8 @@ def plot_smoothness_score_distribution(smoothness: Dict[int, pl.DataFrame]) -> g
             showticklabels=True
         ),
         yaxis=dict(
-            title="Count",
+            title="Count (log scale)",
+            type="log",
             showline=True,
             linecolor='black',
             showgrid=True,
@@ -779,16 +782,35 @@ def plot_tr_distribution(
     win_len: int = max(10, max_chr_len // resolution)
 
     selected_chroms = list(selected_metainfo.keys())
-    sub_df = (
-        df.filter(pl.col("chrom").is_in(selected_chroms))
-        .with_columns((pl.col("end") - pl.col("start") + 1).alias("length"))
-        .select(["chrom", "start", "end", "length", "period"])
-        .sort(["chrom", "start", "end"])
-    )
+    is_zero_based = "itemRgb" in df.columns
+    if is_zero_based:
+        # 0-based half-open [start, end) -> 0-based closed [start, end - 1]
+        sub_df = (
+            df.filter(pl.col("chrom").is_in(selected_chroms))
+            .with_columns([
+                (pl.col("end") - pl.col("start")).alias("length"),
+                pl.col("start").alias("start0"),
+                (pl.col("end") - 1).alias("end0"),
+            ])
+            .select(["chrom", "start0", "end0", "length", "period"])
+            .sort(["chrom", "start0", "end0"])
+        )
+    else:
+        # 1-based closed [start, end] -> 0-based closed [start - 1, end - 1]
+        sub_df = (
+            df.filter(pl.col("chrom").is_in(selected_chroms))
+            .with_columns([
+                (pl.col("end") - pl.col("start") + 1).alias("length"),
+                (pl.col("start") - 1).alias("start0"),
+                (pl.col("end") - 1).alias("end0"),
+            ])
+            .select(["chrom", "start0", "end0", "length", "period"])
+            .sort(["chrom", "start0", "end0"])
+        )
 
     by_chrom: Dict[str, List[tuple[int, int, int, int]]] = {}
-    for chrom, start, end, length, period in sub_df.iter_rows():
-        by_chrom.setdefault(chrom, []).append((int(start), int(end), int(length), int(period)))
+    for chrom, start0, end0, length, period in sub_df.iter_rows():
+        by_chrom.setdefault(chrom, []).append((int(start0), int(end0), int(length), int(period)))
 
     records = []
     for chrom, chr_len in selected_metainfo.items():

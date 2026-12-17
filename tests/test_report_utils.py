@@ -187,9 +187,13 @@ class TestScanReportScalability:
         fig = plot_tr_distribution(df, fasta_metainfo, resolution=10)
         assert len(fig.data) == 3
 
-        # Verify trace values match calculate_window_stats window-by-window
+        # Verify trace values match calculate_window_stats window-by-window (1-based closed -> 0-based closed)
         win_len = max(10, 200 // 10)  # 20
-        df_len = df.with_columns((pl.col("end") - pl.col("start") + 1).alias("length"))
+        df_len = df.with_columns([
+            (pl.col("end") - pl.col("start") + 1).alias("length"),
+            (pl.col("start") - 1).alias("start"),
+            (pl.col("end") - 1).alias("end"),
+        ])
         expected_tr_frac = []
         expected_med_len = []
         expected_med_period = []
@@ -235,3 +239,85 @@ class TestScanReportScalability:
         assert len(fig.layout.shapes) <= 50
         assert rep_df["canonical_motif"][0] == "AGCGCT"
         assert rep_df["canonical_motif"][1] == "AATTTT"
+
+    def test_smoothness_plot_includes_100_and_uses_log_y(self):
+        from vampire._report_utils._plot import plot_smoothness_score_distribution
+        from vampire._report_utils._stats_basic import calculate_smoothness_coverage
+
+        counts = [0] * 101
+        counts[50] = 200
+        counts[100] = 5000
+        smoothness = {9: pl.DataFrame({"score": list(range(101)), "count": counts})}
+        fig = plot_smoothness_score_distribution(smoothness)
+        xs = list(fig.data[0].x)
+        ys = list(fig.data[0].y)
+        assert xs[0] == 1 and xs[-1] == 100
+        assert ys[-1] == 5000
+        assert fig.layout.yaxis.type == "log"
+
+        # All-zero histogram must not divide by zero
+        zero_html = calculate_smoothness_coverage(
+            {9: pl.DataFrame({"score": list(range(101)), "count": [0] * 101})}, 50
+        )
+        assert "0.00%" in zero_html
+
+    def test_bed_and_trf_reports_produce_identical_lengths_and_distribution(self):
+        from vampire._report_utils._plot import plot_length_period_distribution
+
+        trf_df = pl.DataFrame(
+            {
+                "chrom": ["chr1", "chr1"],
+                "start": [10, 110],
+                "end": [30, 140],
+                "period": [5, 6],
+                "copyNumber": [4.2, 5.1],
+                "motif": ["ACGTG", "AAAATT"],
+            }
+        )
+        bed_df = pl.DataFrame(
+            {
+                "chrom": ["chr1", "chr1"],
+                "start": [9, 109],  # 0-based half-open equivalent of [10, 30] and [110, 140]
+                "end": [30, 140],
+                "period": [5, 6],
+                "copyNumber": [4.2, 5.1],
+                "motif": ["ACGTG", "AAAATT"],
+                "itemRgb": ["255,0,0", "0,255,0"],
+            }
+        )
+        fasta_metainfo = {"chr1": 200}
+        fig_trf = plot_tr_distribution(trf_df, fasta_metainfo, resolution=10)
+        fig_bed = plot_tr_distribution(bed_df, fasta_metainfo, resolution=10)
+        assert list(fig_trf.data[0].marker.color) == pytest.approx(list(fig_bed.data[0].marker.color))
+        assert list(fig_trf.data[1].marker.color) == pytest.approx(list(fig_bed.data[1].marker.color))
+
+        lp_trf = plot_length_period_distribution(trf_df)
+        lp_bed = plot_length_period_distribution(bed_df)
+        assert list(lp_trf.data[2].x) == pytest.approx(list(lp_bed.data[2].x))
+
+    def test_read_anno_handles_single_copy_and_empty_distance(self, tmp_path):
+        import vampire as vp
+
+        prefix = tmp_path / "single"
+        (tmp_path / "single.annotation.tsv").write_text(
+            "chrom\tlength\tstart\tend\tmotif\torientation\tsequence\tscore\tcigar\n"
+            "101\t5\t1\t5\t0\t+\tATTGG\t10\t5=/\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "single.concise.tsv").write_text(
+            "chrom\tlength\tstart\tend\tmotif\torientation\tcopyNumber\tscore\tcigar\n"
+            "101\t5\t1\t5\t0\t+\t1.0\t10\t5=/\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "single.motif.tsv").write_text(
+            "id\tmotif\tcopyNumber\tlabel\n0\tATTGG\t1.0\tUNKNOWN\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "single.distance.tsv").write_text(
+            "target\tquery\tdistance\tis_rc\n",
+            encoding="utf-8",
+        )
+        adata = vp.anno.pp.read_anno(str(tmp_path / "single.annotation.tsv"))
+        assert list(adata.obs.index) == ["101"]
+        assert adata.uns["motif_array"] == {"101": ["0"]}
+        assert adata.varp["motif_distance"].shape == (1, 1)

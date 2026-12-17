@@ -1,7 +1,7 @@
+import gzip
 import sys
 import shlex
 import polars as pl
-from pathlib import Path
 from Bio import SeqIO
 from typing import Tuple, List, Dict
 import logging
@@ -55,16 +55,17 @@ def get_representative_motifs(df: pl.DataFrame) -> pl.DataFrame:
 
 def make_fasta_metainfo(fasta_filepath: str) -> dict:
     """
-    Make the fasta metainfo
+    Make the fasta metainfo (supports plain FASTA and gzip-compressed ``.gz``).
     Input:
         fasta_filepath: str
     Output:
         metainfo: dict, format: {chrom_name: length}
     """
     metainfo: dict[str, int] = {} # name -> length
-    # read fasta file
-    for record in SeqIO.parse(fasta_filepath, "fasta"):
-        metainfo[record.id] = len(record.seq)
+    opener = gzip.open if str(fasta_filepath).endswith(".gz") else open
+    with opener(fasta_filepath, "rt", encoding="utf-8") as handle:
+        for record in SeqIO.parse(handle, "fasta"):
+            metainfo[record.id] = len(record.seq)
     return metainfo
 
 def calculate_smoothness_coverage(smoothness: Dict[int, pl.DataFrame], min_smoothness: int) -> str:
@@ -90,10 +91,13 @@ def calculate_smoothness_coverage(smoothness: Dict[int, pl.DataFrame], min_smoot
         data = smoothness[ksize]
         if "count" in data.columns and data.height > 0:
             base_count = data.select(pl.col("count").sum()).item()
-            base_beyond_threshold_count = data.filter(pl.col("score") > min_smoothness).select(pl.col("count").sum()).item()
-            coverage = float(base_beyond_threshold_count) / float(base_count)
+            if base_count and base_count > 0:
+                base_beyond_threshold_count = data.filter(pl.col("score") > min_smoothness).select(pl.col("count").sum()).item()
+                coverage = float(base_beyond_threshold_count) / float(base_count)
+            else:
+                coverage = 0.0
         else:
-            coverage = 0
+            coverage = 0.0
         table_content += table_raw_template.replace("$KEY$", f"Smoothness above threshold (k={ksize})").replace("$VALUE$", f"{coverage:.2%}")
 
     return f"""
@@ -103,44 +107,6 @@ def calculate_smoothness_coverage(smoothness: Dict[int, pl.DataFrame], min_smoot
     </tbody>
     </table>
     """
-
-def get_number_of_raw_trs(job_dir: str) -> int:
-    """
-    Get the number of raw trs
-    Input:
-        job_dir: str
-    Output:
-        number: str, e.g. "1,000"
-    """
-    number = 0
-    filepaths = list(Path(job_dir).glob("raw_rgns/*.tsv"))
-    for filepath in filepaths:
-        if filepath.stat().st_size == 0:
-            logger.debug(f"Skipping empty file: {filepath}")
-            continue
-        lf = pl.scan_csv(filepath, separator="\t", has_header=False, infer_schema_length=0)
-        n_rows = lf.select(pl.len()).collect().item()
-        number += n_rows
-    return f"{number:,}"
-
-def get_number_of_polished_trs(job_dir: str) -> int:
-    """
-    Get the number of polished trs
-    Input:
-        job_dir: str
-    Output:
-        number: str, e.g. "1,000"
-    """
-    number = 0
-    filepaths = list(Path(job_dir).glob("polished_rgns/*.tsv"))
-    for filepath in filepaths:
-        if filepath.stat().st_size == 0:
-            logger.debug(f"Skipping empty file: {filepath}")
-            continue
-        lf = pl.scan_csv(filepath, separator="\t", has_header=False, infer_schema_length=0)
-        n_rows = lf.select(pl.len()).collect().item()
-        number += n_rows
-    return f"{number:,}"
 
 def calculate_window_stats(chrom_df: pl.DataFrame, w_start: int, w_end: int) -> Tuple[float, int, int]:
     """

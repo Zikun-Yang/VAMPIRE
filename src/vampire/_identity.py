@@ -155,6 +155,9 @@ def invert_annotation(annotation: pd.DataFrame) -> pd.DataFrame:
 
         sub_annotation_list.append(sub_annotation)
 
+    if not sub_annotation_list:
+        return annotation.reset_index(drop=True)
+
     inverted_annotation = pd.concat(sub_annotation_list)
     inverted_annotation.reset_index(inplace=True, drop=True)
 
@@ -314,7 +317,8 @@ def run_identity(cfg: dict[str, Any]) -> None:
             identity_matrix = identity_matrix[["query_name", "query_start", "query_end", "reference_name", "reference_start", "reference_end", "perID_by_events"]]
 
             # save the identity matrix
-            filename = f"{output}_{seq}.bed"
+            safe_seq = str(seq).replace("/", "_")
+            filename = f"{output}_{safe_seq}.bed"
             with open(filename, "w") as f:
                 f.write("#" + "\t".join(identity_matrix.columns) + "\n")
                 identity_matrix.to_csv(f, sep="\t", index=False, header=False)

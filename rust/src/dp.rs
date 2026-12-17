@@ -1423,7 +1423,12 @@ fn cyclic_dp_pass1_with_gaps(
     let mut curr_d = vec![NEG_INF; m];
 
     let mut best_s = 0i32;
-    let mut band_state = BandLockState::new(m, band_half_width, params);
+    let eff_bw = if m >= ROW_UNBANDED_FLAG as usize {
+        None
+    } else {
+        band_half_width
+    };
+    let mut band_state = BandLockState::new(m, eff_bw, params);
     let mut last_unbanded_end: usize = 0;
     let mut best_j = 0usize;
     let mut best_st = 0u8;
@@ -1436,14 +1441,17 @@ fn cyclic_dp_pass1_with_gaps(
             checkpoints[off + m..off + 2 * m].copy_from_slice(&prev_i);
             checkpoints[off + 2 * m..off + 3 * m].copy_from_slice(&prev_d);
         }
-        let bw = band_state.before_row(band_half_width);
+        let bw = band_state.before_row(eff_bw);
         let use_full = bw.is_none();
         if use_full {
             last_unbanded_end = i + 1;
         }
         let center = (best_j + 1) % m;
-        let rc_flags = if use_full { ROW_UNBANDED_FLAG } else { 0 };
-        row_centers.push((center as u16) | rc_flags);
+        row_centers.push(if use_full {
+            ROW_UNBANDED_FLAG
+        } else {
+            center as u16
+        });
         let (rs, rj, rst) = step_dp_row(
             seq[i],
             go[i],
@@ -2657,9 +2665,16 @@ pub fn compute_nt_composition_and_entropy(encoded: &[i8]) -> ([i32; 4], f64) {
         frac[idx] = (idx, raw[idx] - fl);
     }
     frac.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    let remain = (100 - sum_floor).max(0) as usize;
-    for &(idx, _) in frac.iter().take(remain.min(4)) {
-        floored[idx] += 1;
+    let target_sum = ((valid_n as f64) / nf * 100.0).round() as i32;
+    let mut remain = (target_sum - sum_floor).max(0) as usize;
+    for &(idx, _) in &frac {
+        if remain == 0 {
+            break;
+        }
+        if counts[idx] > 0 {
+            floored[idx] += 1;
+            remain -= 1;
+        }
     }
 
     (floored, (entropy * 100.0).round() / 100.0)
@@ -2755,6 +2770,16 @@ mod tests {
         let seq_with_n = encode_seq_bytes(b"ACGTANNNNNACGTAACGTA");
         let refined = refine_motif_cyclic(&seq_with_n, &motif, &ScoringParams::relaxed_refine(), 2);
         assert_eq!(refined, motif);
+    }
+
+    #[test]
+    fn test_nt_composition_with_n_bases() {
+        let (counts, _) = compute_nt_composition_and_entropy(&encode_seq_bytes(b"AAAAANNNNN"));
+        assert_eq!(counts, [50, 0, 0, 0]);
+        let (counts2, _) = compute_nt_composition_and_entropy(&encode_seq_bytes(b"ACN"));
+        assert_eq!(counts2, [34, 33, 0, 0]);
+        let (counts3, _) = compute_nt_composition_and_entropy(&encode_seq_bytes(b"NNNNN"));
+        assert_eq!(counts3, [0, 0, 0, 0]);
     }
 
     #[test]

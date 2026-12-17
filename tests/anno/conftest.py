@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-# Set alignment globals before numba compiles the jitted functions.
+# Align legacy Python helper globals with the test scoring parameters.
 import vampire._anno as _anno
 
 _anno.MATCH_SCORE = 2

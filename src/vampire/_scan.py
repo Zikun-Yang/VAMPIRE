@@ -196,9 +196,11 @@ def _format_hit_row(hit: Any, fmt: str) -> list[Any]:
 def _format_bed12_row(hit: Any) -> list[Any]:
     span = hit.end - hit.start + 1
     bed_start = hit.start - 1
-    motif_disp = (
-        f"{hit.motif[:6]}...{hit.motif[-6:]}" if len(hit.motif) > 10 else hit.motif
-    )
+    if len(hit.motif) > 10:
+        flank = min(6, (len(hit.motif) - 1) // 2)
+        motif_disp = f"{hit.motif[:flank]}...{hit.motif[-flank:]}"
+    else:
+        motif_disp = hit.motif
     name = f"{motif_disp}|{hit.period}bp|{hit.copy_number:.2f}"
     pseudo_score = min(1000, max(0, int(hit.score)))
     return [
@@ -446,4 +448,6 @@ def run_scan(cfg: dict[str, Any]) -> None:
             logger.info("Skipping report generation")
 
     logger.info("Bye.")
-    shutil.copy2(f"{job_dir}/log.log", f"{cfg['prefix']}.log")
+    log_src = Path(job_dir) / "log.log"
+    if log_src.exists():
+        shutil.copy2(log_src, f"{cfg['prefix']}.log")

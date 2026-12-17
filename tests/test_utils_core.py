@@ -136,3 +136,11 @@ class TestIntegerBounds:
             decode_int_to_array(-1, 3)
         with pytest.raises(ValueError, match="non-negative"):
             decode_int_to_array(-1, 40)
+
+
+class TestRustScoringValidation:
+    def test_core_rejects_negative_penalties(self):
+        with pytest.raises(ValueError, match="match_score"):
+            _core.scan_sequences([("s1", "ACGT" * 20)], [3], gap_extend_penalty=-1)
+        with pytest.raises(ValueError, match="match_score"):
+            _core.anno_sequences([("s1", "ACGT" * 20)], [], match_score=0)

@@ -277,10 +277,6 @@ pub fn phase_difference(m1: &str, m2: &str) -> usize {
 }
 
 /// Compute pairwise distance table sorted by `(distance ASC, sum_copyNumber ASC, target ASC, query ASC)`.
-pub fn compute_motif_distances_rs(motifs: &[AnnoMotif], threads: usize) -> Vec<AnnoDist> {
-    compute_motif_distances_rs_with_gpu(motifs, threads, None)
-}
-
 pub fn compute_motif_distances_rs_with_gpu(
     motifs: &[AnnoMotif],
     threads: usize,
@@ -300,6 +296,18 @@ pub fn compute_motif_distances_rs_with_gpu(
     }
 
     let rc_motifs: Vec<String> = motifs.iter().map(|m| reverse_complement(&m.motif)).collect();
+    let eff_threads = threads.max(1);
+    let run_in_pool = |f: &(dyn Fn() -> Vec<AnnoDist> + Sync)| -> Vec<AnnoDist> {
+        if eff_threads <= 1 {
+            f()
+        } else {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(eff_threads)
+                .build()
+                .map(|pool| pool.install(f))
+                .unwrap_or_else(|_| f())
+        }
+    };
     let mut out_opt: Option<Vec<AnnoDist>> = None;
 
     if let Some(backend) = gpu_backend {
@@ -327,25 +335,31 @@ pub fn compute_motif_distances_rs_with_gpu(
             b_rc_offs.push((off, rb.len() as u32));
         }
 
-        let per_pair: Vec<(usize, Vec<usize>, u64)> = pairs
-            .par_iter()
-            .map(|&(i, j, is_rc)| {
-                let ab = motifs[i].motif.as_bytes();
-                let bb = if is_rc {
-                    rc_motifs[j].as_bytes()
-                } else {
-                    motifs[j].motif.as_bytes()
-                };
-                if ab.is_empty() || bb.is_empty() || ab == bb || bb.len() > crate::cuda::MAX_GPU_EDIT_LEN {
-                    return (0, Vec::new(), 0);
-                }
-                let aa_off = a_offs[i].0 as usize;
-                let aa = &raw_buf[aa_off..aa_off + ab.len() * 2];
-                let shifts = cyclic_candidate_shifts(aa, ab.len(), bb, bb.len());
-                let work = (ab.len() as u64) * (bb.len() as u64) * (shifts.len() as u64);
-                (bb.len(), shifts, work)
-            })
-            .collect();
+        let map_pair = |&(i, j, is_rc): &(usize, usize, bool)| {
+            let ab = motifs[i].motif.as_bytes();
+            let bb = if is_rc {
+                rc_motifs[j].as_bytes()
+            } else {
+                motifs[j].motif.as_bytes()
+            };
+            if ab.is_empty() || bb.is_empty() || ab == bb || bb.len() > crate::cuda::MAX_GPU_EDIT_LEN {
+                return (0, Vec::new(), 0);
+            }
+            let aa_off = a_offs[i].0 as usize;
+            let aa = &raw_buf[aa_off..aa_off + ab.len() * 2];
+            let shifts = cyclic_candidate_shifts(aa, ab.len(), bb, bb.len());
+            let work = (ab.len() as u64) * (bb.len() as u64) * (shifts.len() as u64);
+            (bb.len(), shifts, work)
+        };
+        let per_pair: Vec<(usize, Vec<usize>, u64)> = if eff_threads <= 1 {
+            pairs.iter().map(map_pair).collect()
+        } else {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(eff_threads)
+                .build()
+                .map(|pool| pool.install(|| pairs.par_iter().map(map_pair).collect()))
+                .unwrap_or_else(|_| pairs.iter().map(map_pair).collect())
+        };
 
         let total_work: u64 = per_pair.iter().map(|x| x.2).sum();
         if total_work >= crate::cuda::gpu_min_cells(5_000_000) {
@@ -380,10 +394,8 @@ pub fn compute_motif_distances_rs_with_gpu(
                 for (gi, &pidx) in gpu_pair_indices.iter().enumerate() {
                     map_dist[pidx] = gpu_dists[gi];
                 }
-                let built: Vec<AnnoDist> = pairs
-                    .par_iter()
-                    .enumerate()
-                    .map(|(pidx, &(i, j, is_rc))| {
+                let built = run_in_pool(&|| {
+                    let build_one = |(pidx, &(i, j, is_rc)): (usize, &(usize, usize, bool))| {
                         let d = if map_dist[pidx] != usize::MAX {
                             map_dist[pidx]
                         } else {
@@ -400,8 +412,13 @@ pub fn compute_motif_distances_rs_with_gpu(
                             distance: d,
                             is_rc,
                         }
-                    })
-                    .collect();
+                    };
+                    if eff_threads <= 1 {
+                        pairs.iter().enumerate().map(build_one).collect()
+                    } else {
+                        pairs.par_iter().enumerate().map(build_one).collect()
+                    }
+                });
                 out_opt = Some(built);
             }
         }
@@ -425,8 +442,8 @@ pub fn compute_motif_distances_rs_with_gpu(
             }
         };
 
-        if threads > 1 && pairs.len() > 16 {
-            pairs.par_iter().map(calc_pair).collect()
+        if eff_threads > 1 && pairs.len() > 16 {
+            run_in_pool(&|| pairs.par_iter().map(calc_pair).collect())
         } else {
             pairs.iter().map(calc_pair).collect()
         }
@@ -463,7 +480,7 @@ fn polish_candidate_motifs(
     ref_motifs: &[(String, String)],
     cfg: &AnnoConfig,
 ) -> Vec<CandidatePoolEntry> {
-    let mut prepped_refs: Vec<(String, String, String)> = Vec::new(); // (label, fwd_canon, rc_canon)
+    let mut prepped_refs: Vec<(String, String)> = Vec::new(); // (label, fwd_canon)
     for (lbl, seq) in ref_motifs {
         let clean: String = seq
             .bytes()
@@ -476,15 +493,14 @@ fn polish_candidate_motifs(
             continue;
         }
         let fwd_c = booth_canonicalize(&clean);
-        let rc_c = booth_canonicalize(&reverse_complement(&fwd_c));
-        prepped_refs.push((lbl.clone(), fwd_c, rc_c));
+        prepped_refs.push((lbl.clone(), fwd_c));
     }
 
     if cfg.no_denovo {
         // Pure reference mode: filter optional lmin/lmax and deduplicate canonically/RC
         let mut seen: FastSet<String> = FastSet::default();
         let mut out = Vec::new();
-        for (lbl, fwd_c, _) in prepped_refs {
+        for (lbl, fwd_c) in prepped_refs {
             if let Some(mn) = cfg.lmin {
                 if fwd_c.len() < mn {
                     continue;
@@ -522,7 +538,13 @@ fn polish_candidate_motifs(
             let mut best_ref_seq = "";
             let mut best_is_rc = false;
 
-            for (rlbl, rfwd, _) in &prepped_refs {
+            let rc_seq = if cfg.reverse {
+                Some(booth_canonicalize(&reverse_complement(&seq)))
+            } else {
+                None
+            };
+
+            for (rlbl, rfwd) in &prepped_refs {
                 let max_l = seq.len().max(rfwd.len());
                 if max_l == 0 {
                     continue;
@@ -540,9 +562,8 @@ fn polish_candidate_motifs(
                     best_ref_seq = rfwd.as_str();
                     best_is_rc = false;
                 }
-                if cfg.reverse {
-                    let rc_seq = booth_canonicalize(&reverse_complement(&seq));
-                    let (d_rev, _) = cyclic_edit_distance(&rc_seq, rfwd);
+                if let Some(ref rc_s) = rc_seq {
+                    let (d_rev, _) = cyclic_edit_distance(rc_s, rfwd);
                     let sim_rev = 1.0 - (d_rev as f64) / (max_l as f64);
                     if sim_rev > best_sim {
                         best_sim = sim_rev;
@@ -2738,8 +2759,6 @@ fn anno_sequences_inner(
             lmax: cfg.lmax,
             reverse: cfg.reverse,
             auto: cfg.auto,
-            seq_win_size: cfg.seq_win_size,
-            seq_ovlp_size: cfg.seq_ovlp_size,
             scoring: cfg.scoring,
             threads: cfg.threads.max(1),
         };
@@ -2860,7 +2879,6 @@ fn anno_sequences_inner(
 
     // Flatten `(seq_idx, w_idx, w_start, w_end)` jobs so long sequences parallelize across all threads!
     let mut win_jobs: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut seq_win_counts: Vec<usize> = vec![0; prepared.len()];
     for (si, p) in prepared.iter().enumerate() {
         let vl = p.valid_enc.len();
         if vl == 0 {
@@ -2877,7 +2895,6 @@ fn anno_sequences_inner(
             }
             ws += win_step;
         }
-        seq_win_counts[si] = wi;
     }
 
     // Parallel B-state + run_dp annotation across all windows (optional Mega-Batch GPU offload)
@@ -3335,6 +3352,9 @@ fn build_empty_motif_result(prepared: &[PreparedSeq], effective_k: usize) -> Ann
     let mut annotations = Vec::with_capacity(prepared.len());
     let mut concise = Vec::with_capacity(prepared.len());
     for p in prepared {
+        if p.raw_len == 0 {
+            continue;
+        }
         let vl = p.valid_enc.len();
         let (r_start, r_end, cig, seq) = if vl > 0 {
             (
@@ -3344,7 +3364,7 @@ fn build_empty_motif_result(prepared: &[PreparedSeq], effective_k: usize) -> Ann
                 p.valid_str.clone(),
             )
         } else {
-            (1, p.raw_len.max(1), format!("{}N", p.raw_len), String::new())
+            (1, p.raw_len, format!("{}N", p.raw_len), String::new())
         };
         annotations.push(AnnoRow {
             chrom: p.chrom.clone(),

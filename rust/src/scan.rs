@@ -3,7 +3,7 @@
 //! two-phase consensus-first refinement -> X-drop border extension ->
 //! linear-space checkpointed alignment -> contig NMS & secondary reporting.
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
@@ -1639,17 +1639,6 @@ struct ClusterShard {
 /// so adjacent/inverted same-period blocks inside a chained cluster are all recovered,
 /// skipping periods already covered cleanly by `known_hits` or already tested inside an
 /// enclosing high-identity hit in the same shard.
-fn annotate_cluster_with_known(
-    cluster: &LocusCluster,
-    encoded: &[i8],
-    cfg: &ScanConfig,
-    known_hits: &[InternalHit],
-    tested_in_hit: &mut Vec<(usize, usize)>,
-) -> Vec<InternalHit> {
-    annotate_cluster_with_known_checked(cluster, encoded, cfg, known_hits, tested_in_hit, None)
-        .unwrap_or_default()
-}
-
 fn annotate_cluster_with_known_checked(
     cluster: &LocusCluster,
     encoded: &[i8],
@@ -1789,16 +1778,6 @@ fn annotate_shard_with_gpu(
         shard_hits.extend(chits);
     }
     Ok(shard_hits)
-}
-
-#[allow(dead_code)]
-fn annotate_cluster(
-    cluster: &LocusCluster,
-    encoded: &[i8],
-    cfg: &ScanConfig,
-) -> Vec<InternalHit> {
-    let mut tested = Vec::new();
-    annotate_cluster_with_known(cluster, encoded, cfg, &[], &mut tested)
 }
 
 #[derive(Clone, Debug)]
@@ -4892,7 +4871,6 @@ fn run_wavefront_shards(
         state: Mutex<SchedState>,
         cv_cpu: Condvar,
         cv_gpu: [Condvar; NUM_GPU_LANES],
-        abort_flag: std::sync::atomic::AtomicBool,
     }
 
     let refill_locked = |st: &mut SchedState| {
@@ -5249,7 +5227,6 @@ fn run_wavefront_shards(
         state: Mutex::new(init_state),
         cv_cpu: Condvar::new(),
         cv_gpu: std::array::from_fn(|_| Condvar::new()),
-        abort_flag: std::sync::atomic::AtomicBool::new(false),
     };
     let fallback_pool = ThreadPoolBuilder::new()
         .num_threads((num_workers / 2).clamp(4, 8))
@@ -5259,7 +5236,6 @@ fn run_wavefront_shards(
     let handle_gpu_err = |st: &mut SchedState, e: String| -> bool {
         if cfg.gpu_strict {
             st.abort_err = Some(e);
-            shared.abort_flag.store(true, std::sync::atomic::Ordering::Relaxed);
             shared.cv_cpu.notify_all();
             for cv in &shared.cv_gpu {
                 cv.notify_all();
@@ -5345,7 +5321,6 @@ fn run_wavefront_shards(
                                     "Wavefront scheduler stalled with empty queues and active runners: live={}, busy_adv={}, gpu_busy={:?}, exh={}, tail={}, diag={:?}",
                                     st.live_runners, st.busy_advancers, st.gpu_busy, st.gpu_spawn_exhausted, st.tail_mode, diag
                                 ));
-                                shared.abort_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                                 shared.cv_cpu.notify_all();
                                 wake_all_gpus();
                                 break None;
@@ -5908,10 +5883,6 @@ fn run_wavefront_shards(
                                     st.active_giants -= 1;
                                     if st.abort_err.is_none() {
                                         st.abort_err = Some(e);
-                                        shared.abort_flag.store(
-                                            true,
-                                            std::sync::atomic::Ordering::Relaxed,
-                                        );
                                     }
                                     shared.cv_cpu.notify_all();
                                     wake_all_gpus();
@@ -6033,10 +6004,6 @@ fn run_wavefront_shards(
                                 Err(e) => {
                                     if st.abort_err.is_none() {
                                         st.abort_err = Some(e);
-                                        shared.abort_flag.store(
-                                            true,
-                                            std::sync::atomic::Ordering::Relaxed,
-                                        );
                                     }
                                     shared.cv_cpu.notify_all();
                                     wake_all_gpus();
@@ -6078,10 +6045,6 @@ fn run_wavefront_shards(
                                 Err(e) => {
                                     if st.abort_err.is_none() {
                                         st.abort_err = Some(e);
-                                        shared.abort_flag.store(
-                                            true,
-                                            std::sync::atomic::Ordering::Relaxed,
-                                        );
                                     }
                                     shared.cv_cpu.notify_all();
                                     wake_all_gpus();
@@ -8324,7 +8287,6 @@ pub fn scan_sequences_rs_checked(
 
     // Sort deterministically by contig order? Contigs are already iterated in order `0..n_contigs`,
     // and each contig's `nms_contig_hits` is sorted by `(start, end, -score, period)`.
-    let _ = Ordering::Equal;
     Ok((out_hits, stats))
 }
 

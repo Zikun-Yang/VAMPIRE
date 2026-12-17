@@ -1161,14 +1161,16 @@ pub fn merge_compatible_regions(mut rgns: Vec<RawRegion>) -> Vec<RawRegion> {
     }
     rgns.sort_by_key(|r| (r.start, r.end));
     let mut merged: Vec<RawRegion> = Vec::with_capacity(rgns.len());
+    let mut prefix_max_end: Vec<usize> = Vec::with_capacity(rgns.len());
     for r in rgns {
-        let mut merged_into = false;
+        let mut merged_into: Option<usize> = None;
         let max_chain_gap = (2 * r.period).clamp(40, 300);
-        for m in merged.iter_mut().rev() {
+        for idx in (0..merged.len()).rev() {
+            if r.start > prefix_max_end[idx] + 600 {
+                break;
+            }
+            let m = &mut merged[idx];
             if m.end + max_chain_gap < r.start {
-                if r.start - m.end > 600 {
-                    break;
-                }
                 continue;
             }
             let min_p = m.period.min(r.period);
@@ -1183,11 +1185,21 @@ pub fn merge_compatible_regions(mut rgns: Vec<RawRegion>) -> Vec<RawRegion> {
                 m.end = m.end.max(r.end);
                 m.smoothness = m.smoothness.max(r.smoothness);
                 m.support_len += r.support_len;
-                merged_into = true;
+                merged_into = Some(idx);
                 break;
             }
         }
-        if !merged_into {
+        if let Some(idx) = merged_into {
+            let new_end = merged[idx].end;
+            for pme in &mut prefix_max_end[idx..] {
+                if *pme >= new_end {
+                    break;
+                }
+                *pme = new_end;
+            }
+        } else {
+            let prev_max = prefix_max_end.last().copied().unwrap_or(0);
+            prefix_max_end.push(prev_max.max(r.end));
             merged.push(r);
         }
     }
@@ -2256,5 +2268,22 @@ mod tests {
             .collect();
         collect_gapped_hits_packed(&seq, GappedMaskKind::W9S12, 2000, &mut hits_sparse);
         assert_eq!(hits_sparse, dense_g2_hits, "W9S12 mismatch");
+    }
+
+    #[test]
+    fn test_merge_compatible_regions_past_short_intermediate() {
+        // Wide region [0, 2000] (p=50), short unrelated region [100, 200] (p=11),
+        // then compatible region [1500, 2500] (p=50): must merge into [0, 2000] despite
+        // r.start - m1.end == 1300 > 600.
+        let rgns = vec![
+            RawRegion { start: 0, end: 2000, period: 50, smoothness: 90, support_len: 2000, ksize: 9 },
+            RawRegion { start: 100, end: 200, period: 11, smoothness: 80, support_len: 100, ksize: 5 },
+            RawRegion { start: 1500, end: 2500, period: 50, smoothness: 85, support_len: 1000, ksize: 9 },
+        ];
+        let merged = merge_compatible_regions(rgns);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].start, 0);
+        assert_eq!(merged[0].end, 2500);
+        assert_eq!(merged[0].period, 50);
     }
 }

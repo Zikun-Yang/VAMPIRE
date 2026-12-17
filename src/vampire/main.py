@@ -417,7 +417,8 @@ def main():
                 level=logging.DEBUG,
                 format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
                 datefmt="%Y-%m-%d %H:%M:%S",
-                handlers=handlers
+                handlers=handlers,
+                force=True,
             )
             logging.getLogger("numpy").setLevel(logging.WARNING)
             logging.getLogger("plotly").setLevel(logging.WARNING)
@@ -428,7 +429,8 @@ def main():
                 level=logging.INFO,
                 format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
                 datefmt="%Y-%m-%d %H:%M:%S",
-                handlers=handlers
+                handlers=handlers,
+                force=True,
             )
         logger = logging.getLogger(__name__)
         logger.info(f"Created job directory: {JOB_DIR}")
