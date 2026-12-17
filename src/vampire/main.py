@@ -80,9 +80,17 @@ def _init_gpu_logging(cfg: dict[str, Any], parser: argparse.ArgumentParser) -> N
     logger.warning("--gpu requested but CUDA is unavailable (%s); falling back to CPU.", err)
 
 def main():
+    from vampire import __version__
+
     parser = argparse.ArgumentParser(
         prog="vampire",
         description="🧛 VAMPIRE: Comprehensive tool for annotating the motif variation and complex patterns in tandem repeats."
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
 
     subparsers = parser.add_subparsers(title="subcommands", dest="command")
@@ -133,41 +141,6 @@ def main():
     output_group.add_argument("--format", type=str, choices=["brief", "trf", "bed"], default="trf", help="Output format [trf]")
     output_group.add_argument("--skip-cigar", action="store_true", default=False, help="Skip cigar string output [False]")
     output_group.add_argument("--skip-report", action="store_true", default=False, help="Skip HTML report generation [False]")
-
-    # ------------------------------------------------------------
-    # integrate
-    # ------------------------------------------------------------
-    """
-    parser_integrate = subparsers.add_parser("integrate",
-                                        description="VAMPIRE integrate\n"
-                                                    "Usage: vampire integrate [options] <input.tsv> <output_prefix>\n"
-                                                    "For example: vampire integrate --reference <input.tsv> <output_prefix>\n",
-                                        formatter_class=argparse.RawTextHelpFormatter,
-                                        help="Integrate tandem repeats across samples")
-    
-    # I/O Options
-    file_group = parser_integrate.add_argument_group("I/O Options")
-    file_group.add_argument("input", type=str, help="Input tsv file of sample, genome and annotation")
-    file_group.add_argument("prefix", type=str, help="Output prefix")
-
-    # General Options
-    general_group = parser_integrate.add_argument_group("General Options")
-    general_group.add_argument("-r", "--reference", action="store_true", help="Use the first sample as reference [False]")
-    general_group.add_argument("--debug", action="store_true", help="Output debug info and keep temporary files [False]")
-    general_group.add_argument("-t", "--thread", "--threads", dest="threads", type=int, default=8, help="Number of threads [16]")
-
-    # Alignment Options
-    alignment_group = parser_integrate.add_argument_group("Alignment Options")
-    alignment_group.add_argument("-a", "--alignment-params", type=str, default="-x asm20 --secondary=no --cs", help="Alignment parameters for integration [-x asm20 --secondary=no --cs]")
-    
-    # Integration Options
-    integration_group = parser_integrate.add_argument_group("Integration Options")
-    integration_group.add_argument("-f", "--flanking-length", type=int, default=100, help="Flanking length for integration [100]")
-    
-    # Output Options
-    output_group = parser_integrate.add_argument_group("Output Options")
-    output_group.add_argument("--redo", action="store_true", help="Overwrite existing results [False]")
-    """
 
     # ------------------------------------------------------------
     # anno
@@ -317,72 +290,114 @@ def main():
     # ------------------------------------------------------------
     # evaluate
     # ------------------------------------------------------------
-    parser_evaluate = subparsers.add_parser("evaluate", 
-                                            description="VAMPIRE evaluate\n"
-                                                "Usage: vampire evaluate [options] [input_prefix] [output_prefix]\n"
-                                                "For example: vampire evaluate [input_prefix] [output_prefix]\n",
-                                            formatter_class=argparse.RawTextHelpFormatter,
-                                            help="Evaluate the tandem repeats.")
-    parser_evaluate.add_argument("prefix", help="input prefix of raw results")
-    parser_evaluate.add_argument("output", help="output prefix of evaluation results")
-    parser_evaluate.add_argument("-t","--thread","--threads", dest="threads", type=int, default=6, help="thread number [6]")
-    parser_evaluate.add_argument("-p","--percentage", type=int, default=75, help="threshold for identifying abnormal values (0-100) [75]")
-    parser_evaluate.add_argument("-s","--show-distance", action="store_true", help="set to show detailed distance on heatmap")
-    parser_evaluate.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
-    parser_evaluate.add_argument("--debug", action="store_true", help="Output debug info and keep temporary files [False]")
+    parser_evaluate = subparsers.add_parser(
+        "evaluate",
+        description=(
+            "VAMPIRE evaluate\n"
+            "Usage: vampire evaluate [options] <input_prefix> <output_prefix>\n"
+            "For example: vampire evaluate <anno_prefix> <eval_prefix>\n"
+        ),
+        formatter_class=argparse.RawTextHelpFormatter,
+        help="Evaluate tandem repeat motif annotations from vampire anno",
+    )
+    eval_io = parser_evaluate.add_argument_group("I/O Options")
+    eval_io.add_argument("prefix", type=str, help="Input prefix of vampire anno results")
+    eval_io.add_argument("output", type=str, help="Output prefix of evaluation results")
+
+    eval_opts = parser_evaluate.add_argument_group("Evaluation Options")
+    eval_opts.add_argument("-p", "--percentage", type=int, default=75, metavar="INT", help="Upper percentile (0-100) for heatmap color scale [75]")
+    eval_opts.add_argument("-s", "--show-distance", action="store_true", default=False, help="Display numeric edit distance values on heatmap cells [False]")
+
+    eval_general = parser_evaluate.add_argument_group("General Options")
+    eval_general.add_argument("-t", "--thread", "--threads", dest="threads", type=int, default=6, metavar="INT", help="Number of threads [6]")
+    eval_general.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
+    eval_general.add_argument("--debug", action="store_true", help="Output debug info and keep temporary files [False]")
 
     # ------------------------------------------------------------
     # refine
     # ------------------------------------------------------------
-    parser_refine = subparsers.add_parser("refine", 
-                                          description="VAMPIRE refine\n"
-                                                "Usage: vampire refine [options] [prefix] [action]\n"
-                                                "For example: vampire refine [prefix] [action]\n",
-                                          formatter_class=argparse.RawTextHelpFormatter,
-                                          help="Refine the tandem repeats.")
-    parser_refine.add_argument("prefix", type=str, help="output prefix of raw results")
-    parser_refine.add_argument("action", type=str, help="action file")
-    parser_refine.add_argument("-o", "--out", type=str, default=None, help="output prefix of modified results [prefix.revised]")
-    parser_refine.add_argument("-t", "--thread", "--threads", dest="threads", type=int, default=8, help="number of thread [8]")
-    parser_refine.add_argument("--annotation-min-similarity", type=float, default=0.6, help="Min similarity to reassign a copy to a motif, same convention as anno [0.6]")
-    parser_refine.add_argument("--skip-h5ad", action="store_true", default=False, help="Skip h5ad generation [False]")
-    parser_refine.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
-    parser_refine.add_argument("--debug", action="store_true", help="Output debug info and keep temporary files [False]")
+    parser_refine = subparsers.add_parser(
+        "refine",
+        description=(
+            "VAMPIRE refine\n"
+            "Usage: vampire refine [options] <anno_prefix> <action_tsv>\n"
+            "For example: vampire refine <anno_prefix> actions.tsv -o <anno_prefix>.revised\n"
+        ),
+        formatter_class=argparse.RawTextHelpFormatter,
+        help="Refine tandem repeat annotations via MERGE/DELETE/REPLACE actions",
+    )
+    refine_io = parser_refine.add_argument_group("I/O Options")
+    refine_io.add_argument("prefix", type=str, help="Input prefix of vampire anno results")
+    refine_io.add_argument("action", type=str, help="Two-column action TSV file (source<TAB>MERGE|DELETE|REPLACE)")
+    refine_io.add_argument("-o", "--out", type=str, default=None, metavar="PREFIX", help="Output prefix of modified results [<prefix>.revised]")
+
+    refine_opts = parser_refine.add_argument_group("Refinement Options")
+    refine_opts.add_argument("--annotation-min-similarity", type=float, default=0.6, metavar="FLOAT", help="Min similarity in [0, 1] to reassign a copy to a motif, same convention as anno [0.6]")
+    refine_opts.add_argument("--skip-h5ad", action="store_true", default=False, help="Skip h5ad generation [False]")
+
+    refine_general = parser_refine.add_argument_group("General Options")
+    refine_general.add_argument("-t", "--thread", "--threads", dest="threads", type=int, default=8, metavar="INT", help="Number of threads [8]")
+    refine_general.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
+    refine_general.add_argument("--debug", action="store_true", help="Output debug info and keep temporary files [False]")
 
     # ------------------------------------------------------------
     # identity
     # ------------------------------------------------------------
-    parser_identity = subparsers.add_parser("identity", 
-                                            description="VAMPIRE identity\n"
-                                                "Usage: vampire identity [options] [input prefix] [output_prefix]\n"
-                                                "For example: vampire identity [input prefix] [output_prefix]\n",
-                                            formatter_class=argparse.RawTextHelpFormatter,
-                                            help="Calculate the identity of the tandem repeats.")
-    parser_identity.add_argument("prefix", type=str, help="prefix of the input file")
-    parser_identity.add_argument("output", type=str, help="output prefix")
-    parser_identity.add_argument("-w", "--window-size", type=int, default=100, help="window size (unit: motif)")
-    parser_identity.add_argument("-t", "--thread", "--threads", dest="threads", type=int, default=30, help="thread number")
-    parser_identity.add_argument("--mode", type=str, default="raw", help="mode: raw or invert")
-    parser_identity.add_argument("--max-indel", type=int, default=0, help="maximum indel length")
-    parser_identity.add_argument("--min-indel", type=int, default=0, help="minimum indel length")
-    parser_identity.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
-    parser_identity.add_argument("--debug", action="store_true", help="Output debug info and keep temporary files [False]")
+    parser_identity = subparsers.add_parser(
+        "identity",
+        description=(
+            "VAMPIRE identity\n"
+            "Usage: vampire identity [options] <anno_prefix> <output_prefix>\n"
+            "For example: vampire identity -w 100 <anno_prefix> <output_prefix>\n"
+        ),
+        formatter_class=argparse.RawTextHelpFormatter,
+        help="Calculate windowed pairwise sequence identity matrices for annotated TRs",
+    )
+    id_io = parser_identity.add_argument_group("I/O Options")
+    id_io.add_argument("prefix", type=str, help="Input prefix of vampire anno results")
+    id_io.add_argument("output", type=str, help="Output prefix for per-sequence identity BED files")
+
+    id_opts = parser_identity.add_argument_group("Identity Options")
+    id_opts.add_argument("-w", "--window-size", type=int, default=100, metavar="INT", help="Window size in motif copies [100]")
+    id_opts.add_argument("--mode", type=str, choices=["raw", "invert"], default="raw", help="Strand handling mode: raw or invert [raw]")
+    id_opts.add_argument("--min-indel", type=int, default=0, metavar="BP", help="Minimum indel length counted as an event [0]")
+    id_opts.add_argument("--max-indel", type=int, default=0, metavar="BP", help="Maximum indel length counted as an event [0]")
+
+    id_general = parser_identity.add_argument_group("General Options")
+    id_general.add_argument("-t", "--thread", "--threads", dest="threads", type=int, default=8, metavar="INT", help="Number of threads [8]")
+    id_general.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
+    id_general.add_argument("--debug", action="store_true", help="Output debug info and keep temporary files [False]")
 
     # get arguments
     args = parser.parse_args()
     cfg: dict[str, Any] = args.__dict__
 
     DEBUG = bool(cfg.get("debug", False))
-    if cfg.get("job", None) is None:
+    explicit_job_dir = cfg.get("job", None) is not None
+    if not explicit_job_dir:
         JOB_DIR = _default_job_dir(debug=DEBUG)
     else:
         JOB_DIR = cfg["job"]
     cfg["job_dir"] = JOB_DIR
 
-    # make directory for temporary files
-    if Path(JOB_DIR).exists():
-        shutil.rmtree(JOB_DIR)
-    Path(JOB_DIR).mkdir(parents=True, exist_ok=True)
+    # Safely prepare the job directory without ever deleting a non-empty user directory.
+    job_dir_path = Path(JOB_DIR)
+    job_dir_existed = False
+    if explicit_job_dir:
+        if job_dir_path.exists():
+            if not job_dir_path.is_dir():
+                parser.exit(1, f"ERROR: Job path '{JOB_DIR}' exists and is not a directory.\n")
+            if any(job_dir_path.iterdir()):
+                parser.exit(
+                    1,
+                    f"ERROR: Job directory '{JOB_DIR}' already exists and is not empty. "
+                    "Please specify a new or empty directory.\n",
+                )
+            job_dir_existed = True
+        else:
+            job_dir_path.mkdir(parents=True, exist_ok=True)
+    else:
+        job_dir_path.mkdir(parents=True, exist_ok=True)
 
     prev_sigterm = None
     install_sigterm = not DEBUG and threading.current_thread() is threading.main_thread()
@@ -405,7 +420,6 @@ def main():
                 handlers=handlers
             )
             logging.getLogger("numpy").setLevel(logging.WARNING)
-            logging.getLogger("numba").setLevel(logging.WARNING)
             logging.getLogger("plotly").setLevel(logging.WARNING)
             logging.getLogger("h5py").setLevel(logging.WARNING)
             logging.getLogger("numcodecs").setLevel(logging.WARNING)
@@ -453,7 +467,17 @@ def main():
             signal.signal(signal.SIGTERM, prev_sigterm)
         logging.shutdown()
         if not DEBUG:
-            shutil.rmtree(JOB_DIR, ignore_errors=True)
+            if job_dir_existed:
+                for child in job_dir_path.iterdir():
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        try:
+                            child.unlink()
+                        except OSError:
+                            pass
+            else:
+                shutil.rmtree(JOB_DIR, ignore_errors=True)
 
 if __name__ == "__main__":
     main()

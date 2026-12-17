@@ -80,6 +80,20 @@ class TestHelpText:
         for command in ("scan", "anno", "generator", "evaluate", "refine", "identity"):
             assert command in text
 
+    def test_version_flag_and_package_version(self, tmp_path):
+        import vampire
+
+        assert vampire.__version__ == "0.5.0"
+        for flag in ("--version", "-V"):
+            proc = _run_cli([flag], tmp_path)
+            assert proc.returncode == 0, proc.stderr
+            assert "0.5.0" in proc.stdout
+
+    def test_identity_help_shows_updated_defaults(self, help_texts):
+        text = help_texts[("identity", "--help")]
+        assert "{raw,invert}" in text
+        assert "[8]" in text
+
 
 class TestDefaultJobDir:
     def test_unique_across_many_calls(self):
@@ -213,6 +227,33 @@ class TestDefaultJobDir:
         )
         assert proc.returncode == 0, proc.stderr
         assert (job_dir / "log.log").exists()
+
+    def test_explicit_nonempty_job_directory_is_rejected_without_deleting_files(self, tmp_path):
+        job_dir = tmp_path / "existing_dir"
+        job_dir.mkdir()
+        sentinel = job_dir / "keep_me.txt"
+        sentinel.write_text("important user data", encoding="utf-8")
+
+        proc = _run_cli(
+            ["generator", "-m", "GGC", "-l", "120", "-r", "0", "-p", str(tmp_path / "sim"), "-j", str(job_dir)],
+            tmp_path,
+        )
+        assert proc.returncode != 0
+        assert "already exists and is not empty" in proc.stderr
+        assert sentinel.exists()
+        assert sentinel.read_text(encoding="utf-8") == "important user data"
+
+    def test_explicit_empty_job_directory_is_preserved_after_run(self, tmp_path):
+        job_dir = tmp_path / "empty_dir"
+        job_dir.mkdir()
+
+        proc = _run_cli(
+            ["generator", "-m", "GGC", "-l", "120", "-r", "0", "-p", str(tmp_path / "sim"), "-j", str(job_dir)],
+            tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert job_dir.exists() and job_dir.is_dir()
+        assert list(job_dir.iterdir()) == []
 
 
 class TestGpuCli:
@@ -383,3 +424,16 @@ class TestAnnoCliImprovements:
             for line in Path(f"{pre_high}.annotation.tsv").read_text().splitlines()[1:]
             if line.strip()
         )
+
+    def test_anno_use_raw_preserves_length_column_for_downstream_tools(self, tmp_path):
+        fa = DATA_DIR / "002-5bp_perfect.fa"
+        prefix = tmp_path / "raw_schema"
+        proc = _run_cli(
+            ["anno", "--use-raw", "--skip-report", "--skip-h5ad", str(fa), str(prefix)],
+            tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        raw_cols = Path(f"{prefix}_raw.annotation.tsv").read_text().splitlines()[0].split("\t")
+        assert raw_cols == [
+            "chrom", "length", "start", "end", "motif", "orientation", "sequence", "copyNumber", "score", "cigar",
+        ]

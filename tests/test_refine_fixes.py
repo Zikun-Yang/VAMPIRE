@@ -220,3 +220,46 @@ class TestParallelReassignment:
         assert len(created) == 1
         assert sorted(parallel["motif"].tolist()) == sorted(serial["motif"].tolist())
         assert sorted(parallel["cigar"].tolist()) == sorted(serial["cigar"].tolist())
+
+
+class TestRefineCliHardening:
+    def test_refine_creates_nested_output_dir_and_validates(self, tmp_path):
+        prefix = tmp_path / "anno"
+        annotation = _make_annotation(
+            [
+                ["chr1", 100, 1, 2, 0, "+", "AT", 4, "2=/"],
+                ["chr1", 100, 3, 4, 1, "+", "TA", 4, "2=/"],
+            ]
+        )
+        annotation.to_csv(f"{prefix}.annotation.tsv", sep="\t", index=False, na_rep=".")
+        _make_motif_table({0: "AT", 1: "TA"}).to_csv(f"{prefix}.motif.tsv", sep="\t", index=False, na_rep=".")
+        pd.DataFrame({"target": [0], "query": [1], "distance": [0], "is_rc": [False]}).to_csv(
+            f"{prefix}.distance.tsv", sep="\t", index=False
+        )
+        action_file = tmp_path / "act.tsv"
+        action_file.write_text("1,0\tREPLACE\n")
+
+        nested_out = tmp_path / "nested" / "sub" / "rev"
+        run_refine(
+            {
+                "prefix": str(prefix),
+                "action": str(action_file),
+                "out": str(nested_out),
+                "threads": 1,
+                "annotation_min_similarity": 0.6,
+                "skip_h5ad": True,
+            }
+        )
+        assert Path(f"{nested_out}.annotation.tsv").exists()
+
+        with pytest.raises(ValueError, match="--threads"):
+            run_refine({"prefix": str(prefix), "action": str(action_file), "out": str(nested_out), "threads": 0})
+        with pytest.raises(ValueError, match="--annotation-min-similarity"):
+            run_refine(
+                {
+                    "prefix": str(prefix),
+                    "action": str(action_file),
+                    "out": str(nested_out),
+                    "annotation_min_similarity": 1.5,
+                }
+            )

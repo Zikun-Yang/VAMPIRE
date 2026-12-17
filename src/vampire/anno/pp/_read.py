@@ -2,7 +2,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 import polars as pl
 import logging
-import numba
 import numpy as np
 
 from vampire._anno import make_raw

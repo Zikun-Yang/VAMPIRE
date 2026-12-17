@@ -11,8 +11,10 @@ from vampire import _core
 from vampire._utils import (
     canonicalize_motif,
     canonicalize_motif_str,
+    compress_homopolymers,
     decode_array_to_seq,
     decode_int_to_array,
+    decompress_array,
     encode_array_to_int,
     encode_seq_to_array,
     is_periodic_seq,
@@ -92,6 +94,15 @@ class TestCanonicalize:
         assert is_periodic_seq(encode_seq_to_array("ACGTACGT")) == (True, 4)
         assert is_periodic_seq(encode_seq_to_array("ACGTACGG"))[0] is False
         assert is_periodic_seq(encode_seq_to_array("")) == (False, 0)
+
+    def test_homopolymer_compress_decompress_round_trip(self):
+        arr = encode_seq_to_array("AAACCGTNNNAA")
+        comp, counts = compress_homopolymers(arr)
+        assert comp.dtype == np.int8
+        assert counts.dtype == np.int32
+        assert decompress_array(comp, counts).tolist() == arr.tolist()
+        empty_c, empty_n = compress_homopolymers(np.array([], dtype=np.int8))
+        assert len(empty_c) == 0 and len(empty_n) == 0
 
 
 class TestIntegerBounds:

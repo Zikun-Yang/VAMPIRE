@@ -14,6 +14,8 @@ Output files:
 """
 
 import logging
+import multiprocessing
+from pathlib import Path
 from typing import Any
 
 import edlib
@@ -26,9 +28,11 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from scipy.cluster.hierarchy import leaves_list, linkage
-from tqdm.contrib.concurrent import process_map
+from tqdm import tqdm
 
 from vampire._utils import canonicalize_motif_str, rc
+
+Pool = multiprocessing.get_context("spawn").Pool
 
 logger = logging.getLogger(__name__)
 
@@ -169,9 +173,22 @@ def _collect_pairs(view: pd.DataFrame, annotated_motif: list[str]) -> set[tuple]
 def run_evaluate(cfg: dict[str, Any]) -> None:
     prefix: str = cfg["prefix"]
     output: str = cfg["output"]
-    threads: int = cfg.get("threads", 6)
-    percentage: int = cfg.get("percentage", 75)
-    show_distance: bool = cfg.get("show_distance", False)
+    threads: int = int(cfg.get("threads", 6))
+    percentage: int = int(cfg.get("percentage", 75))
+    show_distance: bool = bool(cfg.get("show_distance", False))
+
+    if threads < 1:
+        raise ValueError(f"--threads must be >= 1, got {threads}")
+    if not (0 <= percentage <= 100):
+        raise ValueError(f"--percentage must be in [0, 100], got {percentage}")
+    for suffix in (".annotation.tsv", ".motif.tsv"):
+        p = Path(f"{prefix}{suffix}")
+        if not p.exists():
+            raise FileNotFoundError(f"Required input file not found: {p}")
+
+    out_parent = Path(output).parent
+    if str(out_parent):
+        out_parent.mkdir(parents=True, exist_ok=True)
 
     annotation, motif = read_inputs(prefix)
     if annotation.empty or motif.empty:
@@ -191,10 +208,18 @@ def run_evaluate(cfg: dict[str, Any]) -> None:
     pair_list = sorted(pairs)
     logger.info(f"evaluate: {len(pair_list)} unique sequence pairs to align")
 
-    chunksize = max(1, len(pair_list) // max(1, threads * 4))
-    alignments = process_map(
-        _distance_task, pair_list, max_workers=threads, chunksize=chunksize
-    )
+    if threads > 1 and len(pair_list) > 1:
+        chunksize = max(1, len(pair_list) // max(1, threads * 4))
+        with Pool(processes=threads) as pool:
+            alignments = list(
+                tqdm(
+                    pool.imap(_distance_task, pair_list, chunksize=chunksize),
+                    total=len(pair_list),
+                    desc="evaluating",
+                )
+            )
+    else:
+        alignments = [_distance_task(pair) for pair in pair_list]
     dist_cache: dict[tuple, int] = {(a, b): d for a, b, d in alignments}
 
     for mode in ["raw", "normalized"]:

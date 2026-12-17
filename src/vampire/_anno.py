@@ -267,7 +267,7 @@ def make_raw(
         for motif_id, label in zip(motif_df["id"], motif_df["label"])
         if label is not None
     }
-    max_id: int = max(id2label.keys())
+    max_id: int = max(id2label.keys(), default=-1)
     id2label[max_id + 1] = "skipped"
     anno_df = anno_df.with_columns(
         pl.when(pl.col("motif").is_null())
@@ -328,11 +328,11 @@ def make_raw(
         on="motif",
         how="left",
     ).with_columns(
-        pl.col("id").alias("motif")
+        pl.col("id").cast(pl.Utf8).alias("motif")
     ).drop("id")
 
     mode_length: int = int(anno_df["motif_length"].mode()[0])
-    ref_id: int = (
+    ref_id: int = int(
         anno_df
         .filter(pl.col("motif_length") == mode_length)
         .group_by("motif")
@@ -392,7 +392,7 @@ def make_raw(
         )
     )
     anno_df = anno_df.select([
-        "chrom", "start", "end", "motif", "orientation",
+        "chrom", "length", "start", "end", "motif", "orientation",
         "sequence", "copyNumber", "score", "cigar",
     ])
     concise_df = concise_df.select([

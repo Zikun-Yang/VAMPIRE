@@ -36,7 +36,8 @@ Output files (same formats as `vampire anno`):
 """
 
 import logging
-from multiprocessing import Pool
+import multiprocessing
+from pathlib import Path
 from typing import Any
 
 import edlib
@@ -46,6 +47,8 @@ from vampire._report_utils import get_copy_number
 from vampire._utils import canonicalize_motif_str, rc
 
 logger = logging.getLogger(__name__)
+
+Pool = multiprocessing.get_context("spawn").Pool
 
 # alignment scoring used to recompute the score of reassigned copies
 # (identical to the defaults of `vampire anno`)
@@ -465,8 +468,26 @@ def _write_outputs(out: str, annotation: pd.DataFrame, motif: pd.DataFrame) -> N
 def run_refine(cfg: dict[str, Any]) -> None:
     prefix: str = cfg["prefix"]
     out: str = cfg.get("out") or f"{prefix}.revised"
-    threads: int = cfg.get("threads", 8)
-    min_similarity: float = cfg.get("annotation_min_similarity", 0.6)
+    threads: int = int(cfg.get("threads", 8))
+    min_similarity: float = float(cfg.get("annotation_min_similarity", 0.6))
+
+    if threads < 1:
+        raise ValueError(f"--threads must be >= 1, got {threads}")
+    if not (0.0 <= min_similarity <= 1.0):
+        raise ValueError(f"--annotation-min-similarity must be in [0.0, 1.0], got {min_similarity}")
+
+    action_path = Path(cfg["action"])
+    if not action_path.exists():
+        raise FileNotFoundError(f"Action file not found: {action_path}")
+    for suffix in (".annotation.tsv", ".motif.tsv", ".distance.tsv"):
+        p = Path(f"{prefix}{suffix}")
+        if not p.exists():
+            raise FileNotFoundError(f"Required input file not found: {p}")
+
+    out_parent = Path(out).parent
+    if str(out_parent):
+        out_parent.mkdir(parents=True, exist_ok=True)
+
     max_dist_ratio = 1 - min_similarity
 
     # parse and check action file

@@ -265,3 +265,27 @@ class TestRotationalDistance:
     def test_calculate_dist_uses_the_cached_metric(self):
         assert calculate_dist(("TA", "AT", ["AT"], "raw")) == ["TA", "AT", 0]
         assert calculate_dist(("TA", "AT", ["AT"], "normalized")) == ["TA", "AT", 0]
+
+
+class TestAuxCliValidationAndDirs:
+    def test_evaluate_creates_nested_output_dir_and_validates(self, anno_prefix, tmp_path):
+        nested = tmp_path / "deep" / "sub" / "eval"
+        run_evaluate({"prefix": anno_prefix, "output": str(nested), "threads": 1})
+        assert (tmp_path / "deep" / "sub" / "eval_raw_merged_distance.tsv").exists()
+
+        with pytest.raises(ValueError, match="--threads"):
+            run_evaluate({"prefix": anno_prefix, "output": str(nested), "threads": 0})
+        with pytest.raises(ValueError, match="--percentage"):
+            run_evaluate({"prefix": anno_prefix, "output": str(nested), "percentage": 120})
+
+    def test_identity_creates_nested_output_dir_and_validates(self, anno_prefix, tmp_path):
+        nested = tmp_path / "deep" / "id_out" / "res"
+        run_identity({"prefix": anno_prefix, "output": str(nested), "window_size": 5, "threads": 1})
+        assert list((tmp_path / "deep" / "id_out").glob("res_*.bed"))
+
+        with pytest.raises(ValueError, match="--window-size"):
+            run_identity({"prefix": anno_prefix, "output": str(nested), "window_size": 0})
+        with pytest.raises(ValueError, match="--mode"):
+            run_identity({"prefix": anno_prefix, "output": str(nested), "mode": "bogus"})
+        with pytest.raises(ValueError, match="--max-indel"):
+            run_identity({"prefix": anno_prefix, "output": str(nested), "min_indel": 5, "max_indel": 2})

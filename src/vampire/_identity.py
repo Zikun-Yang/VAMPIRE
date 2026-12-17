@@ -15,7 +15,8 @@ sequence against the other window extended by half of each flanking window
 """
 
 import logging
-from multiprocessing import Pool
+import multiprocessing
+from pathlib import Path
 from typing import Any
 
 import edlib
@@ -25,6 +26,21 @@ from tqdm import tqdm
 from vampire._utils import rc
 
 logger = logging.getLogger(__name__)
+
+Pool = multiprocessing.get_context("spawn").Pool
+
+
+class _SerialPool:
+    """Drop-in single-process stand-in for Pool when threads == 1."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def imap(self, func, iterable):
+        return map(func, iterable)
 
 NAN_VALUES = ["."]  # unannotated rows are written as "." by vampire anno
 
@@ -211,11 +227,30 @@ def calculate_identity_precisely(task: tuple) -> tuple:
 def run_identity(cfg: dict[str, Any]) -> None:
     prefix: str = cfg["prefix"]
     output: str = cfg["output"]
-    window_size: int = cfg.get("window_size", 100)
-    threads: int = cfg.get("threads", 30)
+    window_size: int = int(cfg.get("window_size", 100))
+    threads: int = int(cfg.get("threads", 8))
     mode: str = cfg.get("mode", "raw")
-    min_indel: int = cfg.get("min_indel", 0)
-    max_indel: int = cfg.get("max_indel", 0)
+    min_indel: int = int(cfg.get("min_indel", 0))
+    max_indel: int = int(cfg.get("max_indel", 0))
+
+    if window_size < 1:
+        raise ValueError(f"--window-size must be >= 1, got {window_size}")
+    if threads < 1:
+        raise ValueError(f"--threads must be >= 1, got {threads}")
+    if mode not in ("raw", "invert"):
+        raise ValueError(f"--mode must be 'raw' or 'invert', got {mode!r}")
+    if min_indel < 0:
+        raise ValueError(f"--min-indel must be >= 0, got {min_indel}")
+    if max_indel < min_indel:
+        raise ValueError(f"--max-indel ({max_indel}) must be >= --min-indel ({min_indel})")
+
+    anno_path = Path(f"{prefix}.annotation.tsv")
+    if not anno_path.exists():
+        raise FileNotFoundError(f"Required input file not found: {anno_path}")
+
+    out_parent = Path(output).parent
+    if str(out_parent):
+        out_parent.mkdir(parents=True, exist_ok=True)
 
     logger.info(f"mode: {mode}")
 
@@ -229,7 +264,8 @@ def run_identity(cfg: dict[str, Any]) -> None:
 
     # a single pool is reused for every stage and every sequence instead of
     # spawning a fresh Pool(threads) three times per sequence
-    with Pool(threads) as pool:
+    pool_ctx = Pool(threads) if threads > 1 else _SerialPool()
+    with pool_ctx as pool:
         for seq in seq_names:
             sub_annotation = annotation[annotation["chrom"] == seq].reset_index(drop=True)
             if sub_annotation.empty:
