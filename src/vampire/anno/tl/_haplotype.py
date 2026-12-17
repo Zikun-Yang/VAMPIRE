@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import TYPE_CHECKING, Sequence, Literal, Any
+from typing import TYPE_CHECKING, Literal, Any
 from collections.abc import Callable
 import numpy as np
 from ..pp._markdup import markdup
@@ -353,6 +353,23 @@ BUILTIN_METRICS: dict[str, Callable[..., np.ndarray]] = {
 }
 
 
+def _ensure_unique_group(adata: ad.AnnData) -> ad.AnnData:
+    """Ensure ``adata.obs['unique_group']`` exists and is contiguous ``0..n_unique-1``."""
+    if "unique_group" not in adata.obs.columns:
+        logger.warning(
+            "unique_group not found in adata.obs. "
+            "vp.anno.pp.markdup() has not been run. Running it automatically."
+        )
+        return markdup(adata)
+    groups = adata.obs["unique_group"].to_list()
+    if set(groups) != set(range(len(set(groups)))):
+        logger.info(
+            "unique_group is non-contiguous (e.g. after subsetting); re-running markdup()."
+        )
+        return markdup(adata)
+    return adata
+
+
 def _compress_adata(
     adata: ad.AnnData,
 ) -> ad.AnnData:
@@ -572,23 +589,25 @@ def haplotype_neighbor(
             f"Run vp.anno.tl.sample_msa() first."
         )
 
-    names = list(aligned_motifs.keys())
+    names = list(adata.obs_names)
     n_obs = len(names)
 
     if n_obs == 0:
-        logger.warning("No samples found in aligned motif array. Skipping graph build.")
+        logger.warning("No samples found in adata. Skipping graph build.")
         return adata
+
+    missing = [name for name in names if name not in aligned_motifs]
+    if missing:
+        raise KeyError(
+            f"Samples {missing[:5]} from adata.obs_names not found in "
+            f"uns['{aligned_key}_motif_array']. Re-run vp.anno.tl.sample_msa()."
+        )
 
     if metrics is None:
         metrics = ["structural", "cnv", "composition"]
 
     # deduplication
-    if "unique_group" not in adata.obs.columns:
-        logger.warning(
-            "unique_group not found in adata.obs. "
-            "vp.anno.pp.markdup() has not been run. Running it automatically."
-        )
-        adata = markdup(adata)
+    adata = _ensure_unique_group(adata)
 
     compressed_adata = _compress_adata(adata)
     n_unique = compressed_adata.n_obs
@@ -689,14 +708,11 @@ def haplotype_neighbor(
         else:
             raise TypeError(f"Metric must be str or callable, got {type(m)}")
 
-    # Store individual distance matrices (expand m x m to n_obs x n_obs)
-    obs_names = list(adata.obs_names)
+    # Store individual distance matrices (always expand via unique_group so
+    # non-identity permutations stay aligned with adata.obs_names even when n_unique == n_obs)
     for metric, D_compressed in dist_mats.items():
         dist_key = f"{store_key}_{metric}_distance"
-        if D_compressed.shape[0] != n_obs:
-            D = _expand_matrix(adata, D_compressed)
-        else:
-            D = D_compressed
+        D = _expand_matrix(adata, D_compressed)
         adata.obsp[dist_key] = D
         logger.info("Stored %s distance matrix in obsp['%s']", metric, dist_key)
 
@@ -806,7 +822,7 @@ def haplotype_leiden(
         - ``obs[f"{store_key}"]`` — haplotype labels (category)
         - ``uns[f"{store_key}_consensus"]`` — consensus per haplotype
 
-     Examples
+    Examples
     --------
     >>> import vampire as vp
     >>> vp.anno.pl.set_default_plotstyle()
@@ -828,7 +844,7 @@ def haplotype_leiden(
             f"Run vp.anno.tl.haplotype_neighbor() first."
         )
 
-    A = adata.obsp[connectivities_key]
+    adata = _ensure_unique_group(adata)
     n_obs: int = adata.n_obs
     n_unique: int = len(set(adata.obs["unique_group"].to_list()))
     compressed_adata = _compress_adata(adata)
@@ -848,25 +864,17 @@ def haplotype_leiden(
         )
         logger.info("Leiden found %d cluster(s)", len(np.unique(labels_unique)))
 
-    # Expand labels from n_unique unique groups to n_obs original samples
-    if n_unique != n_obs:
-        if "unique_group" not in adata.obs.columns:
-            raise KeyError(
-                f"Connectivities shape {n_unique} does not match n_obs {n_obs} "
-                f"and 'unique_group' column is missing. "
-                f"Run vp.anno.tl.haplotype_neighbor() first."
-            )
-        unique_groups = adata.obs["unique_group"].to_numpy(dtype=int)
-        labels = labels_unique[unique_groups]
-        n = n_obs
-    else:
-        labels = labels_unique
-        n = n_unique
+    # Always expand labels via unique_group so non-identity permutations map
+    # back to adata.obs_names accurately even when n_unique == n_obs.
+    unique_groups = adata.obs["unique_group"].to_numpy(dtype=int)
+    labels = labels_unique[unique_groups]
+    n = n_obs
 
     # Build consensus sequences
     neighbor_meta = adata.uns.get(store_key, {})
     aligned_key = neighbor_meta.get("params", {}).get("aligned_key", "aligned")
     aligned_motifs = adata.uns.get(f"{aligned_key}_motif_array")
+    obs_names = list(adata.obs_names)
 
     # ---- Sort haplotype labels ----
     if sort_by is not None and len(np.unique(labels)) > 1:
@@ -877,21 +885,12 @@ def haplotype_leiden(
                 metric = {ul: sum(labels == ul) for ul in unique_labels}
             case "copy_number":
                 if aligned_motifs is not None:
-                    names_tmp = list(aligned_motifs.keys())
-                    obs_names_tmp = list(adata.obs_names)
-                    if names_tmp != obs_names_tmp:
-                        name_to_idx_obs = {name: i for i, name in enumerate(obs_names_tmp)}
-                        idx_map = [name_to_idx_obs[name] for name in names_tmp]
-                        labels_tmp = labels[idx_map]
-                    else:
-                        labels_tmp = labels
-
                     metric = {}
                     for ul in unique_labels:
                         members = [
-                            names_tmp[i]
-                            for i in range(len(names_tmp))
-                            if labels_tmp[i] == ul
+                            obs_names[i]
+                            for i in range(len(obs_names))
+                            if labels[i] == ul and obs_names[i] in aligned_motifs
                         ]
                         avg_len = sum(
                             len([m for m in aligned_motifs[name] if m != "-"])
@@ -915,17 +914,16 @@ def haplotype_leiden(
         logger.info("Sorted haplotypes by %s", sort_by)
 
     if aligned_motifs is not None:
-        names = list(aligned_motifs.keys())
-        obs_names = list(adata.obs_names)
-        if names != obs_names:
-            name_to_idx_obs = {name: i for i, name in enumerate(obs_names)}
-            idx_map = [name_to_idx_obs[name] for name in names]
-            labels_for_consensus = labels[idx_map]
-        else:
-            labels_for_consensus = labels
+        valid_pairs = [
+            (obs_names[i], labels[i])
+            for i in range(len(obs_names))
+            if obs_names[i] in aligned_motifs
+        ]
+        valid_names = [p[0] for p in valid_pairs]
+        valid_labels = np.array([p[1] for p in valid_pairs])
 
         consensus = _build_haplotype_consensus(
-            aligned_motifs, labels_for_consensus, names
+            aligned_motifs, valid_labels, valid_names
         )
         adata.uns[f"{store_key}_consensus"] = consensus
         logger.info("Built consensus for %d haplotype(s)", len(consensus))
@@ -1014,18 +1012,20 @@ def haplotype_leiden_res_scan(
     >>>     adata,
     >>>     resolution_min = 0.1,
     >>>     resolution_max = 2.0,
-    >>>     resolution_step: float = 0.1,
+    >>>     resolution_step = 0.1,
     >>> )
     """
     import numpy as np
 
-    # deduplication
-    if "unique_group" not in adata.obs.columns:
-        logger.warning(
-            "unique_group not found in adata.obs. "
-            "vp.anno.pp.markdup() has not been run. Running it automatically."
+    if resolution_step <= 0:
+        raise ValueError(f"resolution_step must be > 0, got {resolution_step}")
+    if resolution_min > resolution_max:
+        raise ValueError(
+            f"resolution_min ({resolution_min}) must be <= resolution_max ({resolution_max})"
         )
-        adata = markdup(adata)
+
+    # deduplication
+    adata = _ensure_unique_group(adata)
     compressed_adata = _compress_adata(adata)
 
     connectivities_key = f"{store_key}_connectivities"
@@ -1057,7 +1057,7 @@ def haplotype_leiden_res_scan(
         import igraph as ig
     except ImportError:
         raise ImportError(
-            "haplotype_leiden_scan requires 'leidenalg' and 'igraph'. "
+            "haplotype_leiden_res_scan requires 'leidenalg' and 'igraph'. "
             "Install them via: pip install leidenalg igraph"
         )
 
@@ -1202,44 +1202,6 @@ def _symmetrize_graph(
         raise ValueError(
             f"method must be 'union' or 'intersection', got '{method}'"
         )
-
-
-def _fuse_graphs(
-    graphs: list[np.ndarray],
-    method: str = "max",
-) -> np.ndarray:
-    """Fuse multiple similarity graphs into one.
-
-    All graphs must have the same shape. For small TR datasets the graphs
-    are converted to dense arrays, fused element-wise, and returned as a
-    sparse matrix.
-
-    .. deprecated:: 0.5
-        Unused.  Since the metrics are now combined in distance space before
-        the kNN graph is built (see :func:`_combine_distances`), there are no
-        per-metric graphs left to fuse.  Kept only so that downstream code
-        which imported this private helper does not break; will be removed in
-        a future release.
-    """
-    import numpy as np
-    from scipy.sparse import csr_matrix
-
-    if len(graphs) == 1:
-        return graphs[0]
-
-    mats = [g.toarray() for g in graphs]
-    stacked = np.stack(mats, axis=0)
-
-    if method == "mean":
-        fused = np.mean(stacked, axis=0)
-    elif method == "min":
-        fused = np.min(stacked, axis=0)
-    elif method == "max":
-        fused = np.max(stacked, axis=0)
-    else:
-        raise ValueError(f"Unknown fusion method: '{method}'")
-
-    return csr_matrix(fused)
 
 
 def _leiden_clustering(

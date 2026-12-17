@@ -3,10 +3,6 @@
 All pixel constants are calibrated at ``font_size = 14`` and scale
 proportionally with the active font size so that labels remain readable
 regardless of styling choices.
-
-This module is the foundation (Phase 1) for auto-sizing support.  Plot
-functions still use their historical fixed defaults; individual functions
-will be migrated to call these utilities in Phase 2.
 """
 
 from __future__ import annotations
@@ -165,10 +161,8 @@ def resolve_figsize(
 """
 WATERFALL_MIN_WIDTH: int = 200
 WATERFALL_MIN_HEIGHT: int = 200
-WATERFALL_PX_PER_ITEM: float = 0.35
 WATERFALL_TOP_MARGIN: int = 40
 WATERFALL_BOTTOM_MARGIN: int = 55
-WATERFALL_MIN_MARGIN: int = 120
 WATERFALL_PX_PER_TRACK: float = 1.3
 
 def waterfall_width(
@@ -181,8 +175,8 @@ def waterfall_width(
     Compute waterfall width from item count.
 
     The returned width accounts for the content area (``n_items`` at
-    ``font_size * 0.35`` px each) plus the overhead that ``tracksplot``
-    subtracts for track-name labels (``max_name_length * 8 + 40`` px).
+    ``font_size * WATERFALL_PX_PER_TRACK`` px each) plus the overhead that
+    ``tracksplot`` subtracts for track-name labels (``max_name_length * 8 + 40`` px).
     When row annotations are present, ``annotation_width_px`` is added to
     the total so the fixed-width annotation column does not squeeze the
     subplot area.
@@ -190,7 +184,7 @@ def waterfall_width(
     Parameters
     ----------
     n_items
-        Number of items (e.g. maximum sequence length in bases) along the
+        Number of items (e.g. maximum sequence length in copies) along the
         x-axis.
     font_size
         Active font size.
@@ -206,7 +200,7 @@ def waterfall_width(
     content_width, total_width
         Recommended width in pixels.
     """
-    px_per_item = font_size * WATERFALL_PX_PER_TRACK #WATERFALL_PX_PER_ITEM
+    px_per_item = font_size * WATERFALL_PX_PER_TRACK
     content_width = n_items * px_per_item
     # tracksplot subtracts max_name_length * 8 + 40 from figsize[0] to obtain real_width.
     # We add that overhead back so the content area is preserved.
@@ -224,10 +218,8 @@ def waterfall_height(
     font_size: int = BASE_FONT_SIZE
 ) -> tuple[int, int]:
     """
-    Compute waterfall height from track count.
-
-    Matches the existing ``waterfall`` logic:
-    ``max(n_tracks * font_size * 1.6 + 95, 300)``.
+    Compute waterfall height from track count:
+    ``max(int(n_tracks * font_size * WATERFALL_PX_PER_TRACK + 95), WATERFALL_MIN_HEIGHT)``.
 
     Parameters
     ----------
@@ -303,15 +295,12 @@ def waterfall_legend_margin(
     font_size: int = BASE_FONT_SIZE,
 ) -> dict[str, int]:
     """
-    Compute margins for waterfall-legend that keep labels inside the figure.
-
-    The right margin is enlarged proportionally to the longest label so
-    that long text does not get clipped by the figure boundary.
+    Return compact margins for ``waterfall_legend``.
 
     Parameters
     ----------
     max_label_len
-        Length (in characters) of the longest legend label.
+        Length (in characters) of the longest legend label (kept for API stability).
     font_size
         Active font size.
 
@@ -373,11 +362,7 @@ def tracksplot_left_margin(
     font_size: int = BASE_FONT_SIZE,
     max_name_length: int = 10,
 ) -> int:
-    """Compute tracksplot width.
-
-    The current tracksplot subtracts ``MAX_NAME_LENGTH * 8 + MIN_MARGIN``
-    from the total width to obtain the *real* drawing area.  This function
-    inverts that relationship.
+    """Compute left margin in pixels needed for ``tracksplot`` track labels.
 
     Parameters
     ----------
@@ -391,7 +376,7 @@ def tracksplot_left_margin(
     Returns
     -------
     int
-        Recommended width in pixels.
+        Recommended left margin in pixels.
     """
     px_per_item = _scale(TRACKSPLOT_NAME_PX_PER_CHAR, font_size)
     name_offset = max_name_length * px_per_item
@@ -691,9 +676,6 @@ def violin_height(
 # stacked violin function
 #
 """
-STACKED_VIOLIN_PX_PER_GROUP: int = 70
-STACKED_VIOLIN_BASE_WIDTH: int = 220
-STACKED_VIOLIN_MIN_WIDTH: int = 220
 STACKED_VIOLIN_ROW_HEIGHT: int = 50
 STACKED_VIOLIN_EXTRA_HEIGHT: int = 120
 

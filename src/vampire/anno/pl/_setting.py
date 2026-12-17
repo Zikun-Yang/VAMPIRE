@@ -150,8 +150,7 @@ def _get_categorical_colormap(
     Notes
     -----
     - Unrecognized labels in dict mode fall back to '#0c0c0c'
-    - In list/str modes, colors are assigned in sorted label order
-    - Sorting of labels is deterministic to ensure reproducibility
+    - In list/str modes, colors are assigned in input label order
     """
 
     # check label uniqueness and order
@@ -182,10 +181,14 @@ def _get_categorical_colormap(
             raise ValueError("colormap list cannot be empty")
         colors = colormap
 
-    # str -> plotly built-in palettes
+    # str -> built-in / plotly palettes
     elif isinstance(colormap, str):
         if _COLORMAP_OPTIONS.get(colormap) is not None:
-            colors = _COLORMAP_OPTIONS[colormap]
+            preset = _COLORMAP_OPTIONS[colormap]
+            if isinstance(preset, dict):
+                colors = [preset.get(l, "#0c0c0c") for l in labels]
+            else:
+                colors = preset
         elif hasattr(px.colors.qualitative, colormap):
             colors = getattr(px.colors.qualitative, colormap)
         elif hasattr(px.colors.sequential, colormap):

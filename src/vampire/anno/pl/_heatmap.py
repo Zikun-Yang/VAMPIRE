@@ -1,16 +1,12 @@
 from __future__ import annotations
 from collections import Counter
-from typing import TYPE_CHECKING
-from typing import Any, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 import polars as pl
 
 if TYPE_CHECKING:
     import anndata as ad
-    import numpy as np
-    import polars as pl
     import plotly.graph_objects as go
-    import plotly.subplots as sp
 
 import logging
 logger = logging.getLogger(__name__)
@@ -18,7 +14,6 @@ logger = logging.getLogger(__name__)
 from . import _sizing
 from ._setting import _save_figure
 from ._setting import _get_categorical_colormap
-from ._setting import _COLORMAP_OPTIONS # dict[str, list[str] | dict[str, str]]
 from ..pp._markdup import markdup
 
 
@@ -511,6 +506,8 @@ def heatmap_from_matrix(
                     ))
 
     # Resolve figsize with auto-sizing
+    if figsize is None:
+        figsize = (None, None)
     font_size = kwargs.get("font", {}).get("size")
     if font_size is None:
         font_size = _sizing.get_active_font_size()
@@ -518,14 +515,29 @@ def heatmap_from_matrix(
     max_row_label_len = max(len(l) for l in row_labels) if row_labels else 0
     max_col_label_len = max(len(l) for l in col_labels) if col_labels else 0
 
-    _is_auto = figsize[0] is None or figsize[1] is None
-    # Dynamic margins so long labels are not clipped.
+    # Dynamic margins so long labels and stacked legends are not clipped.
     char_width = font_size * 0.7
     _l_margin = 80
     _t_margin = 100
-    _r_margin = 120
-    _b_margin = max(120, int(max(max_row_label_len, max_col_label_len) * char_width + 40))
-    _width, _height = _sizing.resolve_figsize(
+    right_label_len = max(
+        max_row_label_len if (showticklabels and has_row_labels) else 0,
+        max((len(str(k)) for k in col_annotations_reordered), default=0),
+    )
+    _r_margin = max(120, int(right_label_len * char_width + 30))
+    _col_label_px = (
+        int(max_col_label_len * char_width + 15)
+        if (showticklabels and has_col_labels)
+        else 0
+    )
+    _cb_offset_px = max(50, _col_label_px)
+    _row_ann_label_px = (
+        int(max((len(str(k)) for k in row_annotations_reordered), default=0) * char_width + 30)
+        if row_annotations_reordered
+        else 0
+    )
+
+    # First resolve width so we know available horizontal space for legend wrapping
+    _width, _ = _sizing.resolve_figsize(
         figsize[0],
         figsize[1],
         calc_width=lambda: _sizing.heatmap_width(
@@ -533,6 +545,61 @@ def heatmap_from_matrix(
             n_row_annotations=n_row_annots,
             l_margin=_l_margin, r_margin=_r_margin
         ),
+        calc_height=lambda: 100,
+    )
+
+    # Estimate stacked bottom legend height so bottom margin never clips legends
+    def _estimate_legend_layout(names, title, avail_width, font_size):
+        """
+        Estimate the number of wrapped legend rows and the total legend height in pixels.
+        """
+        if not names:
+            return 0, 0
+
+        _marker_px = 20   # marker + left padding
+        _gap_px = 10      # entry spacing distance
+        _char_px = font_size * 0.7
+
+        entry_widths = [len(str(n)) * _char_px + _marker_px + _gap_px for n in names]
+
+        lines = 0
+        current_width = 0
+        for w in entry_widths:
+            if current_width + w > avail_width and current_width > 0:
+                lines += 1
+                current_width = w
+            else:
+                current_width += w
+
+        if current_width > 0:
+            lines += 1
+
+        _title_h = font_size + 8 if title else 0
+        _line_h = font_size + 6
+        total_h = _title_h + lines * _line_h + 8  # bottom padding
+
+        return lines, int(total_h)
+
+    _avail_width = max(_width - 60, 100)
+    _legend_gap = 30
+    _est_legend_bottom_px = _cb_offset_px + 80
+    _est_y_px = _cb_offset_px + 100
+    _est_idx = 0
+    for ann_name, palette in list(all_row_palettes.items()) + list(all_col_palettes.items()):
+        _lid = f"legend{_est_idx + 1}" if _est_idx > 0 else "legend"
+        _est_idx += 1
+        _override = kwargs.get(_lid)
+        if isinstance(_override, dict) and _override.get("visible") is False:
+            continue
+        _, _lh = _estimate_legend_layout(list(palette.keys()), ann_name, _avail_width, font_size)
+        _est_legend_bottom_px = _est_y_px + _lh + 20
+        _est_y_px += _lh + _legend_gap
+
+    _b_margin = max(120, _row_ann_label_px, _est_legend_bottom_px)
+    _, _height = _sizing.resolve_figsize(
+        figsize[0],
+        figsize[1],
+        calc_width=lambda: _width,
         calc_height=lambda: _sizing.heatmap_height(
             n_rows, font_size, cluster_cols=cluster_cols, n_col_annotations=n_col_annots,
             t_margin=_t_margin, b_margin=_b_margin
@@ -696,45 +763,11 @@ def heatmap_from_matrix(
         legend_infos.append((legend_id, ann_name, list(palette.keys())))
         legend_idx += 1
 
-    # ---- Legend layout estimation ----
-    def _estimate_legend_layout(names, title, avail_width, font_size):
-        """
-        Estimate the number of wrapped legend rows and the total legend height in pixels.
-        """
-        if not names:
-            return 0, 0
-
-        _marker_px = 20   # marker + left padding
-        _gap_px = 10      # entry spacing distance
-        _char_px = font_size * 0.7
-
-        entry_widths = [len(str(n)) * _char_px + _marker_px + _gap_px for n in names]
-
-        lines = 0
-        current_width = 0
-        for w in entry_widths:
-            if current_width + w > avail_width and current_width > 0:
-                lines += 1
-                current_width = w
-            else:
-                current_width += w
-
-        if current_width > 0:
-            lines += 1
-
-        _title_h = font_size + 8 if title else 0
-        _line_h = font_size + 6
-        total_h = _title_h + lines * _line_h + 8  # bottom padding
-
-        return lines, int(total_h)
-
-    _avail_width = max(_width - 60, 100)
-    _legend_gap = 30  # legend spacing distance
-
-    plot_height = max(_height - 100 - _b_margin, 1)
+    # ---- Legend layout placement ----
+    plot_height = max(_height - _t_margin - _b_margin, 1)
 
     # colorbar position
-    cb_y = -50 / plot_height
+    cb_y = -_cb_offset_px / plot_height
     fig.update_traces(
         selector=dict(type="heatmap"),
         colorbar=dict(y=cb_y, yanchor="top"),
@@ -742,7 +775,7 @@ def heatmap_from_matrix(
 
     # Build per-dimension legend layout params, stacked vertically below the plot
     legend_layouts = {}
-    current_y_offset_px = 150  # first legend top distance from plot bottom
+    current_y_offset_px = _cb_offset_px + 100  # first legend top distance from plot bottom
     for legend_id, title, names in legend_infos:
         lines, h = _estimate_legend_layout(names, title, _avail_width, font_size)
         legend_layouts[legend_id] = dict(
@@ -856,7 +889,7 @@ def motif_abundance_heatmap(
     Plot a sample × motif abundance heatmap with hierarchical clustering
     and dendrograms.
 
-    This is a convenience wrapper around :func:`matrix_heatmap` that
+    This is a convenience wrapper around :func:`heatmap_from_matrix` that
     extracts the motif abundance matrix from an ``AnnData`` object.
 
     Parameters
@@ -934,7 +967,7 @@ def motif_abundance_heatmap(
         Infer the filetype if ending on {``'.pdf'``, ``'.png'``, ``'.svg'``}.
     **kwargs
         Additional keyword arguments forwarded to
-        :func:`matrix_heatmap` and ``fig.update_layout()``.
+        :func:`heatmap_from_matrix` and ``fig.update_layout()``.
 
     Returns
     -------
@@ -1138,7 +1171,7 @@ def haplotype_distance_heatmap(
         Key prefix matching ``store_key`` used in ``vp.anno.tl.haplotype_neighbor()``.
     metric : str, default="structural"
         Which distance matrix to visualise.  Options:
-        ``"structural"``, ``"cnv"``.
+        ``"structural"``, ``"cnv"``, ``"composition"``.
     deduplicate : bool, default=False
         If True, collapse samples with identical motif arrays into a single
         row. The track label shows the first sample name followed by
@@ -1189,7 +1222,7 @@ def haplotype_distance_heatmap(
     if store_key not in adata.obs.columns:
         raise KeyError(
             f"'{store_key}' not found at adata.obs. "
-            f"Run vp.anno.tl.haplotype_neighbor() first."
+            f"Run vp.anno.tl.haplotype_leiden() first."
         )
 
     if deduplicate:

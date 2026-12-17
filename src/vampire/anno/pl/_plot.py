@@ -1,15 +1,11 @@
 from __future__ import annotations
-from typing import TYPE_CHECKING
-from typing import Any, Literal, Sequence
+from typing import TYPE_CHECKING, Any
 import numpy as np
 import polars as pl
 
 if TYPE_CHECKING:
     import anndata as ad
-    import numpy as np
-    import polars as pl
     import plotly.graph_objects as go
-    import plotly.subplots as sp
 
 import logging
 logger = logging.getLogger(__name__)
@@ -17,7 +13,6 @@ logger = logging.getLogger(__name__)
 from . import _sizing
 from ._setting import _save_figure
 from ._setting import _get_categorical_colormap
-from ._setting import _COLORMAP_OPTIONS # dict[str, list[str] | dict[str, str]]
 from ..pp._markdup import markdup
 
 
@@ -206,10 +201,14 @@ def tracksplot(
                                 (pl.col("start1") <= END) &
                                 (pl.col("end2") >= START) & 
                                 (pl.col("start2") <= END))
-            case _:
+            case "bed" | "bedgraph":
                 data = data.filter((pl.col("chrom") == CHROM) & 
                                 (pl.col("end") >= START) & 
                                 (pl.col("start") <= END))
+            case _:
+                raise ValueError(
+                    f"Unsupported track type {type!r}; expected one of 'bed', 'bedgraph', 'heatmap'"
+                )
         if isinstance(data, pl.LazyFrame):
             data = data.collect()
 
@@ -241,7 +240,9 @@ def tracksplot(
                 _plot_heatmap_track(fig, track, data, track_idx + 1)
                 
             case _:
-                raise ValueError(f"Cannot identify the track type from the columns: {track.columns}")
+                raise ValueError(
+                    f"Cannot identify track type {track.get('type')!r} from columns: {data.columns}"
+                )
         track_idx += 1
     
     # update layout: only show x-axis ticks/labels on bottom subplot
@@ -763,6 +764,9 @@ def _plot_heatmap_track(
     """
     import plotly.graph_objects as go
 
+    if data.height == 0:
+        return
+
     # compute zmin/zmax
     zmax = track.get("max_value", data["value"].max())
     zmin = track.get("min_value", data["value"].min())
@@ -826,10 +830,13 @@ def _plot_heatmap_track(
     v = v[mask]
 
     if len(xp) == 0:
-        return None, None, None
+        return
 
     # compute resolution
-    resolution = int(np.median(np.diff(np.sort(bin_centers))))
+    if len(bin_centers) >= 2:
+        resolution = int(np.median(np.diff(np.sort(bin_centers))))
+    else:
+        resolution = int(bin_ends[0] - bin_starts[0])
     if resolution <= 0:
         resolution = 1
 
@@ -1016,20 +1023,19 @@ def _get_colorscale(values: np.ndarray, color_list: list[str]) -> np.ndarray:
     list[tuple[float, str]]
         list of color scale tuples with lower/upper boundaries and colors.
     """
-    import numpy as np
-
     values = np.asarray(values)
     ncolors = len(color_list)
+
+    # corner case: empty
+    if values.size == 0 or ncolors == 0:
+        return []
+
     zmin = values.min()
     zmax = values.max()
 
-    # corner case: empty
-    if values.size == 0:
-        return []
-
     # corner case: all values identical
     if np.all(values == values[0]):
-        return np.array([values[0], values[0]])
+        return [(0.0, color_list[0]), (1.0, color_list[0])]
 
     # equal-quantile breaks
     probs = np.linspace(0, 1, ncolors + 1)
@@ -1108,7 +1114,7 @@ def waterfall(
 
         - dict: explicit mapping {feature -> color}
         - list: sequential color assignment following input order
-        - str: use preset colormap: `rainbow`, `glasbey`, `sequential`
+        - str: use preset colormap: ``"rainbow"``, ``"glasbey"``
 
     deduplicate : bool, default=False
         If True, collapse samples with identical motif arrays into a single
@@ -1129,12 +1135,12 @@ def waterfall(
           Each dimension is rendered as an independent annotation column.
         - ``None`` — no annotation drawn.
 
-    row_annotation_colormap : dict[str, str] | str | dict[str, dict[str, str] | str] | None, optional
+    row_annotation_colormap : dict[str, dict[str, str] | list[str] | str] | str | None, optional
         Color mapping for ``row_annotation`` categories.
 
-        - Non-nested values apply to **all** dimensions.
-        - Nested ``dict[str, ...]`` keys must match dimension names.
-        - ``str``: preset colormap name (``"rainbow"``, ``"glasbey"``, ``"sequential"``).
+        - ``dict[str, ...]``: keyed by annotation dimension name (matching ``row_annotation``
+          keys/column names); unspecified dimensions fall back to the default preset.
+        - ``str``: preset colormap name (``"rainbow"``, ``"glasbey"``) applied to all dimensions.
         - ``None``: auto-generate from preset.
 
     figsize : tuple[int | None, int | None], optional
@@ -1341,7 +1347,9 @@ def waterfall(
         # fallback when per-block copy numbers are unavailable.
         if end_array and not block_cn_list:
             total_cn: float = adata.obs.loc[adata.obs.index == sample, "copy_number"].iloc[0]
-            end_array[-1] = start_array[-1] + total_cn - int(total_cn)
+            frac = total_cn - int(total_cn)
+            if frac > 0:
+                end_array[-1] = start_array[-1] + frac
 
         max_x = max(max_x, array_len)
         track_data: pl.DataFrame = pl.DataFrame({
@@ -1487,6 +1495,15 @@ def waterfall(
     if row_annotations:
         from collections import Counter
 
+        if isinstance(row_annotation_colormap, dict):
+            unknown_dims = set(row_annotation_colormap) - set(row_annotations)
+            if unknown_dims:
+                raise ValueError(
+                    f"row_annotation_colormap keys {sorted(unknown_dims)} do not match "
+                    f"row_annotation dimensions {sorted(row_annotations)}. "
+                    "Key category color dicts by dimension name, e.g. {'dim': {...}}."
+                )
+
         # Collect per-dimension, per-track annotation labels
         track_anno_by_dim: dict[str, list[list[str]]] = {}
         dim_palettes: dict[str, dict[str, str]] = {}
@@ -1499,7 +1516,7 @@ def waterfall(
                 a for annos in track_anno_by_dim[dim_name] for a in annos
             ))
             if isinstance(row_annotation_colormap, dict):
-                cur_colormap = row_annotation_colormap[dim_name]
+                cur_colormap = row_annotation_colormap.get(dim_name)
             else:
                 cur_colormap = row_annotation_colormap
             _, palette = _get_categorical_colormap(all_cats, cur_colormap)
@@ -1916,7 +1933,6 @@ def haplotype_leiden_res_scan(
     """
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
-    import numpy as np
 
     eval_data = adata.uns.get(f"{store_key}_evaluation")
     if eval_data is None:
@@ -1925,8 +1941,6 @@ def haplotype_leiden_res_scan(
             f"Run a haplotype evaluation function first."
         )
 
-    # Detect data format: legacy k-based or new resolution-based
-    is_resolution_based = "resolution_range" in eval_data
     line_width = _sizing.get_active_line_width()
 
     resolutions = eval_data["resolution_range"]
@@ -1934,7 +1948,6 @@ def haplotype_leiden_res_scan(
     metric_data = eval_data.get("metric", {})
     scores = metric_data.get("scores", [])
     best_res = metric_data.get("best_resolution")
-    best_score = metric_data.get("best_score")
 
     fig = make_subplots(specs=[[{"secondary_y": True}]])
 

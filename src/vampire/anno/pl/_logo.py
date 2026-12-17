@@ -1,15 +1,11 @@
 from __future__ import annotations
-from typing import TYPE_CHECKING
-from typing import Any, Literal, Sequence
+from typing import TYPE_CHECKING, Literal
 import numpy as np
 import polars as pl
 
 if TYPE_CHECKING:
     import anndata as ad
-    import numpy as np
-    import polars as pl
     import plotly.graph_objects as go
-    import plotly.subplots as sp
 
 import logging
 logger = logging.getLogger(__name__)
@@ -261,8 +257,6 @@ def logo_from_matrix(
     ...     colormap = {"V": "#f64021", "A": "#f98016", "M": "#ffff00", "P": "#00cc66", "I": "#496ddb", "R": "#7209b7", "E": "#a01a7d"}
     ... )
     """
-    import re
-    import numpy as np
     import plotly.graph_objects as go
 
     matrix = np.array(matrix, dtype=float)
@@ -401,6 +395,8 @@ def logo_from_matrix(
         ) 
 
     # resolve figsize
+    if figsize is None:
+        figsize = (None, None)
     font_size = kwargs.get("font", {}).get("size")
     if font_size is None:
         font_size = _sizing.get_active_font_size()
@@ -552,9 +548,9 @@ def _path_to_xy(
 
     Notes
     -----
-    - Bézier curves (Q) are converted into line segments via uniform sampling.
+    - Quadratic (Q) and cubic (C) Bézier curves are converted into line
+      segments via uniform sampling.
     - The returned coordinates form a closed polygon when a "Z" command is present.
-    - This function does not support cubic Bézier curves (C) or other SVG commands.
 
     Examples
     --------
@@ -562,8 +558,6 @@ def _path_to_xy(
     >>> x, y = _path_to_xy(path)
     >>> len(x)  # includes sampled points along the curve
     """
-    import numpy as np
-
     tokens = path.replace(",", " ").split()
     
     x, y = [], []
@@ -586,7 +580,7 @@ def _path_to_xy(
             x1 = float(tokens[i+3])
             y1 = float(tokens[i+4])
             
-            # Bézier sampling
+            # Quadratic Bézier sampling
             for t in np.linspace(0, 1, n_samples):
                 xt = (1-t)**2 * x0 + 2*(1-t)*t*cx + t**2 * x1
                 yt = (1-t)**2 * y0 + 2*(1-t)*t*cy + t**2 * y1
@@ -594,6 +588,25 @@ def _path_to_xy(
                 y.append(yt)
             
             i += 5
+
+        elif cmd == "C":
+            x0, y0 = x[-1], y[-1]
+            cx1 = float(tokens[i+1])
+            cy1 = float(tokens[i+2])
+            cx2 = float(tokens[i+3])
+            cy2 = float(tokens[i+4])
+            x1 = float(tokens[i+5])
+            y1 = float(tokens[i+6])
+
+            # Cubic Bézier sampling
+            for t in np.linspace(0, 1, n_samples):
+                omt = 1 - t
+                xt = omt**3 * x0 + 3 * omt**2 * t * cx1 + 3 * omt * t**2 * cx2 + t**3 * x1
+                yt = omt**3 * y0 + 3 * omt**2 * t * cy1 + 3 * omt * t**2 * cy2 + t**3 * y1
+                x.append(xt)
+                y.append(yt)
+
+            i += 7
         
         elif cmd == "Z":
             x.append(x[0])

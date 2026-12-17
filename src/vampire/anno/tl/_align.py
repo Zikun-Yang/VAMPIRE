@@ -17,10 +17,10 @@ logger = logging.getLogger(__name__)
 # [PUBLIC] sample_msa  — sample-level progressive MSA
 #   Input:  adata.uns["motif_array"], adata.uns["orientation_array"],
 #           adata.varp["motif_distance"], adata.var["motif_length"]
-#   Output: adata.uns["sample_msa_motif_array"],
-#           adata.uns["sample_msa_orientation_array"],
-#           adata.uns["sample_msa_consensus"],
-#           adata.uns["sample_msa_consensus_orientation"]
+#   Output: adata.uns["aligned_motif_array"],
+#           adata.uns["aligned_orientation_array"],
+#           adata.uns["aligned_consensus"],
+#           adata.uns["aligned_consensus_orientation"]
 #
 #   ├─ Deduplication: collapse identical (motif, orientation) sequences
 #   ├─ _build_sub_matrix(score, penalty) → (sub_matrix, rc_sub_matrix)
@@ -161,22 +161,34 @@ def sample_msa(
 
     sequences: dict[str, list[str]] = adata.uns["motif_array"]
     orientations: dict[str, list[str]] = adata.uns["orientation_array"]
-    all_names: list[str] = list(sequences.keys())
+    all_names: list[str] = list(adata.obs_names)
     n_total: int = len(all_names)
 
     if n_total == 0:
         return adata
+
+    missing = [name for name in all_names if name not in sequences or name not in orientations]
+    if missing:
+        raise KeyError(
+            f"Samples {missing[:5]} from adata.obs_names not found in "
+            "uns['motif_array'] / uns['orientation_array']."
+        )
+
     if n_total == 1:
-        adata.uns[f"{store_key}_motif_array"] = deepcopy(sequences)
-        adata.uns[f"{store_key}_orientation_array"] = deepcopy(orientations)
+        only_name = all_names[0]
+        adata.uns[f"{store_key}_motif_array"] = {only_name: deepcopy(sequences[only_name])}
+        adata.uns[f"{store_key}_orientation_array"] = {only_name: deepcopy(orientations[only_name])}
+        adata.uns[f"{store_key}_consensus"] = deepcopy(sequences[only_name])
+        adata.uns[f"{store_key}_consensus_orientation"] = deepcopy(orientations[only_name])
         adata.obs["unique_group"] = 0
         return adata
 
     # Deduplication: identical (motif, orientation) sequences are collapsed
-    if "unique_group" not in adata.obs.columns:
+    if "unique_group" not in adata.obs.columns or set(adata.obs["unique_group"].to_list()) != set(
+        range(len(set(adata.obs["unique_group"].to_list())))
+    ):
         logger.warning(
-            "unique_group not found in adata.obs. "
-            "vp.anno.pp.markdup() has not been run. Running it automatically."
+            "unique_group missing or non-contiguous in adata.obs. Running vp.anno.pp.markdup()."
         )
         adata = markdup(adata)
     
@@ -613,118 +625,6 @@ def _find_homopolymers(consensus: list[str]) -> list[tuple[int, int]]:
     return regions
 
 
-def _find_homopolymers_ignore_gaps(consensus: list[str]) -> list[tuple[int, int]]:
-    """Find homopolymer runs, ignoring gaps when computing length.
-
-    Gaps inside a run do **not** split it, so ``A-A-A-A`` is treated as a
-    single run of 4 A's spanning positions 0..7.
-    """
-    if not consensus:
-        return []
-    no_gap = [(i, c) for i, c in enumerate(consensus) if c != "-"]
-    if len(no_gap) < 2:
-        return []
-    regions: list[tuple[int, int]] = []
-    start_idx = 0
-    for i in range(1, len(no_gap)):
-        if no_gap[i][1] != no_gap[i - 1][1]:
-            if i - start_idx >= 2:
-                regions.append((no_gap[start_idx][0], no_gap[i - 1][0] + 1))
-            start_idx = i
-    if len(no_gap) - start_idx >= 2:
-        regions.append((no_gap[start_idx][0], no_gap[-1][0] + 1))
-    return regions
-
-
-def _reposition_homopolymer_insertions(
-    ref_aln: list[str],
-    query_aln: list[str],
-    consensus: list[str],
-    divergence_scores: list[int] | None = None,
-) -> list[str]:
-    """Move same-base insertions to the most divergent positions.
-
-    Only acts when the inserted nucleotide is identical to the homopolymer
-    consensus base (e.g. inserting A into a poly-A run).  In that case the
-    insertion can slide freely because the query base already matches the
-    consensus; only the ref gap needs to be relocated.
-
-    Parameters
-    ----------
-    ref_aln
-        Aligned reference sequence (may contain gaps ``'-'``).
-    query_aln
-        Aligned query sequence.
-    consensus
-        Consensus sequence (same length as ``ref_aln`` / ``query_aln``).
-    divergence_scores
-        Optional per-position divergence counts.  If ``None`` they are
-        computed on the fly from deletion / substitution positions.
-
-    Returns
-    -------
-    list[str]
-        Updated reference alignment with repositioned gaps.
-    """
-    regions = _find_homopolymers_ignore_gaps(consensus)
-    if not regions:
-        return list(ref_aln)
-
-    new_ref = list(ref_aln)
-
-    for start, end in regions:
-        # Identify the consensus base for this run (skip any leading gap)
-        base = consensus[start]
-        while base == "-" and start < end:
-            start += 1
-            base = consensus[start]
-        if base == "-":
-            continue
-
-        # Build divergence scores from non-insertion variants
-        scores = [0] * (end - start)
-        if divergence_scores is not None:
-            scores = divergence_scores[start:end]
-        else:
-            for j in range(start, end):
-                if new_ref[j] != "-" and query_aln[j] != consensus[j]:
-                    scores[j - start] += 1
-
-        # Locate consecutive same-base insertions in this region
-        i = start
-        while i < end:
-            if new_ref[i] == "-" and query_aln[i] == base:
-                ins_start = i
-                while i < end and new_ref[i] == "-" and query_aln[i] == base:
-                    i += 1
-                ins_end = i
-                ins_len = ins_end - ins_start
-
-                # Find the best window (highest sum of divergence scores)
-                best_pos = ins_start
-                best_score = -1
-                for pos in range(start, end - ins_len + 1):
-                    # Skip windows that overlap existing gaps
-                    if any(new_ref[p] == "-" for p in range(pos, pos + ins_len)):
-                        continue
-                    score = sum(scores[pos - start : pos - start + ins_len])
-                    if score > best_score:
-                        best_score = score
-                        best_pos = pos
-
-                if best_pos != ins_start:
-                    # Restore bases at old insertion site
-                    for j in range(ins_start, ins_end):
-                        new_ref[j] = base
-                    # Place gaps at new site
-                    for j in range(best_pos, best_pos + ins_len):
-                        new_ref[j] = "-"
-            else:
-                i += 1
-
-    return new_ref
-
-
 def _reposition_homopolymer_insertions_in_variants(
     variants_df: "pl.DataFrame",
     ref_seq: str,
@@ -905,97 +805,6 @@ def _reposition_homopolymer_insertions_in_variants(
             new_rows.append(row)
 
     return pl.DataFrame(new_rows)
-
-
-def _squeeze_homopolymer(
-    sub_seq: list[str],
-    sub_consensus: list[str],
-    anchor: int | None = None,
-) -> list[str]:
-    """Squeeze gaps and mismatches into a contiguous block.
-
-    Within a homopolymer region every position is equivalent for scoring,
-    so we can freely slide anomalies.  The greedy strategy:
-    1. Collect gaps and mismatches (including insertions).
-    2. Choose the anchor position (global median across samples if provided,
-       otherwise the local median of this single sequence).
-    3. Build a contiguous block [gap...gap, mismatch...mismatch] centred
-       on the anchor.
-    4. Fill remaining positions with the consensus base.
-
-    This maximises gap continuity (fewer gap-open penalties) and clusters
-    all anomalies at a single locus.
-    """
-    n = len(sub_seq)
-    if n < 2:
-        return sub_seq
-
-    base = sub_consensus[0]
-
-    # Classify positions
-    gaps = [i for i, s in enumerate(sub_seq) if s == "-"]
-    mismatches = [
-        s for i, (s, c) in enumerate(zip(sub_seq, sub_consensus))
-        if s != c and s != "-"
-    ]
-    n_gap = len(gaps)
-    n_mm = len(mismatches)
-
-    if n_gap + n_mm == 0:
-        return sub_seq
-
-    # Anchor: use provided global anchor, or fall back to local median
-    if anchor is None:
-        anomaly_pos = gaps + [
-            i for i, (s, c) in enumerate(zip(sub_seq, sub_consensus))
-            if s != c and s != "-"
-        ]
-        import numpy as np
-        anchor = int(np.median(anomaly_pos))
-
-    # Build anomaly block: gaps first, then mismatches
-    block = ["-"] * n_gap + mismatches
-    block_start = max(0, min(anchor - len(block) // 2, n - len(block)))
-
-    new_sub = [base] * n
-    for i, char in enumerate(block):
-        new_sub[block_start + i] = char
-    return new_sub
-
-
-def _squeeze_homopolymer_regions(
-    aligned_seq: list[str],
-    consensus: list[str],
-    global_anchors: dict[tuple[int, int], int] | None = None,
-) -> list[str]:
-    """Apply _squeeze_homopolymer to every homopolymer region in consensus.
-
-    Parameters
-    ----------
-    aligned_seq
-        The aligned sequence (may contain gaps).
-    consensus
-        The consensus sequence (no gaps within homopolymer regions).
-    global_anchors
-        Optional mapping from (start, end) region tuple to a pre-computed
-        anchor position.  When provided, all sequences in the same region
-        use the same anchor, forcing cross-sample anomaly alignment.
-    """
-    regions = _find_homopolymers(consensus)
-    if not regions:
-        return aligned_seq
-
-    new_seq = list(aligned_seq)
-    for start, end in regions:
-        anchor = (
-            global_anchors.get((start, end))
-            if global_anchors is not None
-            else None
-        )
-        new_seq[start:end] = _squeeze_homopolymer(
-            new_seq[start:end], consensus[start:end], anchor
-        )
-    return new_seq
 
 
 def _align_homopolymer_variants(
@@ -1414,7 +1223,7 @@ def motif_msa(
                 "n_motifs": 0,
                 "variants": pl.DataFrame(),
             }
-            return
+            return adata
 
         # Run MSA engine
         aligned_tokens, consensus_tokens = _msa_core(
@@ -1472,10 +1281,10 @@ def motif_msa(
             ref_id = str(reference)
             if ref_id not in adata.var.index:
                 raise KeyError(f"Motif id '{ref_id}' not found in adata.var.index")
-            ref_seq = str(adata.var.loc[ref_id, "motif"])
+            ref_seq = str(adata.var.loc[ref_id, "motif"]).upper()
         else:
             ref_id = None
-            ref_seq = reference
+            ref_seq = str(reference).upper()
 
         logger.info(
             "Reference specified; performing pairwise alignments of %d motifs against '%s'",
@@ -1488,11 +1297,12 @@ def motif_msa(
         # Step 1: Collect all raw pairwise alignments
         raw_alignments: dict[str, tuple[str, str]] = {}
         for motif_id, seq in motifs.items():
-            if str(seq) == ref_seq:
+            seq_upper = str(seq).upper()
+            if seq_upper == ref_seq:
                 raw_alignments[str(motif_id)] = (ref_seq, ref_seq)
             else:
                 result = parasail.nw_trace_striped_16(
-                    seq,
+                    seq_upper,
                     ref_seq,
                     -gap_open_penalty,
                     -gap_extend_penalty,

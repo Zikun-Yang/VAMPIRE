@@ -1,15 +1,11 @@
 from __future__ import annotations
-from typing import TYPE_CHECKING
-from typing import Any, Literal, Sequence
+from typing import TYPE_CHECKING, Sequence
 import numpy as np
 import polars as pl
 
 if TYPE_CHECKING:
     import anndata as ad
-    import numpy as np
-    import polars as pl
     import plotly.graph_objects as go
-    import plotly.subplots as sp
 
 import logging
 logger = logging.getLogger(__name__)
@@ -90,7 +86,6 @@ def copy_number_violin(
     >>> vp.anno.pl.copy_number_violin(adata, group_by="ancestry", motif=0)
     """
     import plotly.graph_objects as go
-    import numpy as np
 
     if group_by is not None and group_by not in adata.obs.columns:
         raise KeyError(f"group_by column '{group_by}' not found in adata.obs")
@@ -131,24 +126,28 @@ def copy_number_violin(
     else:
         raise TypeError(f"motif must be str, int, or None, got {type(motif).__name__}")
 
+    if log:
+        y = np.log1p(y)
+        y_title = f"log1p({y_title})"
+
     if group_by is None:
         groups = ["All"]
         group_labels = np.array(["All"] * adata.n_obs)
         xaxis_title = "All"
     else:
         group_labels = adata.obs[group_by].astype(str).to_numpy()
-        all_groups = set(adata.obs[group_by].dropna().unique())
+        all_groups = list(adata.obs[group_by].dropna().unique())
+        all_group_strs = {str(g) for g in all_groups}
         if group_order is not None:
             groups = list(group_order)
-            missing = set(all_groups) - set(groups)
-            if missing:
+            unknown = {str(g) for g in groups} - all_group_strs
+            if unknown:
                 raise ValueError(
-                    f"group_order contains unknown groups: {missing}"
+                    f"group_order contains unknown groups: {sorted(unknown)}"
                 )
-
         else:
-            groups = sorted(adata.obs[group_by].dropna().unique(), key=str)
-        
+            groups = sorted(all_groups, key=str)
+
         if len(groups) == 0:
             raise ValueError(f"No valid groups found in adata.obs['{group_by}']")
         xaxis_title = group_by
@@ -174,7 +173,7 @@ def copy_number_violin(
         if group_by is None:
             mask = np.ones(adata.n_obs, dtype=bool)
         else:
-            mask = (adata.obs[group_by] == group).to_numpy()
+            mask = group_labels == str(group)
         group_counts[group] = int(mask.sum())
         group_y = y[mask]
         x_vals = [str(group)] * len(group_y)
@@ -230,11 +229,8 @@ def copy_number_violin(
     if show_counts:
         fig.update_xaxes(
             ticktext=[f"{g}<br>(n={group_counts[g]})" for g in groups],
-            tickvals=groups,
+            tickvals=[str(g) for g in groups],
         )
-
-    if log:
-        fig.update_yaxes(type="log")
 
     if save:
         _save_figure(fig, save, "copy_number_violin")
@@ -282,11 +278,11 @@ def copy_number_stacked_violin(
     log : bool, default=False
         Whether to apply ``log1p`` transform to copy-number values before
         plotting.
-    show_box : bool, default=True
+    show_box : bool, default=False
         Whether to overlay a mini box plot inside each violin.
     show_points : bool, default=False
         Whether to overlay individual data points on each violin.
-    show_counts : bool, default=False
+    show_counts : bool, default=True
         If ``True``, the x-axis tick label of each group shows the sample
         count on a second line (``<group><br>n={count}``).
     colormap : str | Sequence[str] | None, default=None
@@ -294,7 +290,7 @@ def copy_number_stacked_violin(
         passed to ``plotly.colors.sample_colorscale`` (e.g. ``"Viridis"``,
         ``"Plasma"``).  If a sequence of hex/rgb strings, used directly.
         If ``None``, the module default sequential colormap is used.
-    row_height : int, default=80
+    row_height : int, default=50
         Height in pixels allocated to each motif row.
     figsize : tuple[int | None, int | None] | None, default=(None, None)
         Figure size in pixels.
@@ -321,7 +317,6 @@ def copy_number_stacked_violin(
     """
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
-    import numpy as np
 
     if group_by is not None and group_by not in adata.obs.columns:
         raise KeyError(f"group_by column '{group_by}' not found in adata.obs")
@@ -371,14 +366,15 @@ def copy_number_stacked_violin(
         group_labels = np.array(["All"] * adata.n_obs)
     else:
         group_labels = adata.obs[group_by].astype(str).to_numpy()
-        all_groups = set(adata.obs[group_by].dropna().unique())
+        all_groups = list(adata.obs[group_by].dropna().unique())
+        all_group_strs = {str(g) for g in all_groups}
 
         if group_order is not None:
             groups = list(group_order)
-            missing = set(all_groups) - set(groups)
-            if missing:
+            unknown = {str(g) for g in groups} - all_group_strs
+            if unknown:
                 raise ValueError(
-                    f"group_order contains unknown groups: {missing}"
+                    f"group_order contains unknown groups: {sorted(unknown)}"
                 )
         else:
             groups = sorted(all_groups, key=str)

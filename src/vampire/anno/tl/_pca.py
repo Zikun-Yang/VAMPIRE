@@ -21,7 +21,7 @@ def motif_abundance_pca(
 
     Row-normalises the motif abundance matrix to percentages, optionally
     applies a centered log-ratio (CLR) transform, then performs PCA.
-    Results are stored in ``adata.obs``, ``adata.var``, and ``adata.uns``.
+    Results are stored in ``adata.obsm``, ``adata.varm``, and ``adata.uns``.
 
     Parameters
     ----------
@@ -71,12 +71,13 @@ def motif_abundance_pca(
         log_x = np.log(X_pct)
         X_pct = log_x - log_x.mean(axis=1, keepdims=True)
 
-    if n_components > X_pct.shape[1]:
+    max_components = min(X_pct.shape[0], X_pct.shape[1])
+    if n_components > max_components:
         logger.warning(
-            f"Requested n_components={n_components} exceeds number of features ({X_pct.shape[1]}). "
-            f"Reducing n_components to {X_pct.shape[1]}."
+            f"Requested n_components={n_components} exceeds min(n_samples, n_features) ({max_components}). "
+            f"Reducing n_components to {max_components}."
         )
-        n_components = X_pct.shape[1]
+        n_components = max_components
 
     # PCA
     pca = PCA(n_components=n_components)

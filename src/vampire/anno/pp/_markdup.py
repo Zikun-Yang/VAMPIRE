@@ -44,8 +44,13 @@ def markdup(
     name_to_group: dict[str, int] = {}
     group_to_names: dict[int, list[str]] = {}
 
+    obs_names = list(adata.obs_names)
     group_id = 0
-    for name in motif_dict:
+    for name in obs_names:
+        if name not in motif_dict or name not in orientation_dict:
+            raise KeyError(
+                f"Sample '{name}' from adata.obs_names not found in uns['motif_array'] / uns['orientation_array']"
+            )
         if len(motif_dict[name]) != len(orientation_dict[name]):
             raise ValueError(
                 f"Sequence and orientation length mismatch for sample "
@@ -64,7 +69,7 @@ def markdup(
 
     logger.info(
         "markdup completed. "
-        f"{len(group_to_names)} unique groups identified from {len(motif_dict)} samples."
+        f"{len(group_to_names)} unique groups identified from {len(obs_names)} samples."
     )
 
     adata.obs["unique_group"] = adata.obs.index.map(name_to_group)

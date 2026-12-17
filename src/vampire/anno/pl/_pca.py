@@ -1,22 +1,16 @@
 from __future__ import annotations
 from typing import TYPE_CHECKING
-from typing import Any, Literal, Sequence
 import numpy as np
 import polars as pl
 
 if TYPE_CHECKING:
     import anndata as ad
-    import numpy as np
-    import polars as pl
     import plotly.graph_objects as go
-    import plotly.subplots as sp
 
 import logging
 logger = logging.getLogger(__name__)
 
-from . import _sizing
 from ._setting import _save_figure
-from ._setting import _COLORMAP_OPTIONS # dict[str, list[str] | dict[str, str]]
 from ._setting import _RAINBOW_COLORMAP
 
 
@@ -338,7 +332,6 @@ def motif_abundance_pca_variance(
     >>> vp.anno.tl.motif_abundance_pca(adata)
     >>> vp.anno.pl.motif_abundance_pca_variance(adata)
     """
-    import numpy as np
     import plotly.graph_objects as go
 
     pca_info = adata.uns.get("motif_abundance_pca")
@@ -378,15 +371,16 @@ def motif_abundance_pca_variance(
             hovertemplate="%{x}<br>Cumulative: %{y:.4f}<extra></extra>",
         ))
 
-    yaxis_type = "log" if log else "linear"
+    yaxis_cfg: dict = dict(
+        title="Explained Variance Ratio",
+        type="log" if log else "linear",
+    )
+    if not log:
+        yaxis_cfg["range"] = [0, 1]
     layout = dict(
         title=title,
         xaxis_title="Principal Component",
-        yaxis=dict(
-            range=[0, 1],
-            title="Explained Variance Ratio", 
-            type=yaxis_type
-        ),
+        yaxis=yaxis_cfg,
         width=700 if figsize[0] is None else figsize[0],
         height=600 if figsize[1] is None else figsize[1],
         legend=dict(orientation="h", yanchor="top", y=-0.15,
