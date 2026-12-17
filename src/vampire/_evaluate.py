@@ -4,12 +4,18 @@ Input files (produced by ``vampire anno``):
     - <prefix>.annotation.tsv : chrom, length, start, end, motif(id), orientation, sequence, score, cigar
     - <prefix>.motif.tsv      : id, motif, copyNumber, label
 
+Rows are read once and every distinct sequence pair is aligned once; the four
+``(mode, strand_mode)`` matrices are then assembled from that cache instead of
+re-reading the TSVs and re-running edlib four times.
+
 Output files:
     - <output>_{mode}_{strand_mode}_distance.tsv : mean edit-distance matrix (motif id labelled)
     - <output>_{mode}_{strand_mode}.pdf          : clustered heatmap of the distance matrix
 """
 
 import logging
+import multiprocessing
+from pathlib import Path
 from typing import Any
 
 import edlib
@@ -22,16 +28,48 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from scipy.cluster.hierarchy import leaves_list, linkage
-from tqdm.contrib.concurrent import process_map
+from tqdm import tqdm
+
+from vampire._utils import canonicalize_motif_str, rc
+
+Pool = multiprocessing.get_context("spawn").Pool
 
 logger = logging.getLogger(__name__)
 
-_COMPLEMENT = str.maketrans("ACGTN", "TGCAN")
+NAN_VALUES = ["."]  # unannotated rows are written as "." by vampire anno
+
+# Above this motif length a full cyclic-rotation search is too expensive per
+# pair; the canonical rotation is used as a single representative instead.
+MAX_ROTATIONS = 64
 
 
-def rc(seq: str) -> str:
-    """Reverse complement of a DNA sequence (N is preserved)."""
-    return seq.translate(_COMPLEMENT)[::-1]
+def _hw_distance(seq_a: str, seq_b: str) -> int:
+    """Plain infix (HW) edit distance."""
+    if seq_a == seq_b:
+        return 0
+    return edlib.align(seq_a, seq_b, mode="HW", task="distance")["editDistance"]
+
+
+def rotational_distance(seq: str, motif: str) -> int:
+    """Infix edit distance between ``seq`` and any cyclic rotation of ``motif``.
+
+    Two copies of the same tandem repeat that start at a different phase are the
+    same repeat; rotating the reference motif before aligning makes the score
+    phase-invariant instead of penalising a shifted reading frame.
+    """
+    n = len(motif)
+    if n <= 1:
+        return _hw_distance(seq, motif)
+    if n > MAX_ROTATIONS:
+        return _hw_distance(seq, canonicalize_motif_str(motif))
+    best = None
+    for rotation in dict.fromkeys(motif[r:] + motif[:r] for r in range(n)):
+        distance = _hw_distance(seq, rotation)
+        if best is None or distance < best:
+            best = distance
+            if best == 0:
+                break
+    return best
 
 
 def calculate_dist(task: tuple) -> list:
@@ -43,75 +81,168 @@ def calculate_dist(task: tuple) -> list:
     actual_motif, ref_motif, annotated_motif, mode = task
     result = [actual_motif, ref_motif]
     for motif in annotated_motif:
-        matches1 = edlib.align(actual_motif, motif, mode="HW", task="distance")
-        matches2 = edlib.align(ref_motif, motif, mode="HW", task="distance")
-        dist = abs(matches1["editDistance"] - matches2["editDistance"]) if mode == "normalized" else matches1["editDistance"]
-        result.append(dist)
+        dist_actual = rotational_distance(actual_motif, motif)
+        if mode == "normalized":
+            dist_ref = rotational_distance(ref_motif, motif)
+            result.append(abs(dist_actual - dist_ref))
+        else:
+            result.append(dist_actual)
     return result
+
+
+def _distance_task(pair: tuple) -> tuple:
+    seq, motif = pair
+    return seq, motif, rotational_distance(seq, motif)
+
+
+def _pair_key(seq: str, motif: str) -> tuple:
+    """Cache key: the motif is always the rotated side, so the order matters."""
+    return (seq, motif)
+
+
+def read_inputs(prefix: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Read annotation + motif tables once, dropping unannotated (".") rows."""
+    annotation = pd.read_table(f"{prefix}.annotation.tsv", sep="\t", header=0, na_values=NAN_VALUES)
+    motif = pd.read_table(f"{prefix}.motif.tsv", sep="\t", header=0, na_values=NAN_VALUES)
+
+    # drop rows without an assigned motif (unannotated segments) or sequence
+    annotation = annotation.dropna(subset=["motif", "sequence"]).reset_index(drop=True)
+    motif = motif.dropna(subset=["motif"]).reset_index(drop=True)
+    return annotation, motif
+
+
+def prepare_view(
+    annotation: pd.DataFrame,
+    motif: pd.DataFrame,
+    strand_mode: str,
+) -> tuple[pd.DataFrame, list[str], dict[str, str]]:
+    """Project the annotation onto one strand convention.
+
+    Returns ``(annotation, annotated_motif, motif2id)`` where ``annotation`` is
+    a copy whose ``sequence``/``motif`` columns are on the plus strand and
+    ``annotated_motif`` is the ordered, de-duplicated list of reference motifs
+    (plus reverse complements when ``strand_mode == "separate"``).
+    """
+    annotation = annotation.copy()
+
+    # map motif id -> motif sequence; annotation['motif'] stores motif ids
+    id2motif = {int(row["id"]): row["motif"] for _, row in motif.iterrows()}
+    annotation["motif"] = annotation["motif"].astype(int).map(id2motif)
+    if annotation["motif"].isna().any():
+        missing = annotation.loc[annotation["motif"].isna()].index.tolist()
+        raise ValueError(
+            f"annotation rows {missing} reference motif ids missing from the motif table"
+        )
+
+    # ordered, de-duplicated reference motifs
+    annotated_motif = list(dict.fromkeys(motif["motif"].tolist()))
+    motif2id = {
+        m: (f"{i}+" if strand_mode == "separate" else f"{i}")
+        for i, m in id2motif.items()
+    }
+
+    if strand_mode == "separate":
+        # minus-strand copies are compared against the reverse complement of
+        # their reference motif, labelled "<id>-"
+        minus_mask = annotation["orientation"] == "-"
+        for m in annotation.loc[minus_mask, "motif"].unique():
+            m_rc = rc(m)
+            motif2id[m_rc] = motif2id[m].replace("+", "-")
+            if m_rc not in annotated_motif:
+                annotated_motif.append(m_rc)
+
+    minus_mask = annotation["orientation"] == "-"
+    if strand_mode == "merged":
+        annotation.loc[minus_mask, "sequence"] = annotation.loc[minus_mask, "sequence"].apply(rc)
+    else:
+        annotation.loc[minus_mask, "motif"] = annotation.loc[minus_mask, "motif"].apply(rc)
+
+    return annotation, annotated_motif, motif2id
+
+
+def _collect_pairs(view: pd.DataFrame, annotated_motif: list[str]) -> set[tuple]:
+    """Every (sequence, reference motif) pair needed to encode this view."""
+    pairs: set[tuple] = set()
+    sequences = set(view["motif"].unique().tolist()) | set(view["sequence"].unique().tolist())
+    for seq in sequences:
+        for m in annotated_motif:
+            pairs.add(_pair_key(seq, m))
+    return pairs
 
 
 def run_evaluate(cfg: dict[str, Any]) -> None:
     prefix: str = cfg["prefix"]
     output: str = cfg["output"]
-    threads: int = cfg.get("threads", 6)
-    percentage: int = cfg.get("percentage", 75)
-    show_distance: bool = cfg.get("show_distance", False)
+    threads: int = int(cfg.get("threads", 6))
+    percentage: int = int(cfg.get("percentage", 75))
+    show_distance: bool = bool(cfg.get("show_distance", False))
+
+    if threads < 1:
+        raise ValueError(f"--threads must be >= 1, got {threads}")
+    if not (0 <= percentage <= 100):
+        raise ValueError(f"--percentage must be in [0, 100], got {percentage}")
+    for suffix in (".annotation.tsv", ".motif.tsv"):
+        p = Path(f"{prefix}{suffix}")
+        if not p.exists():
+            raise FileNotFoundError(f"Required input file not found: {p}")
+
+    out_parent = Path(output).parent
+    if str(out_parent):
+        out_parent.mkdir(parents=True, exist_ok=True)
+
+    annotation, motif = read_inputs(prefix)
+    if annotation.empty or motif.empty:
+        logger.warning("No annotated motifs found, skip evaluate")
+        return
+
+    strand_modes = ["merged", "separate"]
+    views: dict[str, tuple[pd.DataFrame, list[str], dict[str, str]]] = {}
+    for strand_mode in strand_modes:
+        views[strand_mode] = prepare_view(annotation, motif, strand_mode)
+
+    # one alignment pass over the union of all (sequence, motif) pairs
+    pairs: set[tuple] = set()
+    for strand_mode in strand_modes:
+        view, annotated_motif, _ = views[strand_mode]
+        pairs |= _collect_pairs(view, annotated_motif)
+    pair_list = sorted(pairs)
+    logger.info(f"evaluate: {len(pair_list)} unique sequence pairs to align")
+
+    if threads > 1 and len(pair_list) > 1:
+        chunksize = max(1, len(pair_list) // max(1, threads * 4))
+        with Pool(processes=threads) as pool:
+            alignments = list(
+                tqdm(
+                    pool.imap(_distance_task, pair_list, chunksize=chunksize),
+                    total=len(pair_list),
+                    desc="evaluating",
+                )
+            )
+    else:
+        alignments = [_distance_task(pair) for pair in pair_list]
+    dist_cache: dict[tuple, int] = {(a, b): d for a, b, d in alignments}
 
     for mode in ["raw", "normalized"]:
-        for strand_mode in ["merged", "separate"]:
+        for strand_mode in strand_modes:
             logger.info(f"evaluate: mode={mode}, strand={strand_mode}")
-            # ------------------------------------------------------------
-            # read data
-            # ------------------------------------------------------------
-            annotation = pd.read_table(f"{prefix}.annotation.tsv", sep="\t", header=0)
-            motif = pd.read_table(f"{prefix}.motif.tsv", sep="\t", header=0)
+            view, annotated_motif, motif2id = views[strand_mode]
 
-            # drop rows without an assigned motif (unannotated segments)
-            annotation = annotation.dropna(subset=["motif", "sequence"]).reset_index(drop=True)
-            if annotation.empty:
-                logger.warning("No annotated motifs found, skip evaluate")
-                return
-
-            # map motif id -> motif sequence; annotation['motif'] stores motif ids
-            id2motif = {row["id"]: row["motif"] for _, row in motif.iterrows()}
-            annotation["motif"] = annotation["motif"].astype(int).map(id2motif)
-            if annotation["motif"].isna().any():
-                missing = annotation.loc[annotation["motif"].isna()].index.tolist()
-                raise ValueError(f"annotation rows {missing} reference motif ids missing from {prefix}.motif.tsv")
-
-            # get reference motif and their id
-            annotated_motif = motif["motif"].to_list()
-            motif2id = {
-                row["motif"]: f"{row['id']}+" if strand_mode == "separate" else f"{row['id']}"
-                for _, row in motif.iterrows()
-            }
-
-            if strand_mode == "separate":
-                # minus-strand copies are compared against the reverse complement
-                # of their reference motif, labelled "<id>-"
-                motif_counts = annotation.groupby(["motif", "orientation"]).size().reset_index(name="counts")
-                for idx in range(motif_counts.shape[0]):
-                    if motif_counts.loc[idx, "orientation"] == "-":
-                        m = motif_counts.loc[idx, "motif"]
-                        m_rc = rc(m)
-                        motif2id[m_rc] = motif2id[m].replace("+", "-")
-                        annotated_motif.append(m_rc)
-
-            # adjust to plus strand
-            minus_mask = annotation["orientation"] == "-"
-            if strand_mode == "merged":
-                annotation.loc[minus_mask, "sequence"] = annotation.loc[minus_mask, "sequence"].apply(rc)
-            else:
-                annotation.loc[minus_mask, "motif"] = annotation.loc[minus_mask, "motif"].apply(rc)
-
-            tasks = [
-                (row["sequence"], row["motif"], annotated_motif, mode)
-                for _, row in annotation.iterrows()
+            rows = [
+                (actual, ref)
+                for actual, ref in zip(view["sequence"].tolist(), view["motif"].tolist())
             ]
-
-            results = process_map(calculate_dist, tasks, max_workers=threads, chunksize=1)
-
-            stats = pd.DataFrame(list(results), columns=["actual_motif", "ref_motif"] + annotated_motif)
+            values = []
+            for actual, ref in rows:
+                row = [actual, ref]
+                for m in annotated_motif:
+                    d_actual = dist_cache[_pair_key(actual, m)]
+                    if mode == "normalized":
+                        d_ref = dist_cache[_pair_key(ref, m)]
+                        row.append(abs(d_actual - d_ref))
+                    else:
+                        row.append(d_actual)
+                values.append(row)
+            stats = pd.DataFrame(values, columns=["actual_motif", "ref_motif"] + annotated_motif)
 
             # get average distances
             average_dist = stats.groupby("ref_motif")[annotated_motif].mean().reset_index()

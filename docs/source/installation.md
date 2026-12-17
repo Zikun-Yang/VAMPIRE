@@ -47,7 +47,7 @@ $ docker exec vampire-tr vampire --help
 
 ## Requirements
 
-VAMPIRE requires Python 3.10+ to run. Core Python dependencies (including `polars`, `numpy`, `plotly`, `anndata`, `biopython`, `numba`, `pysam`, etc.) are installed automatically when you install the package via `pip`.
+VAMPIRE requires Python 3.10–3.12. Core dependencies (including `polars`, `numpy`, `plotly`, `anndata`, `biopython`, `pysam`, etc.) are installed automatically when installing via `pip` or `mamba`. Building from source also requires a Rust toolchain (`cargo` and `maturin`). Optional `--gpu` acceleration requires an NVIDIA GPU with a working CUDA driver (no separate `nvcc` installation is needed; bundled PTX and NVRTC kernels are loaded automatically).
 
 ## Verification
 

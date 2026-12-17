@@ -3,7 +3,7 @@ From: ubuntu:22.04
 
 %labels
     Author Zikun-Yang
-    Version v0.4.3
+    Version v0.5.0
 
 %help
     VAMPIRE - tandem repeat motif annotation tool
@@ -16,7 +16,7 @@ From: ubuntu:22.04
         apptainer build --build-arg CONDA_MIRROR=cn vampire.sif vampire.def
 
       Install a specific version:
-        apptainer build --build-arg VAMPIRE_VERSION=0.4.3 vampire.sif vampire.def
+        apptainer build --build-arg VAMPIRE_VERSION=0.5.0 vampire.sif vampire.def
 
 %arguments
     VAMPIRE_VERSION=""
@@ -42,10 +42,10 @@ From: ubuntu:22.04
     locale-gen en_US.UTF-8
     update-locale LANG=en_US.UTF-8
 
-    # Install Miniconda
-    wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -O /tmp/miniconda.sh
-    bash /tmp/miniconda.sh -b -p /opt/conda
-    rm /tmp/miniconda.sh
+    # Install Miniforge (pinned Python 3.12 matching Dockerfile & requires-python <3.13)
+    wget -q https://github.com/conda-forge/miniforge/releases/download/25.3.1-0/Miniforge3-Linux-x86_64.sh -O /tmp/miniforge.sh
+    bash /tmp/miniforge.sh -b -p /opt/conda
+    rm /tmp/miniforge.sh
     export PATH="/opt/conda/bin:$PATH"
 
     # Configure conda + pip channels with optional mirror support
@@ -70,9 +70,6 @@ From: ubuntu:22.04
     /opt/conda/bin/conda init bash
     /opt/conda/bin/conda clean -afy
 
-    # Install bioinformatics dependencies
-    /opt/conda/bin/conda install -y mafft
-
     # Install VAMPIRE (specific version if provided, otherwise latest stable)
     if [ -n "{{ VAMPIRE_VERSION }}" ]; then
         /opt/conda/bin/pip install --root-user-action=ignore "vampire-tr=={{ VAMPIRE_VERSION }}"
@@ -91,5 +88,5 @@ From: ubuntu:22.04
     export PYTHONUNBUFFERED=1
 
 %runscript
-    echo "VAMPIRE v0.4.3 - tandem repeat motif annotation"
+    echo "VAMPIRE v0.5.0 - tandem repeat motif annotation"
     exec "$@"

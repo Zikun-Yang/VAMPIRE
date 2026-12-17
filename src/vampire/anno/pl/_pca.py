@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 from . import _sizing
 from ._setting import _save_figure
 from ._setting import _COLORMAP_OPTIONS # dict[str, list[str] | dict[str, str]]
+from ._setting import _RAINBOW_COLORMAP
 
 
 def motif_abundance_pca(

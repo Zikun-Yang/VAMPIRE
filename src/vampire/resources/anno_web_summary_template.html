@@ -250,13 +250,14 @@
 
         .table{
             width: 100%;
+            table-layout: fixed;
             border-collapse: collapse;
             border-top: 1px solid var(--border-color);
             border-bottom: 1px solid var(--border-color);
             border-left: 0px solid transparent;
             border-right: 0px solid transparent;
             border-radius: var(--border-radius);
-            margin: 5px 5px 5px 5px;
+            margin: 5px 0;
             padding: 10px 15px 10px 15px;
         }
 
@@ -271,16 +272,22 @@
         }
 
         .table-key {
+            width: 42%;
             text-align: left;
             color: var(--text-color-dark);
-            padding: 5px 0 5px 0;
+            padding: 5px 12px 5px 0;
+            vertical-align: top;
         }
 
         .table-value {
+            width: 58%;
             font-size: 16px;
             text-align: right;
             color: var(--text-color-dark);
             padding: 5px 0 5px 0;
+            vertical-align: top;
+            overflow-wrap: anywhere;
+            word-break: break-word;
         }
 
         .scrollable-text {

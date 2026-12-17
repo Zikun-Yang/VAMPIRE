@@ -4,7 +4,6 @@ import plotly.subplots as sp
 import numpy as np
 from typing import List, Dict
 from ._motif_processing import collapse_long_motif
-from ._stats_basic import calculate_window_stats
 
 DROPMENU_HEIGHT: int = 60
 
@@ -50,39 +49,6 @@ def plot_enriched_motifs_by_copy_number(df: pl.DataFrame,
         return min_bubble_size + np.sqrt(norm) * (max_bubble_size - min_bubble_size)
 
     sizes = [_scale_size(v) for v in enriched_df["tr_count"]]
-
-    # subplot: main + legend panel
-    fig = sp.make_subplots(
-        rows=1,
-        cols=2,
-        column_widths=[0.85, 0.15],
-        horizontal_spacing=0.05,
-    )
-
-    # main bubble plot
-    fig.add_trace(
-        go.Scatter(
-            x=enriched_df["total_copy_number"],
-            y=enriched_df["shortened_motif"],
-            mode="markers",
-            customdata=enriched_df,
-            hovertemplate=(
-                "Canonical Motif: %{customdata[0]}<br>"
-                "TR Count: %{customdata[1]}<br>"
-                "Total Copy Number: %{customdata[2]}"
-            ),
-            marker=dict(
-                size=sizes,
-                sizemode="diameter",
-                sizeref=1,
-                color="rgba(193,18,31,0.4)",
-            ),
-            hoverlabel=dict(bgcolor="lightgrey"),
-            showlegend=False,
-        ),
-        row=1,
-        col=1,
-    )
 
     # legend values
     min_tr = enriched_df["tr_count"].min()
@@ -526,7 +492,7 @@ def plot_entropy_distribution(df: pl.DataFrame, bin_width: float = 0.02) -> go.F
         fig: go.Figure (histogram plot)
     """
     entropy = df["entropy"].to_numpy()
-    entropy_idx = np.floor(entropy / bin_width).astype(int)
+    entropy_idx = np.clip(np.floor(entropy / bin_width).astype(int), 0, None)
     counts = np.bincount(entropy_idx)
 
     entropy_counts = pl.DataFrame({
@@ -772,38 +738,94 @@ def plot_smoothness_score_distribution(smoothness: Dict[int, pl.DataFrame]) -> g
     )
     return fig
 
-def plot_tr_distribution(df: pl.DataFrame, fasta_metainfo: dict, resolution: int = 100, chrom_width: float = 0.2) -> go.Figure:
+def plot_tr_distribution(
+    df: pl.DataFrame,
+    fasta_metainfo: dict,
+    resolution: int = 100,
+    chrom_width: float = 0.2,
+    max_chroms: int = 50,
+) -> go.Figure:
     """
     Plot TR distribution with pulldown to select metric
     Input:
         df: pl.DataFrame
         fasta_metainfo: dict
-        resolution: int, the window numder of the longest chromosome
+        resolution: int, the window number of the longest chromosome
         chrom_width: float
+        max_chroms: int, maximum number of chromosomes/contigs to display
     Output:
         fig: go.Figure (bar plot)
     """
-    import numpy as np
+    if not fasta_metainfo:
+        return go.Figure()
 
-    df = df.with_columns([
-        (pl.col("end") - pl.col("start") + 1).alias("length")
-    ])
+    if len(fasta_metainfo) > max_chroms:
+        order_idx = {c: i for i, c in enumerate(fasta_metainfo.keys())}
+        top_keys = {
+            c
+            for c, _ in sorted(
+                fasta_metainfo.items(),
+                key=lambda kv: (-kv[1], order_idx[kv[0]]),
+            )[:max_chroms]
+        }
+        selected_metainfo = {c: v for c, v in fasta_metainfo.items() if c in top_keys}
+    else:
+        selected_metainfo = dict(fasta_metainfo)
 
-    # windowing
-    win_len: int = max(fasta_metainfo.values()) // resolution
-    win_len = max(10, win_len) # minimum length is 10 bp
+    max_chr_len = max(selected_metainfo.values(), default=0)
+    if max_chr_len <= 0:
+        return go.Figure()
+
+    win_len: int = max(10, max_chr_len // resolution)
+
+    selected_chroms = list(selected_metainfo.keys())
+    sub_df = (
+        df.filter(pl.col("chrom").is_in(selected_chroms))
+        .with_columns((pl.col("end") - pl.col("start") + 1).alias("length"))
+        .select(["chrom", "start", "end", "length", "period"])
+        .sort(["chrom", "start", "end"])
+    )
+
+    by_chrom: Dict[str, List[tuple[int, int, int, int]]] = {}
+    for chrom, start, end, length, period in sub_df.iter_rows():
+        by_chrom.setdefault(chrom, []).append((int(start), int(end), int(length), int(period)))
+
     records = []
-
-    for chrom, chr_len in fasta_metainfo.items():
-        chrom_df = df.filter(pl.col("chrom") == chrom)
+    for chrom, chr_len in selected_metainfo.items():
+        intervals = by_chrom.get(chrom)
+        if not intervals:
+            continue
         n_win = int(chr_len / win_len) + 1
+        call_idx = 0
+        n_calls = len(intervals)
+        active: List[tuple[int, int, int, int]] = []
         for i in range(n_win):
             w_start = int(i * win_len)
             w_end = int(min((i + 1) * win_len - 1, chr_len - 1))
             if w_end < w_start:
                 continue
 
-            tr_fraction, med_len, med_motif_len = calculate_window_stats(chrom_df, w_start, w_end)
+            while call_idx < n_calls and intervals[call_idx][0] <= w_end:
+                active.append(intervals[call_idx])
+                call_idx += 1
+
+            if active:
+                active = [iv for iv in active if iv[1] >= w_start]
+
+            if not active:
+                continue
+
+            cum_len = 0
+            cur_pos = w_start
+            for iv_start, iv_end, _, _ in active:
+                if iv_end < cur_pos:
+                    continue
+                cum_len += min(iv_end, w_end) - max(iv_start, cur_pos) + 1
+                cur_pos = iv_end + 1
+
+            tr_fraction = float(cum_len) / float(w_end - w_start + 1)
+            med_len = float(np.median([iv[2] for iv in active]))
+            med_motif_len = float(np.median([iv[3] for iv in active]))
 
             records.append({
                 "chrom": chrom,
@@ -822,7 +844,7 @@ def plot_tr_distribution(df: pl.DataFrame, fasta_metainfo: dict, resolution: int
         (pl.col("tr_fraction") * 100).alias("tr_fraction")
     ])
 
-    chroms = list(fasta_metainfo.keys())
+    chroms = selected_chroms
     chrom_idx = {c: i for i, c in enumerate(chroms)}
 
     # create subplots (1 row, 1 col)
@@ -888,7 +910,7 @@ def plot_tr_distribution(df: pl.DataFrame, fasta_metainfo: dict, resolution: int
         ))
 
     # add background chromosome rectangles
-    for chrom, chr_len in fasta_metainfo.items():
+    for chrom, chr_len in selected_metainfo.items():
         y = chrom_idx[chrom]
         fig.add_shape(
             type="rect",

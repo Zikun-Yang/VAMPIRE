@@ -26,11 +26,23 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "rust -> target"
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install setuptools wheel packaging
+          python -m pip install "maturin>=1.7,<2.0" ruff
           python -m pip install -e ".[dev]"
 
-      - name: Run tests
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path rust/Cargo.toml --lib
+
+      - name: Run ruff lint
+        run: ruff check src/ tests/
+
+      - name: Run Python tests
         run: pytest --tb=short -q --ignore=tests/anno

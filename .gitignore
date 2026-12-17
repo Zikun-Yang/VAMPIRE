@@ -4,6 +4,9 @@ src/vampire_tr.egg-info
 .env
 dist/
 build/
+target/
+src/vampire/_core*.so
+src/vampire/_core*.pyd
 .vscode/
 .pytest_cache/
 

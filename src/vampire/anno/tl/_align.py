@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import numpy as np
     import anndata as ad
+    import polars as pl
 
 import logging
 

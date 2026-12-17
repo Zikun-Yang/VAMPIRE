@@ -1,13 +1,13 @@
 name: Build and Push Docker Image
 
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_run:
+    workflows: ["Publish to PyPI"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       version:
-        description: 'VAMPIRE version to install (e.g. 0.4.3)'
+        description: 'VAMPIRE version to install (e.g. 0.5.0)'
         required: false
         default: ''
 
@@ -16,11 +16,14 @@ permissions:
 
 jobs:
   build-and-push:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -31,36 +34,46 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Determine VAMPIRE version
+      - name: Determine VAMPIRE version and Docker tags
         id: version
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.version }}" ]; then
             VERSION="${{ github.event.inputs.version }}"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
+            VERSION="${VERSION#v}"
           else
-            VERSION=""
+            VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           fi
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          echo "Installing vampire-tr version: ${VERSION:-latest}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: zikunyang/vampire-tr
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
+          IMAGE="zikunyang/vampire-tr"
+          TAGS="${IMAGE}:${VERSION}"
+          if [[ "${VERSION}" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then
+            MINOR="${BASH_REMATCH[1]}"
+            TAGS="${TAGS},${IMAGE}:${MINOR},${IMAGE}:latest"
+          fi
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+          echo "Installing vampire-tr==${VERSION} -> tags: ${TAGS}"
+
+      - name: Wait for PyPI release availability
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          for i in $(seq 1 12); do
+            if curl -sf "https://pypi.org/pypi/vampire-tr/${VERSION}/json" >/dev/null; then
+              echo "vampire-tr==${VERSION} is live on PyPI"
+              exit 0
+            fi
+            echo "Waiting for vampire-tr==${VERSION} on PyPI (attempt ${i}/12)..."
+            sleep 10
+          done
+          echo "ERROR: vampire-tr==${VERSION} did not appear on PyPI in time" >&2
+          exit 1
 
       - name: Build and push
         uses: docker/build-push-action@v5
         with:
           context: .
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: ${{ steps.version.outputs.tags }}
           build-args: |
             VAMPIRE_VERSION=${{ steps.version.outputs.version }}
           cache-from: type=gha

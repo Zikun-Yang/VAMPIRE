@@ -60,34 +60,62 @@ def make_stats(params: dict) -> dict:
     match params["subcommand"]:
         case "scan":
             # read tr annotation results
-            df = read_tr_file(f"{params['job_dir']}/final_results.tsv")
+            scan_tsv = params.get("final_results_path") or f"{params['job_dir']}/final_results.tsv"
+            df = read_tr_file(scan_tsv)
+            scan_stats = params.get("scan_stats")
+            if scan_stats:
+                missing_cols = []
+                if "entropy" not in df.columns and len(scan_stats.get("entropies", [])) == df.height:
+                    missing_cols.append(pl.Series("entropy", scan_stats["entropies"], dtype=pl.Float64))
+                if "percentMatches" not in df.columns and len(scan_stats.get("percent_matches", [])) == df.height:
+                    missing_cols.append(pl.Series("percentMatches", scan_stats["percent_matches"], dtype=pl.Int64))
+                if "percentIndels" not in df.columns and len(scan_stats.get("percent_indels", [])) == df.height:
+                    missing_cols.append(pl.Series("percentIndels", scan_stats["percent_indels"], dtype=pl.Int64))
+                if missing_cols:
+                    df = df.with_columns(missing_cols)
+            if "entropy" not in df.columns:
+                df = df.with_columns(pl.lit(0.0).alias("entropy"))
+            if "percentMatches" not in df.columns:
+                df = df.with_columns(pl.lit(100).alias("percentMatches"))
+            if "percentIndels" not in df.columns:
+                df = df.with_columns(pl.lit(0).alias("percentIndels"))
             df = get_representative_motifs(df)
 
-            # read smoothness score (get all smoothness_distribution_*.txt files)
-            stats_path = Path(params["job_dir"]) / "stats"
-            file_list: list[Path] = list(stats_path.glob("smoothness_distribution_*.txt"))
-            ksize_list: list[int] = [int(file.stem.split("_")[-1]) for file in file_list]
-            file_ksize_tuple = sorted(zip(file_list, ksize_list), key=lambda x: x[1])
-            if not file_ksize_tuple:
-                raise FileNotFoundError(f"No smoothness files found in {stats_path}")
-            smoothness: dict[int, pl.DataFrame] = {}
-            for file, ksize in file_ksize_tuple:
-                smoothness[ksize] = read_smoothness_file(file)
-            logger.debug(f"Read and processed smoothness score")
+            if scan_stats and scan_stats.get("smoothness_histograms"):
+                smoothness: dict[int, pl.DataFrame] = {}
+                for ksize, counts in sorted(scan_stats["smoothness_histograms"].items()):
+                    smoothness[int(ksize)] = pl.DataFrame({
+                        "score": list(range(len(counts))),
+                        "count": [int(c) for c in counts],
+                    })
+                fasta_metainfo = scan_stats.get("fasta_metainfo") or make_fasta_metainfo(params["input"])
+                n_raw_trs = f"{int(scan_stats.get('n_raw_trs', 0)):,}"
+                n_polished_trs = f"{int(scan_stats.get('n_polished_trs', 0)):,}"
+            else:
+                # fallback: read smoothness score from disk (legacy path)
+                stats_path = Path(params["job_dir"]) / "stats"
+                file_list: list[Path] = list(stats_path.glob("smoothness_distribution_*.txt"))
+                ksize_list: list[int] = [int(file.stem.split("_")[-1]) for file in file_list]
+                file_ksize_tuple = sorted(zip(file_list, ksize_list), key=lambda x: x[1])
+                if not file_ksize_tuple:
+                    raise FileNotFoundError(f"No smoothness files found in {stats_path}")
+                smoothness = {}
+                for file, ksize in file_ksize_tuple:
+                    smoothness[ksize] = read_smoothness_file(file)
+                fasta_metainfo = make_fasta_metainfo(params["input"])
+                n_raw_trs = get_number_of_raw_trs(params["job_dir"])
+                n_polished_trs = get_number_of_polished_trs(params["job_dir"])
+            logger.debug("Read and processed smoothness score")
 
-            # make fasta metainfo
-            fasta_metainfo = make_fasta_metainfo(params["input"])
-            logger.debug(f"Made fasta metainfo")
             scan_extra = {
                 "KSIZES": ", ".join(map(str, params["ksize"])),
                 "MAX_PERIOD": params["max_period"],
-                "ROLLING_WINDOW_SIZE": params["rolling_win_size"],
                 "MIN_SMOOTHNESS_SCORE": params["min_smoothness"],
                 "ALIGNMENT_PARAMETERS": f"{params['match_score']}, {params['mismatch_penalty']}, {params['gap_open_penalty']}, {params['gap_extend_penalty']}",
                 "MIN_ALIGNMENT_SCORE": params["min_score"],
                 "MIN_COPY_NUMBER": params["min_copy"],
-                "NUMBER_OF_RAW_TRS": get_number_of_raw_trs(params["job_dir"]),
-                "NUMBER_OF_POLISHED_TRS": get_number_of_polished_trs(params["job_dir"]),
+                "NUMBER_OF_RAW_TRS": n_raw_trs,
+                "NUMBER_OF_POLISHED_TRS": n_polished_trs,
                 "NUMBER_OF_FINAL_TRS": f"{df.height:,}",
                 "SMOOTHNESS_PLOT": fig_to_html(plot_smoothness_score_distribution(smoothness)),
                 "SMOOTHNESS_COVERAGE": calculate_smoothness_coverage(smoothness, params["min_smoothness"]),
@@ -104,7 +132,21 @@ def make_stats(params: dict) -> dict:
         case "anno":
             import anndata as ad
             vp.anno.pl.set_default_plotstyle()
-            adata = ad.read_h5ad(f"{params['prefix']}.h5ad")
+            in_mem = params.get("_adata")
+            h5ad_path = Path(f"{params['prefix']}.h5ad")
+            if in_mem is not None:
+                adata = in_mem
+            elif h5ad_path.exists():
+                adata = ad.read_h5ad(h5ad_path)
+            else:
+                # `anno --skip-h5ad` (without `--skip-report`) must still produce
+                # a report: rebuild the same AnnData view from the TSV products
+                # instead of raising FileNotFoundError on the missing h5ad
+                logger.info(
+                    f"{h5ad_path} not found (--skip-h5ad); rebuilding stats from TSV products"
+                )
+                adata = vp.anno.pp.read_anno(f"{params['prefix']}.annotation.tsv")
+                adata = vp.anno.pp.markdup(adata)
             sample_order: list[str] = list(adata.obs.sort_values(by="copy_number").index)
             copy_number_list: list[float] = adata.obs["copy_number"]
             anno_extra = {

@@ -21,19 +21,24 @@ def calculate_nucleotide_composition(seq: str) -> Tuple[Dict[str, int], float]:
         p = counts[char] / float(n)
         if p > 0:
             entropy -= p * math.log2(p)
+    # keep the exact (float) percentages: truncating to int here would throw
+    # away the fractional parts the largest-remainder method needs
     raw = {
-        "A": int(counts["A"] / n * 100),
-        "C": int(counts["C"] / n * 100),
-        "G": int(counts["G"] / n * 100),
-        "T": int(counts["T"] / n * 100),
+        "A": counts["A"] / n * 100,
+        "C": counts["C"] / n * 100,
+        "G": counts["G"] / n * 100,
+        "T": counts["T"] / n * 100,
     }
     floored = {k: math.floor(v) for k, v in raw.items()}
-    remain = 100 - sum(floored.values())
+    # only the A/C/G/T percentages are being distributed (N and other bases are
+    # tracked through the entropy), so round to their exact total, not to 100
+    target_total = int(round(sum(raw.values())))
+    remain = target_total - sum(floored.values())
 
     # sort by fractional part from largest to smallest
     remainders = sorted(
         raw.items(),
-        key=lambda x: x[1] - math.floor(x[1]),
+        key=lambda x: (x[1] - math.floor(x[1]), x[0]),
         reverse=True
     )
     for k, _ in remainders[:remain]:

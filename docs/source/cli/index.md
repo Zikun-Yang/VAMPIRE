@@ -32,7 +32,7 @@ Annotate single tandem repeat locus across population.
 :::{grid-item-card} `generator`
 :link: generator
 :link-type: doc
-Generate synthetic tandem repeat sequences for benchmarking.
+Generate synthetic tandem repeat datasets with controllable motifs, mutations, and population structure.
 :::
 
 :::{grid-item-card} `evaluate`
