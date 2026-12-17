@@ -56,6 +56,7 @@ _COLORMAP_OPTIONS: dict[str, list[str] | dict[str, str]] = {
 def set_default_plotstyle(
     font_size: int = 14,
     font_family: str = "Arial",
+    font_color: str = "black",
     line_width: float = 1.5,
     width: int = 900,
     height: int = 400,
@@ -68,6 +69,8 @@ def set_default_plotstyle(
     ----------
         font_size: int, the font size
         font_family: str, the font family
+        font_color: str, the font color (default: "black")
+        line_width: float, axis line and tick width
         width: int, the width of the plot
         height: int, the height of the plot
         showgrid: bool, whether to show the grid
@@ -87,6 +90,7 @@ def set_default_plotstyle(
             font=dict(
                 size=font_size,
                 family=font_family,
+                color=font_color,
             ),
             width=width,
             height=height,
@@ -98,6 +102,7 @@ def set_default_plotstyle(
                 linewidth=line_width,
                 tickwidth=line_width,
                 linecolor="black",
+                tickcolor="black",
                 ticks="outside",
             ),
             yaxis=dict(
@@ -106,6 +111,7 @@ def set_default_plotstyle(
                 linewidth=line_width,
                 tickwidth=line_width,
                 linecolor="black",
+                tickcolor="black",
                 ticks="outside",
             ),
             legend=dict(
