@@ -232,23 +232,37 @@ def motif_msa(
     # ---- Layer 3: sample rows ----
     if len(variants_df) > 0:
         variant_groups: dict[tuple[str, int], list[dict]] = {}
+        occupied_cells: set[tuple[str, int]] = set()
         for row in variants_df.iter_rows(named=True):
             key = (row["sample"], row["pos"])
             rec = {k: v for k, v in row.items() if k not in ("sample", "pos")}
             variant_groups.setdefault(key, []).append(rec)
+            # Track display cells occupied by sub/del blocks for smart ins-label placement
+            s_name = row["sample"]
+            d_pos = (row["pos"] - phase) % seq_len
+            if row["type"] == "sub":
+                occupied_cells.add((s_name, d_pos))
+            elif row["type"] == "del":
+                for off in range(int(row.get("length") or 1)):
+                    occupied_cells.add((s_name, (d_pos + off) % seq_len))
 
         for (sample, pos), records in variant_groups.items():
             if sample not in sample_to_y:
                 continue
             base_y = sample_to_y[sample]
-            for stack_idx, rec in enumerate(records):
-                y = base_y + stack_idx * 0.9
+            # Draw block variants (sub/del) before boundary insertions so insertion
+            # markers render crisply on top without ever leaving the sample's row.
+            ordered_records = sorted(
+                records, key=lambda r: 1 if r.get("type") == "ins" else 0
+            )
+            for rec in ordered_records:
+                y = base_y
                 vtype = rec["type"]
                 # Map original position to display position after phase shift
                 display_pos = (pos - phase) % seq_len
-                # Insertion at the very end (pos == seq_len) should stay at the
-                # right edge, not wrap to 0.
-                if vtype == "ins" and pos >= seq_len:
+                # Insertion at the very end (pos == seq_len) stays at the right
+                # edge when phase == 0, and rotates with phase otherwise.
+                if vtype == "ins" and pos >= seq_len and phase == 0:
                     display_pos = seq_len
                 if vtype == "sub":
                     alt = rec.get("alt", "N")
@@ -265,7 +279,7 @@ def motif_msa(
                     )
                 elif vtype == "ins":
                     ins_seq = rec.get("seq", "")
-                    # Place the tick on the boundary after display_pos
+                    # Place the tick on the boundary before display_pos
                     ins_x = display_pos
                     _INS_COLOR = "#8945dc"
                     # Draw entirely inside the current row [y-0.5, y+0.5]
@@ -306,16 +320,62 @@ def motif_msa(
                         hoverinfo="text",
                         showlegend=False,
                     ))
-                    # Optionally show inserted bases to the right of the symbol
-                    if show_ins_bases:
-                        for offset, ins_base in enumerate(ins_seq):
+                    # Optionally show inserted bases cleanly without colliding
+                    # with adjacent sub/del blocks or clipping past axis edges.
+                    if show_ins_bases and ins_seq:
+                        ins_font_size = max(8, int(block_size * 0.55))
+                        est_w = max(0.55, len(ins_seq) * 0.48)
+                        right_free = (
+                            ins_x < seq_len
+                            and (sample, ins_x) not in occupied_cells
+                            and (ins_x + 0.15 + est_w) <= seq_len + 0.45
+                        )
+                        left_free = (
+                            ins_x > 0
+                            and (sample, ins_x - 1) not in occupied_cells
+                            and (ins_x - 0.15 - est_w) >= -0.45
+                        )
+                        if right_free:
                             fig.add_annotation(
-                                x=ins_x + 0.4 + offset * 0.5,
+                                x=ins_x + 0.15,
                                 y=y,
-                                text=f"<b>{ins_base}</b>",
+                                text=f"<b>{ins_seq}</b>",
                                 showarrow=False,
-                                font=dict(size=max(8, int(block_size * 0.55)), color=_INS_COLOR),
-                                xanchor="center",
+                                font=dict(size=ins_font_size, color=_INS_COLOR),
+                                xanchor="left",
+                                yanchor="middle",
+                            )
+                        elif left_free:
+                            fig.add_annotation(
+                                x=ins_x - 0.15,
+                                y=y,
+                                text=f"<b>{ins_seq}</b>",
+                                showarrow=False,
+                                font=dict(size=ins_font_size, color=_INS_COLOR),
+                                xanchor="right",
+                                yanchor="middle",
+                            )
+                        else:
+                            # Boundary/sandwiched case (e.g. pos=0 + sub, or long
+                            # multi-base ins near edge): place a compact pill cleanly
+                            # offset past the occupied block if right-side cell+1 is
+                            # free, otherwise anchor as a crisp white-backed pill at
+                            # the top edge of the row without obscuring the block base.
+                            pill_anchor = "left" if ins_x <= 1 else ("right" if ins_x >= seq_len - 1 else "center")
+                            pill_x = max(0.0, ins_x - 0.05) if pill_anchor == "left" else (
+                                min(float(seq_len), ins_x + 0.05) if pill_anchor == "right" else float(ins_x)
+                            )
+                            fig.add_annotation(
+                                x=pill_x,
+                                y=y + 0.34,
+                                text=f"<b>{ins_seq}</b>",
+                                showarrow=False,
+                                font=dict(size=max(7, int(block_size * 0.45)), color=_INS_COLOR),
+                                bgcolor="rgba(255,255,255,0.92)",
+                                bordercolor=_INS_COLOR,
+                                borderwidth=1,
+                                borderpad=1,
+                                xanchor=pill_anchor,
                                 yanchor="middle",
                             )
                 elif vtype == "del":
@@ -347,7 +407,7 @@ def motif_msa(
 
     fig.update_layout(
         xaxis=dict(
-            range=[0, seq_len],
+            range=[-0.5, seq_len + 0.5],
             tickvals=tick_vals,
             ticktext=tick_text,
             showgrid=False,

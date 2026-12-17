@@ -359,15 +359,24 @@ def heatmap_from_matrix(
             ))
 
     # Add heatmap — shares x-axis with column dendrogram, y-axis with row dendrogram
+    _is_zscore_diverging = (
+        standard_scale is not None
+        and "zscore" in standard_scale
+        and float(X_display.min()) < 0.0
+        and float(X_display.max()) > 0.0
+    )
     _DEFAULT_COLORMAP = [
         [0.0, "rgb(33, 102, 172)"],
         [0.5, "rgb(255, 255, 255)"],
         [1.0, "rgb(178, 34, 34)"],
-    ] if (standard_scale is not None and "zscore" in standard_scale) and (X.min() < 0) else [
+    ] if _is_zscore_diverging else [
         [0.0, "rgb(255, 255, 255)"],
         [1.0, "rgb(178, 34, 34)"],
     ]
     _colormap = colormap if colormap is not None else _DEFAULT_COLORMAP
+    _hm_extra: dict[str, Any] = {}
+    if _is_zscore_diverging and colormap is None:
+        _hm_extra["zmid"] = 0
     fig.add_trace(go.Heatmap(
         z=X_display.tolist(),
         hovertext=[[f"{v:.4g}" for v in row] for row in X_reordered],
@@ -386,6 +395,7 @@ def heatmap_from_matrix(
         hovertemplate=hover_template,
         xaxis="x",
         yaxis="y",
+        **_hm_extra,
     ))
 
     # Add black border around the heatmap matrix
@@ -556,14 +566,14 @@ def heatmap_from_matrix(
         if not names:
             return 0, 0
 
-        _marker_px = 20   # marker + left padding
-        _gap_px = 10      # entry spacing distance
-        _char_px = font_size * 0.7
+        _marker_px = 42   # Plotly legend swatch + internal padding
+        _gap_px = 16      # entry spacing distance
+        _char_px = font_size * 0.72
 
         entry_widths = [len(str(n)) * _char_px + _marker_px + _gap_px for n in names]
 
         lines = 0
-        current_width = 0
+        current_width = 0.0
         for w in entry_widths:
             if current_width + w > avail_width and current_width > 0:
                 lines += 1
@@ -574,16 +584,19 @@ def heatmap_from_matrix(
         if current_width > 0:
             lines += 1
 
-        _title_h = font_size + 8 if title else 0
-        _line_h = font_size + 6
-        total_h = _title_h + lines * _line_h + 8  # bottom padding
+        _title_h = font_size * 1.45 + 10 if title else 0
+        _line_h = font_size * 1.55 + 8
+        total_h = _title_h + lines * _line_h + 10  # bottom padding
 
-        return lines, int(total_h)
+        return lines, int(round(total_h))
 
     _avail_width = max(_width - 60, 100)
     _legend_gap = 30
-    _est_legend_bottom_px = _cb_offset_px + 80
-    _est_y_px = _cb_offset_px + 100
+    # Start stacked legends below both the colorbar AND any vertical row-annotation
+    # dimension labels so neither overlaps the legends.
+    _legend_start_px = max(_cb_offset_px + 100, _row_ann_label_px + 25)
+    _est_legend_bottom_px = max(_cb_offset_px + 80, _row_ann_label_px + 10)
+    _est_y_px = _legend_start_px
     _est_idx = 0
     for ann_name, palette in list(all_row_palettes.items()) + list(all_col_palettes.items()):
         _lid = f"legend{_est_idx + 1}" if _est_idx > 0 else "legend"
@@ -605,36 +618,113 @@ def heatmap_from_matrix(
             t_margin=_t_margin, b_margin=_b_margin
         ),
     )
-    figsize = (_width, _height)
 
-    # Domain layout — space allocation follows cluster_* parameters exactly.
-    # When auto-sizing, dendrogram / annotation sizes are fixed pixels so the
-    # heatmap area lines up precisely with n_cols * cell_px × n_rows * cell_px.
-    # When the user supplies figsize, the original ratio-based behaviour is kept.
-    dendro_px = _sizing.HEATMAP_DENDROGRAM_PX
-    annot_px = _sizing.HEATMAP_ANNOTATION_PX
-    annot_gap_px = 2
+    # Natural chrome sizes (pixels)
+    dendro_px = float(_sizing.HEATMAP_DENDROGRAM_PX)
+    annot_px = float(_sizing.HEATMAP_ANNOTATION_PX)
+    annot_gap_px = 2.0
+    row_stacked = _is_stacked(row_annotations_reordered)
+    col_stacked = _is_stacked(col_annotations_reordered)
+    x_annot_px_per = annot_px * (3.0 if row_stacked else 1.0)
+    y_annot_px_per = annot_px * (3.0 if col_stacked else 1.0)
+    x_chrome_px = (
+        (dendro_px if cluster_rows else 0.0)
+        + x_annot_px_per * n_row_annots
+        + annot_gap_px * (max(0, n_row_annots - 1) + (2 if n_row_annots > 0 else 0))
+    )
+    y_chrome_px = (
+        (dendro_px if cluster_cols else 0.0)
+        + y_annot_px_per * n_col_annots
+        + annot_gap_px * (max(0, n_col_annots - 1) + (2 if n_col_annots > 0 else 0))
+    )
+
+    # Lossless proportional downscaling when explicit figsize is tighter than
+    # natural margins + dendrogram/annotation chrome so domains stay strictly
+    # inside [0, 1] and the heatmap core always retains clear visual space.
+    sx = 1.0
+    if figsize[0] is not None:
+        min_core_w = max(80.0, _width * 0.35)
+        needed_w = _l_margin + _r_margin + x_chrome_px + min_core_w
+        if _width < needed_w and needed_w > 0:
+            sx = max(0.15, _width / needed_w)
+            _l_margin = max(12, int(round(_l_margin * sx)))
+            _r_margin = max(20, int(round(_r_margin * sx)))
+
+    sy = 1.0
+    if figsize[1] is not None:
+        min_core_h = max(80.0, _height * 0.35)
+        needed_h = _t_margin + _b_margin + y_chrome_px + min_core_h
+        if _height < needed_h and needed_h > 0:
+            sy = max(0.15, _height / needed_h)
+            _t_margin = max(15, int(round(_t_margin * sy)))
+            _b_margin = min(
+                max(40, int(round(_b_margin * sy))),
+                int(_height * 0.58),
+            )
+
+    scale_factor = min(sx, sy)
+    eff_font_size = max(7, int(round(font_size * scale_factor))) if scale_factor < 1.0 else font_size
+    font_scale = eff_font_size / max(font_size, 1)
+
+    # Recompute bottom offsets using actual rendered eff_font_size so colorbar
+    # and legends never collide with vertical column ticks or row-annotation names.
+    if scale_factor < 1.0:
+        eff_char_w = eff_font_size * 0.72
+        _col_label_px = (
+            int(max_col_label_len * eff_char_w + 14)
+            if (showticklabels and has_col_labels)
+            else 0
+        )
+        _cb_offset_px = max(int(round(36 * font_scale)), _col_label_px)
+        _row_ann_label_px = (
+            int(max((len(str(k)) for k in row_annotations_reordered), default=0) * eff_char_w + 18)
+            if row_annotations_reordered
+            else 0
+        )
+        _cb_block_h = int(round(62 * font_scale + 18))
+        _legend_start_px = max(_cb_offset_px + _cb_block_h, _row_ann_label_px + 14)
+        _legend_gap = max(8, int(round(16 * font_scale)))
+        # Ensure bottom margin leaves room for column labels + colorbar without
+        # ever starving plot_height below ~35% of the explicit canvas height.
+        _min_b_for_cb = min(int(_height * 0.55), _cb_offset_px + _cb_block_h)
+        _b_margin = min(max(_b_margin, _min_b_for_cb), int(_height * 0.58))
+    figsize = (_width, _height)
 
     # Domain layout
     plot_w = max(figsize[0] - _l_margin - _r_margin, 1)
     plot_h = max(figsize[1] - _t_margin - _b_margin, 1)
 
-    gap_per_x = annot_gap_px / plot_w
-    gap_per_y = annot_gap_px / plot_h
-    row_stacked = _is_stacked(row_annotations_reordered)
-    col_stacked = _is_stacked(col_annotations_reordered)
-    annot_w_per = annot_px / plot_w * (3 if row_stacked else 1)
-    annot_h_per = annot_px / plot_h * (3 if col_stacked else 1)
+    gap_per_x = (annot_gap_px * sx) / plot_w
+    gap_per_y = (annot_gap_px * sy) / plot_h
+    annot_w_per = (x_annot_px_per * sx) / plot_w
+    annot_h_per = (y_annot_px_per * sy) / plot_h
 
-    x_dendro_w = dendro_px / plot_w if cluster_rows else 0.0
+    x_dendro_w = (dendro_px * sx) / plot_w if cluster_rows else 0.0
     x_annot_gap = gap_per_x if n_row_annots > 0 else 0.0
     x_annot_w_total = annot_w_per * n_row_annots + gap_per_x * max(0, n_row_annots - 1)
     x_heatmap_left = x_dendro_w + x_annot_w_total + 2 * x_annot_gap
+    if x_heatmap_left > 0.60:
+        shrink_x = 0.60 / x_heatmap_left
+        x_dendro_w *= shrink_x
+        annot_w_per *= shrink_x
+        gap_per_x *= shrink_x
+        x_annot_gap *= shrink_x
+        x_annot_w_total *= shrink_x
+        x_heatmap_left = x_dendro_w + x_annot_w_total + 2 * x_annot_gap
 
-    y_dendro_h = dendro_px / plot_h if cluster_cols else 0.0
+    y_dendro_h = (dendro_px * sy) / plot_h if cluster_cols else 0.0
     y_annot_gap = gap_per_y if n_col_annots > 0 else 0.0
     y_annot_h_total = annot_h_per * n_col_annots + gap_per_y * max(0, n_col_annots - 1)
-    y_heatmap_top = 1.0 - y_dendro_h - y_annot_h_total - 2 * y_annot_gap
+    y_chrome_frac = y_dendro_h + y_annot_h_total + 2 * y_annot_gap
+    if y_chrome_frac > 0.60:
+        shrink_y = 0.60 / y_chrome_frac
+        y_dendro_h *= shrink_y
+        annot_h_per *= shrink_y
+        gap_per_y *= shrink_y
+        y_annot_gap *= shrink_y
+        y_annot_h_total *= shrink_y
+        y_chrome_frac = y_dendro_h + y_annot_h_total + 2 * y_annot_gap
+    y_heatmap_top = 1.0 - y_chrome_frac
 
     # Register x-axis for each row annotation dimension
     if n_row_annots > 0:
@@ -668,7 +758,7 @@ def heatmap_from_matrix(
                     showarrow=False,
                     xanchor="center",
                     yanchor="bottom",
-                    font=dict(size=font_size),
+                    font=dict(size=eff_font_size),
                 )
 
             # Dimension name label (vertical, below annotation column)
@@ -682,7 +772,7 @@ def heatmap_from_matrix(
                 textangle=-90,
                 xanchor="center",
                 yanchor="top",
-                font=dict(size=font_size),
+                font=dict(size=eff_font_size),
             )
 
     # Register y-axis for each column annotation dimension
@@ -717,7 +807,7 @@ def heatmap_from_matrix(
                     textangle=-90,
                     xanchor="left",
                     yanchor="middle",
-                    font=dict(size=font_size),
+                    font=dict(size=eff_font_size),
                 )
 
             # Dimension name label (horizontal, to the right of annotation row)
@@ -730,7 +820,7 @@ def heatmap_from_matrix(
                 showarrow=False,
                 xanchor="left",
                 yanchor="middle",
-                font=dict(size=font_size),
+                font=dict(size=eff_font_size),
             )
 
     # Add legend entries — one legend per annotation dimension
@@ -766,28 +856,79 @@ def heatmap_from_matrix(
     # ---- Legend layout placement ----
     plot_height = max(_height - _t_margin - _b_margin, 1)
 
-    # colorbar position
-    cb_y = -_cb_offset_px / plot_height
+    # Center colorbar horizontally directly under the heatmap core so it never
+    # collides with row-annotation dimension labels on the left.
+    heatmap_center_x = (x_heatmap_left + 1.0) / 2.0
+    heatmap_domain_w = max(1.0 - x_heatmap_left, 0.1)
+    cb_len = min(0.4, max(0.15, heatmap_domain_w * 0.85))
+    cb_y = max(-1.95, -_cb_offset_px / plot_height)
+    cb_thickness = max(8, int(round(15 * scale_factor)))
     fig.update_traces(
         selector=dict(type="heatmap"),
-        colorbar=dict(y=cb_y, yanchor="top"),
+        colorbar=dict(
+            x=heatmap_center_x,
+            xanchor="center",
+            y=cb_y,
+            yanchor="top",
+            len=cb_len,
+            thickness=cb_thickness,
+        ),
     )
 
-    # Build per-dimension legend layout params, stacked vertically below the plot
+    # Build per-dimension legend layout params, stacked vertically below both
+    # the colorbar and any vertical row-annotation labels. Never crush legends
+    # below their actual rendered height; if a tight explicit figsize cannot
+    # fit all legends inside Plotly's valid paper y floor (-1.95), hide only
+    # the overflowing legends cleanly instead of overlapping them.
     legend_layouts = {}
-    current_y_offset_px = _cb_offset_px + 100  # first legend top distance from plot bottom
-    for legend_id, title, names in legend_infos:
-        lines, h = _estimate_legend_layout(names, title, _avail_width, font_size)
+    legend_marker_size = max(6, int(round(12 * font_scale)))
+    if scale_factor < 1.0:
+        fig.update_traces(
+            selector=dict(type="scatter", mode="markers"),
+            marker=dict(size=legend_marker_size),
+        )
+    est_heights = [
+        _estimate_legend_layout(names, title, _avail_width, eff_font_size)[1]
+        for _, title, names in legend_infos
+    ]
+
+    current_y_offset_px = float(_legend_start_px)
+    hidden_legends: list[str] = []
+    for (legend_id, title, _), h in zip(legend_infos, est_heights):
+        override = kwargs.get(legend_id)
+        if isinstance(override, dict) and override.get("visible") is False:
+            legend_layouts[legend_id] = dict(visible=False)
+            continue
+        y_pos = -current_y_offset_px / plot_height
+        # Check whether this legend fits within the bottom margin and Plotly's [-1.95, 1.0] y bounds
+        fits_canvas = (
+            scale_factor >= 1.0
+            or (y_pos >= -1.95 and (current_y_offset_px + h * 0.5) <= _b_margin + 10)
+        )
+        if not fits_canvas:
+            hidden_legends.append(title)
+            legend_layouts[legend_id] = dict(visible=False)
+            continue
         legend_layouts[legend_id] = dict(
             orientation="h",
             yanchor="top",
-            y=-current_y_offset_px / plot_height,
+            y=max(-1.95, y_pos),
             x=0.5,
             xanchor="center",
             bgcolor="rgba(0,0,0,0)",
-            title=dict(text=title, side="top"),
+            font=dict(size=eff_font_size),
+            title=dict(text=title, side="top", font=dict(size=eff_font_size)),
         )
         current_y_offset_px += h + _legend_gap
+    if hidden_legends:
+        logger.warning(
+            "Explicit figsize=(%d, %d) is too compact to display all annotation legends; "
+            "hiding overflowing legend(s): %s. Increase figsize height or use figsize=None.",
+            figsize[0],
+            figsize[1],
+            ", ".join(hidden_legends),
+        )
+    layout_font_override = dict(font=dict(size=eff_font_size)) if scale_factor < 1.0 else {}
     fig.update_layout(
         xaxis=dict( # heatmap
             domain=[x_heatmap_left, 1],
@@ -843,6 +984,7 @@ def heatmap_from_matrix(
         barmode="overlay",
         width=figsize[0],
         height=figsize[1],
+        **layout_font_override,
         **legend_layouts,
         margin=dict(l=_l_margin, r=_r_margin, t=_t_margin, b=_b_margin),
     )
@@ -1207,6 +1349,7 @@ def haplotype_distance_heatmap(
     >>> adata = vp.datasets.wdr7_hprc()
     >>> vp.anno.tl.sample_msa(adata)
     >>> vp.anno.tl.haplotype_neighbor(adata)
+    >>> vp.anno.tl.haplotype_leiden(adata)
     >>> vp.anno.pl.haplotype_distance_heatmap(adata, metric = "structural")
     """
     import numpy as np
@@ -1299,6 +1442,8 @@ def haplotype_distance_heatmap(
 
     row_annotation_dict = {"Haplotype": [[h] for h in annotation_list]}
 
+    kwargs.setdefault("legend2", dict(visible=False))
+
     fig = heatmap_from_matrix(
         matrix=dist_mat,
         is_distance=True,
@@ -1312,7 +1457,6 @@ def haplotype_distance_heatmap(
         row_annotation=row_annotation_dict,
         col_annotation={"Haplotype": [[v] for v in annotation_list]},
         hover_template="Sample: %{y}<br>Sample: %{x}<br>Distance: %{hovertext}<extra></extra>",
-        legend2=dict(visible=False),
         **kwargs,
     )
 

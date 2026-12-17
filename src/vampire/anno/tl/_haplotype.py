@@ -65,31 +65,62 @@ def _structural(
     import numpy as np
 
     aligned: dict[str, list[str]] = adata.uns[f"{aligned_key}_motif_array"]
+    ori_key = f"{aligned_key}_orientation_array"
+    aligned_ori: dict[str, list[str]] | None = adata.uns.get(ori_key)
     names: list[str] = list(adata.obs_names)
 
-    motif_distance = adata.varp["motif_distance"]
-    max_dist = float(motif_distance.max())
+    motif_distance = np.asarray(adata.varp["motif_distance"], dtype=float)
+    rc_motif_distance = (
+        np.asarray(adata.varp["rc_motif_distance"], dtype=float)
+        if "rc_motif_distance" in adata.varp
+        else None
+    )
+
+    # Check whether any aligned sample actually has reverse-strand ("-") motifs
+    has_minus = False
+    if aligned_ori is not None:
+        for name in names:
+            if name in aligned_ori and "-" in aligned_ori[name]:
+                has_minus = True
+                break
+
+    if has_minus and rc_motif_distance is not None:
+        max_dist = float(max(motif_distance.max(), rc_motif_distance.max()))
+    else:
+        max_dist = float(motif_distance.max())
 
     # Auto gap_penalty: median non-zero motif distance / max_dist
     # This means "a gap is penalised as much as an average motif mismatch".
     nonzero = motif_distance[motif_distance > 0]
     gap_penalty = (
-        float(np.median(nonzero)) / max_dist if len(nonzero) > 0 else 0.5
+        float(np.median(nonzero)) / max_dist
+        if (len(nonzero) > 0 and max_dist > 0)
+        else 0.5
     )
 
     n = len(names)
     D = np.zeros((n, n), dtype=float)
 
     for i in range(n):
+        seq_i = aligned[names[i]]
+        ori_i = (
+            aligned_ori[names[i]]
+            if (aligned_ori is not None and names[i] in aligned_ori)
+            else ["+" if tok != "-" else "-" for tok in seq_i]
+        )
         for j in range(i + 1, n):
-            seq_i = aligned[names[i]]
             seq_j = aligned[names[j]]
+            ori_j = (
+                aligned_ori[names[j]]
+                if (aligned_ori is not None and names[j] in aligned_ori)
+                else ["+" if tok != "-" else "-" for tok in seq_j]
+            )
 
             blocks = []
             current = []
             n_both_gap = 0
 
-            for a, b in zip(seq_i, seq_j):
+            for a, oa, b, ob in zip(seq_i, ori_i, seq_j, ori_j):
                 if a == "-" and b == "-":
                     n_both_gap += 1
                     continue
@@ -98,7 +129,7 @@ def _structural(
                         blocks.append(current)
                         current = []
                     continue
-                current.append((a, b))
+                current.append((a, oa, b, ob))
 
             if current:
                 blocks.append(current)
@@ -123,9 +154,19 @@ def _structural(
                 if block_len == 0:
                     continue
                 block_cost = 0.0
-                for a, b in block:
-                    if a != b:
-                        block_cost += motif_distance[int(a), int(b)] / max_dist
+                for a, oa, b, ob in block:
+                    if oa == ob:
+                        if a != b and max_dist > 0:
+                            block_cost += motif_distance[int(a), int(b)] / max_dist
+                    else:
+                        if rc_motif_distance is not None:
+                            if max_dist > 0:
+                                block_cost += min(
+                                    rc_motif_distance[int(a), int(b)] / max_dist,
+                                    1.0,
+                                )
+                        else:
+                            block_cost += 1.0
                 total_block_cost += block_cost
                 total_block_len += block_len
                 if block_len > max_block_len:
@@ -621,13 +662,22 @@ def haplotype_neighbor(
 
     if n_unique == 1:
         logger.info("Only one unique sample available; building trivial 1-node graph.")
-        # Resolve metric names for storage
+        # Validate and resolve metric names, storing zero distance matrices so
+        # downstream consumers (e.g. haplotype_distance_heatmap) always work.
         metric_names: list[str] = []
         for m in metrics:
             if callable(m):
-                metric_names.append(getattr(m, "__name__", "custom"))
+                m_name = getattr(m, "__name__", "custom")
             else:
-                metric_names.append(str(m).lower())
+                m_name = str(m).lower()
+                if m_name not in ("structural", "cnv", "composition"):
+                    raise ValueError(
+                        f"Unknown metric '{m}'. Expected 'structural', 'cnv', 'composition', or a callable."
+                    )
+            metric_names.append(m_name)
+            adata.obsp[f"{store_key}_{m_name}_distance"] = np.zeros(
+                (n_obs, n_obs), dtype=float
+            )
         adata.obsp[f"{store_key}_connectivities"] = csr_matrix(np.ones((n_obs, n_obs)))
         adata.uns[store_key] = {
             "params": {

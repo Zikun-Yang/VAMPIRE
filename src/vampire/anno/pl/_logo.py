@@ -76,12 +76,6 @@ def logo(
     import anndata as ad
     import plotly.graph_objects as go
 
-    # config
-    LETTERS: list[str] = ["A", "C", "G", "T"] if drop_gap else ["A", "C", "G", "T", "-"]
-    LETTER_TO_IDX: dict[str, int] = {l: i for i, l in enumerate(LETTERS)}
-
-    colormap = {**_COLORMAP_OPTIONS["dna"], **(colormap or {})}
-
     # Retrieve motif_msa alignment results (required)
     msa_result = adata.uns.get("motif_msa")
     if msa_result is None:
@@ -92,6 +86,17 @@ def logo(
 
     ref_seq = msa_result["reference"]
     alignment = msa_result["alignment"]
+
+    # Include 'N' in the alphabet automatically if ambiguous bases are present
+    has_n = ("N" in ref_seq) or any("N" in seq for seq in alignment.values())
+    LETTERS: list[str] = ["A", "C", "G", "T"]
+    if has_n:
+        LETTERS.append("N")
+    if not drop_gap:
+        LETTERS.append("-")
+    LETTER_TO_IDX: dict[str, int] = {l: i for i, l in enumerate(LETTERS)}
+
+    colormap = {**_COLORMAP_OPTIONS["dna"], **(colormap or {})}
 
     # Build copy_number lookup by motif id
     id_to_cn = {
@@ -170,6 +175,7 @@ def logo(
         colormap = colormap,
         conserved_color = conserved_color,
         title = title,
+        x_title = "Motif (bp)",
         figsize = figsize,
         **kwargs
     )
@@ -187,6 +193,7 @@ def logo_from_matrix(
     colormap: dict | None = None,
     conserved_color: str | None = "#cccccc",
     title: str = "",
+    x_title: str | None = None,
     figsize: tuple[int | None, int | None] = (None, None),
     save: str | bool | None = None,
     **kwargs,
@@ -402,28 +409,39 @@ def logo_from_matrix(
         font_size = _sizing.get_active_font_size()
     seq_len = len(matrix)
 
+    # Expand top margin and auto height when a title is displayed so the title
+    # has comfortable breathing room above the logo plot.
+    _t_margin = max(65, int(font_size * 2.5 + 25)) if title else 30
+    _extra_title_h = _t_margin - 30
+
+    _title_min_w = int(len(title) * font_size * 0.95 + 60) if title else 0
+
     width, height = _sizing.resolve_figsize(
         figsize[0],
         figsize[1],
-        calc_width=lambda: _sizing.logo_width(seq_len, font_size),
-        calc_height=lambda: _sizing.logo_height(font_size),
+        calc_width=lambda: max(_sizing.logo_width(seq_len, font_size), _title_min_w),
+        calc_height=lambda: _sizing.logo_height(font_size) + _extra_title_h,
         min_width=10,
         min_height=100,
     )
+
+    if x_title is None:
+        is_dna_alphabet = bool(letters) and set(letters).issubset({"A", "C", "G", "T", "-", "N"})
+        x_title = "Motif (bp)" if is_dna_alphabet else "Position"
 
     fig.update_layout(
         xaxis = dict(
             range=[0, seq_len],
             tickformat="d",
-            title="Motif (bp)"
+            title=x_title,
         ),
         yaxis = dict(
             title=feature
         ),
-        title = title,
+        title = dict(text=title, y=0.96, yanchor="top") if title else title,
         width = width,
         height = height,
-        margin = dict(l=80, r=40, t=30, b=80),
+        margin = dict(l=80, r=40, t=_t_margin, b=80),
     )
 
     fig.update_xaxes(showline=True, linecolor="black", ticks="outside")

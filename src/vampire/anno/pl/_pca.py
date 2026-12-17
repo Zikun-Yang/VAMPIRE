@@ -173,6 +173,7 @@ def motif_abundance_pca(
                 ),
                 text=adata.obs.index,
                 name="Samples",
+                showlegend=False,
             ))
         else:
             for val in sorted(color_map.keys()):  # type: ignore[union-attr]
@@ -225,6 +226,7 @@ def motif_abundance_pca(
                 ),
                 text=adata.obs.index,
                 name="Samples",
+                showlegend=False,
             ))
             for sval in sorted(shape_map.keys()):  # type: ignore[union-attr]
                 fig.add_trace(go.Scatter(

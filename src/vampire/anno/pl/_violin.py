@@ -413,17 +413,51 @@ def copy_number_stacked_violin(
     if log:
         X = np.log1p(X)
 
-    # Resolve colours
+    # Resolve colours — normalize any color format (including CSS named colors
+    # like "white"/"blue" and [pos, color] pairs) to rgb(...) before interpolating
+    # to a smooth 256-step palette so intermediate medians map continuously.
+    from matplotlib.colors import to_rgb
+    from plotly.colors import sample_colorscale
+
+    def _norm_color(c: str) -> str:
+        s = str(c).strip()
+        if s.startswith(("rgb(", "rgba(")):
+            return s
+        r, g, b = to_rgb(s)
+        return f"rgb({int(round(r * 255))}, {int(round(g * 255))}, {int(round(b * 255))})"
+
+    def _norm_color_list(colors_in) -> list:
+        out = []
+        for item in colors_in:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                out.append([float(item[0]), _norm_color(item[1])])
+            else:
+                out.append(_norm_color(item))
+        return out
+
     if colormap is None:
-        color_palette = ["rgb(255, 255, 255)", "rgb(178, 34, 34)"]
+        color_palette = sample_colorscale(
+            ["rgb(255, 255, 255)", "rgb(178, 34, 34)"], np.linspace(0, 1, 256)
+        )
     elif isinstance(colormap, str):
         try:
-            from plotly.colors import sample_colorscale
             color_palette = sample_colorscale(colormap, np.linspace(0, 1, 256))
         except Exception:
-            color_palette = _SEQUENTIAL_COLORMAP
+            color_palette = sample_colorscale(
+                _norm_color_list(_SEQUENTIAL_COLORMAP), np.linspace(0, 1, 256)
+            )
     else:
-        color_palette = list(colormap)
+        raw_colors = list(colormap)
+        if len(raw_colors) >= 2:
+            color_palette = sample_colorscale(
+                _norm_color_list(raw_colors), np.linspace(0, 1, 256)
+            )
+        elif len(raw_colors) == 1:
+            color_palette = [_norm_color(raw_colors[0])] * 256
+        else:
+            color_palette = sample_colorscale(
+                _norm_color_list(_SEQUENTIAL_COLORMAP), np.linspace(0, 1, 256)
+            )
     n_colors = len(color_palette)
     plotly_colormap = [[i / (n_colors - 1), color_palette[i]] for i in range(n_colors)]
 
@@ -544,7 +578,7 @@ def copy_number_stacked_violin(
     if show_counts:
         fig.update_xaxes(
             ticktext=[f"{g}<br>(n={group_counts[g]})" for g in groups],
-            tickvals=groups,
+            tickvals=[str(g) for g in groups],
             row=n_motifs,
             col=1,
         )

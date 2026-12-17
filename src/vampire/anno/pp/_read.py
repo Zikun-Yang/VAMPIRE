@@ -88,13 +88,14 @@ def read_bedgraph(
     import warnings
 
     # check suffix
-    if not bedgraph_file.endswith(".bedgraph") and not bedgraph_file.endswith(".bedgraph.gz"):
-        warnings.warn(f"Invalid file suffix: {bedgraph_file}, read anyway...")
+    bedgraph_path = Path(bedgraph_file)
+    if not str(bedgraph_path).endswith(".bedgraph") and not str(bedgraph_path).endswith(".bedgraph.gz"):
+        warnings.warn(f"Invalid file suffix: {bedgraph_path}, read anyway...")
 
     # check file existence
-    bedgraph_file = Path(bedgraph_file)
-    if not bedgraph_file.exists():
-        raise FileNotFoundError(bedgraph_file)
+    if not bedgraph_path.exists():
+        raise FileNotFoundError(bedgraph_path)
+    bedgraph_file = bedgraph_path
 
     # read bedgraph file
     lf = pl.scan_csv(
@@ -174,13 +175,14 @@ def read_bed(
     import warnings
 
     # check suffix
-    if not bed_file.endswith(".bed") and not bed_file.endswith(".bed.gz"):
-        warnings.warn(f"Invalid file suffix: {bed_file}, read anyway...")
+    bed_path = Path(bed_file)
+    if not str(bed_path).endswith(".bed") and not str(bed_path).endswith(".bed.gz"):
+        warnings.warn(f"Invalid file suffix: {bed_path}, read anyway...")
 
     # check file existence
-    bed_file = Path(bed_file)
-    if not bed_file.exists():
-        raise FileNotFoundError(bed_file)
+    if not bed_path.exists():
+        raise FileNotFoundError(bed_path)
+    bed_file = bed_path
 
     # read bed file
     lf = pl.scan_csv(
@@ -274,13 +276,14 @@ def read_indexed_bed(
     import pysam
     
     # check suffix
-    if not bed_file.endswith(".bed.gz"):
-        warnings.warn(f"Invalid file suffix: {bed_file}, read anyway...")
+    bed_path = Path(bed_file)
+    if not str(bed_path).endswith(".bed.gz"):
+        warnings.warn(f"Invalid file suffix: {bed_path}, read anyway...")
 
     # check file and index existence
-    bed_file = Path(bed_file)
-    if not bed_file.exists():
-        raise FileNotFoundError(bed_file)
+    if not bed_path.exists():
+        raise FileNotFoundError(bed_path)
+    bed_file = bed_path
     index_file = Path(str(bed_file) + ".tbi")
     if not index_file.exists():
         raise FileNotFoundError(index_file)
@@ -303,15 +306,31 @@ def read_indexed_bed(
             logger.debug(f"No BED records in {bed_file} for {chrom}:{start}-{end}")
             return empty_frame
 
-        num_cols = len(first_line.strip().split("\t"))
-        schema = list(columns.keys())[:num_cols]
+        def _parse_bed_row(raw_line: str) -> tuple[str | None, ...]:
+            return tuple(
+                None if field == "." else field
+                for field in raw_line.rstrip("\r\n").split("\t")
+            )
 
-        def fetch_to_rows():
-            yield tuple(first_line.strip().split("\t"))
-            for line in records:
-                yield tuple(line.strip().split("\t"))
+        first_row = _parse_bed_row(first_line)
+        num_cols = len(first_row)
+        base_cols = list(columns.keys())
+        if num_cols <= len(base_cols):
+            col_names = base_cols[:num_cols]
+        else:
+            col_names = base_cols + [
+                f"column_{i + 1}" for i in range(len(base_cols), num_cols)
+            ]
 
-        lf = pl.DataFrame(fetch_to_rows(), schema=schema).lazy()
+        rows = [first_row]
+        for line in records:
+            rows.append(_parse_bed_row(line))
+
+        lf = pl.DataFrame(
+            rows,
+            schema={col: pl.Utf8 for col in col_names},
+            orient="row",
+        ).lazy()
 
     existing_cols = set(lf.collect_schema().names())
 
@@ -544,12 +563,17 @@ def read_anno(
 
     # _use_raw stores the per-block copy number explicitly because the CIGAR
     # is simplified to a perfect match; avoid recomputing it from that CIGAR.
+    # For normal annotations, use exact unrounded per-block copy numbers so
+    # X.sum(axis=1) matches concise.tsv copyNumber without cumulative rounding drift.
     if "copyNumber" in anno_df.columns:
         anno_df: pl.DataFrame = anno_df.with_columns(pl.col("copyNumber").alias("copy_number"))
     else:
         anno_df: pl.DataFrame = anno_df.with_columns(
             pl.struct(["motif_length", "cigar"])
-            .map_elements(lambda x: get_copy_number(x["cigar"], x["motif_length"]), return_dtype=pl.Float64)
+            .map_elements(
+                lambda x: get_copy_number(x["cigar"], x["motif_length"], digits=None),
+                return_dtype=pl.Float64,
+            )
             .alias("copy_number")
         )
     X_df: pl.DataFrame = (

@@ -812,11 +812,13 @@ def _align_homopolymer_variants(
     consensus: list[str],
     global_anchors: dict[tuple[int, int], int] | None = None,
 ) -> list[str]:
-    """Align variant positions within homopolymer regions to common anchors.
+    """Align gap positions within homopolymer regions to common anchors.
 
-    For each homopolymer region, slides the anomaly block so that the
-    first anomaly aligns with the global anchor, preserving the original
-    order and relative spacing of anomalies.
+    Within each consensus homopolymer run, only pure gap (``"-"``) tokens
+    inside contiguous ``(base, "-")`` sub-segments are slid toward the shared
+    anchor.  Non-gap substitutions/mismatches are NEVER moved, guaranteeing
+    that stripping gaps from the returned alignment always reproduces the
+    exact original unaligned sequence.
 
     Parameters
     ----------
@@ -827,12 +829,12 @@ def _align_homopolymer_variants(
     global_anchors
         Mapping from (start, end) region tuple to a pre-computed anchor
         position.  All sequences in the same region use the same anchor,
-        forcing cross-sample variant alignment.
+        forcing cross-sample gap alignment.
 
     Returns
     -------
     list[str]
-        Sequence with normalized variant positions.
+        Sequence with normalized gap positions (unaligned tokens strictly preserved).
     """
     regions = _find_homopolymers(consensus)
     if not regions:
@@ -849,43 +851,40 @@ def _align_homopolymer_variants(
         sub_seq = new_seq[start:end]
         sub_cons = consensus[start:end]
         n = len(sub_seq)
-        if n < 2:
+        if n < 2 or "-" not in sub_seq:
             continue
         base = sub_cons[0]
 
-        # Collect anomalies in original order
-        anomalies: list[tuple[int, str]] = []
-        for i, (s, c) in enumerate(zip(sub_seq, sub_cons)):
-            if s != c:
-                anomalies.append((i, s))
+        # Partition sub_seq into maximal contiguous sub-segments containing
+        # ONLY `base` and `"-"`. Non-gap mismatches act as immovable barriers
+        # so the unaligned sequence can NEVER be altered.
+        new_sub = list(sub_seq)
+        seg_start = 0
+        while seg_start < n:
+            if sub_seq[seg_start] not in (base, "-"):
+                seg_start += 1
+                continue
+            seg_end = seg_start
+            while seg_end < n and sub_seq[seg_end] in (base, "-"):
+                seg_end += 1
 
-        if not anomalies:
-            continue
+            seg = sub_seq[seg_start:seg_end]
+            gap_positions = [seg_start + i for i, ch in enumerate(seg) if ch == "-"]
+            k = len(gap_positions)
+            if 0 < k < (seg_end - seg_start):
+                seg_anchor = (
+                    anchor
+                    if anchor is not None
+                    else int(round(sum(gap_positions) / k))
+                )
+                # Place the k gaps contiguously inside [seg_start, seg_end)
+                # centered as close to seg_anchor as possible.
+                gap_start = round(seg_anchor - (k - 1) / 2)
+                gap_start = max(seg_start, min(gap_start, seg_end - k))
+                for idx in range(seg_start, seg_end):
+                    new_sub[idx] = "-" if gap_start <= idx < gap_start + k else base
 
-        # Determine anchor: use global anchor or local median of first anomalies
-        if anchor is None:
-            import numpy as np
-
-            anchor = int(np.median([pos for pos, _ in anomalies]))
-
-        # Compute offset to align block *center* with anchor
-        first_pos = anomalies[0][0]
-        block_len = anomalies[-1][0] - anomalies[0][0] + 1
-        block_center = (anomalies[0][0] + anomalies[-1][0]) / 2
-        offset = round(anchor - block_center)
-
-        # Ensure the anomaly block fits within the region after sliding
-        if first_pos + offset < 0:
-            offset = -first_pos
-        if first_pos + offset + block_len > n:
-            offset = n - block_len - first_pos
-
-        # Apply slide
-        new_sub = [base] * n
-        for orig_pos, char in anomalies:
-            new_pos = orig_pos + offset
-            if 0 <= new_pos < n:
-                new_sub[new_pos] = char
+            seg_start = seg_end
 
         new_seq[start:end] = new_sub
 
@@ -1194,23 +1193,50 @@ def motif_msa(
 
     motifs = adata.var["motif"]
 
+    # Warn if any motif contains ambiguous 'N' or non-ACGT bases
+    non_acgt_motifs: list[str] = []
+    for motif_id, seq in motifs.items():
+        s_upper = str(seq).upper()
+        if any(c not in "ACGT" for c in s_upper):
+            non_acgt_motifs.append(str(motif_id))
+    if non_acgt_motifs:
+        preview = ", ".join(non_acgt_motifs[:5])
+        suffix = "..." if len(non_acgt_motifs) > 5 else ""
+        logger.warning(
+            "Found %d motif(s) containing 'N' or non-ACGT bases (%s%s). "
+            "Preserving ambiguous bases as 'N' during alignment.",
+            len(non_acgt_motifs),
+            preview,
+            suffix,
+        )
+
     if reference is None:
         # MSA mode: use generic progressive MSA engine
         logger.info("Performing MSA of %d motifs...", len(motifs))
 
-        # Map DNA bases to string indices so _nw's int() lookup works
-        bases = "ACGT"
+        # Map DNA bases (including ambiguous 'N') to string indices so _nw's int() lookup works
+        bases = "ACGTN"
         base_to_stridx = {b: str(i) for i, b in enumerate(bases)}
         stridx_to_base = {str(i): b for i, b in enumerate(bases)}
 
-        # Build DNA substitution matrix (4x4)
+        # Build DNA substitution matrix (5x5):
+        # A/C/G/T follow match_score / mismatch_penalty; 'N' is neutral (0) so
+        # ambiguous bases align across columns without forcing spurious gaps or
+        # outscoring true ACGT matches.
         sub_matrix = np.full((len(bases), len(bases)), mismatch_penalty, dtype=int)
         np.fill_diagonal(sub_matrix, match_score)
+        n_idx = base_to_stridx["N"]
+        n_pos = int(n_idx)
+        sub_matrix[n_pos, :] = 0
+        sub_matrix[:, n_pos] = 0
 
-        # Convert sequences to string-index token lists
+        # Convert sequences to string-index token lists (map any non-ACGT char to 'N')
         sequences_str: dict[str, list[str]] = {}
         for motif_id, seq in motifs.items():
-            tokens = [base_to_stridx[c] for c in str(seq).upper() if c in base_to_stridx]
+            tokens = [
+                base_to_stridx.get(c, n_idx)
+                for c in str(seq).upper()
+            ]
             sequences_str[str(motif_id)] = tokens
 
         if len(sequences_str) == 0:
@@ -1285,6 +1311,11 @@ def motif_msa(
         else:
             ref_id = None
             ref_seq = str(reference).upper()
+        if any(c not in "ACGT" for c in ref_seq):
+            logger.warning(
+                "Reference motif contains 'N' or non-ACGT bases; preserving as 'N'."
+            )
+            ref_seq = "".join(c if c in "ACGT" else "N" for c in ref_seq)
 
         logger.info(
             "Reference specified; performing pairwise alignments of %d motifs against '%s'",
@@ -1292,12 +1323,12 @@ def motif_msa(
             ref_seq,
         )
 
-        matrix = parasail.matrix_create("ACGT", match_score, mismatch_penalty)
+        matrix = parasail.matrix_create("ACGTN", match_score, mismatch_penalty)
 
         # Step 1: Collect all raw pairwise alignments
         raw_alignments: dict[str, tuple[str, str]] = {}
         for motif_id, seq in motifs.items():
-            seq_upper = str(seq).upper()
+            seq_upper = "".join(c if c in "ACGT" else "N" for c in str(seq).upper())
             if seq_upper == ref_seq:
                 raw_alignments[str(motif_id)] = (ref_seq, ref_seq)
             else:
@@ -1351,7 +1382,10 @@ def motif_msa(
                     anchor = candidates[0]
             global_anchors[(start, end)] = anchor
 
-        # Step 4: Normalize variant positions in each query alignment
+        # Step 4: Normalize gap positions in each query alignment within homopolymers.
+        # Only pure gaps ("-") inside contiguous alignment-column runs of (base, "-")
+        # are slid; non-gap mismatches and query insertions are NEVER moved or crossed,
+        # guaranteeing exact preservation of the unaligned query sequence.
         normalized_alignments: dict[str, tuple[str, str]] = {}
         for motif_id, (ref_aln, query_aln) in raw_alignments.items():
             new_query = list(query_aln)
@@ -1360,53 +1394,53 @@ def motif_msa(
                 if anchor is None:
                     continue
 
-                # Extract region from alignment (map ref_seq coords to aln cols)
-                region_ref: list[str] = []
-                region_query: list[str] = []
+                # Map ref positions in [start, end) to alignment column indices
+                region_cols: list[tuple[int, int]] = []  # (aln_col, rel_pos)
                 ref_idx = 0
-                for i, char in enumerate(ref_aln):
+                for col, char in enumerate(ref_aln):
                     if char != "-":
                         if start <= ref_idx < end:
-                            region_ref.append(char)
-                            region_query.append(query_aln[i])
+                            region_cols.append((col, ref_idx - start))
                         ref_idx += 1
 
-                if not region_ref:
+                if len(region_cols) < 2:
                     continue
+                base = ref_seq[start]
 
-                # Find anomalies in region
-                anomalies: list[tuple[int, str]] = []
-                for i, (q, r) in enumerate(zip(region_query, region_ref)):
-                    if q != r:
-                        anomalies.append((i, q))
+                # Partition into maximal contiguous alignment-column segments
+                # containing ONLY `base` and `"-"` (breaking on non-gap mismatches
+                # AND on any intervening query insertion column where ref_aln == "-").
+                idx = 0
+                m = len(region_cols)
+                while idx < m:
+                    col0, _ = region_cols[idx]
+                    if new_query[col0] not in (base, "-"):
+                        idx += 1
+                        continue
+                    seg_end = idx + 1
+                    while seg_end < m:
+                        prev_col = region_cols[seg_end - 1][0]
+                        cur_col = region_cols[seg_end][0]
+                        if cur_col != prev_col + 1 or new_query[cur_col] not in (base, "-"):
+                            break
+                        seg_end += 1
 
-                if not anomalies:
-                    continue
+                    seg_slice = region_cols[idx:seg_end]
+                    gap_rels = [
+                        rel for col, rel in seg_slice if new_query[col] == "-"
+                    ]
+                    k = len(gap_rels)
+                    if 0 < k < len(seg_slice):
+                        min_rel = seg_slice[0][1]
+                        max_rel = seg_slice[-1][1]
+                        gap_start = round(anchor - (k - 1) / 2)
+                        gap_start = max(min_rel, min(gap_start, max_rel - k + 1))
+                        for col, rel in seg_slice:
+                            new_query[col] = (
+                                "-" if gap_start <= rel < gap_start + k else base
+                            )
 
-                # Slide anomalies so first anomaly aligns with anchor
-                first_pos = anomalies[0][0]
-                offset = anchor - first_pos
-                block_len = anomalies[-1][0] - anomalies[0][0] + 1
-                if first_pos + offset < 0:
-                    offset = -first_pos
-                if first_pos + offset + block_len > len(region_ref):
-                    offset = len(region_ref) - block_len - first_pos
-
-                new_region = [region_ref[0]] * len(region_ref)
-                for orig_pos, char in anomalies:
-                    new_pos = orig_pos + offset
-                    if 0 <= new_pos < len(region_ref):
-                        new_region[new_pos] = char
-
-                # Map back to alignment coordinates
-                ref_idx = 0
-                region_idx = 0
-                for i, char in enumerate(ref_aln):
-                    if char != "-":
-                        if start <= ref_idx < end:
-                            new_query[i] = new_region[region_idx]
-                            region_idx += 1
-                        ref_idx += 1
+                    idx = seg_end
 
             normalized_alignments[motif_id] = (ref_aln, "".join(new_query))
 
@@ -1414,7 +1448,8 @@ def motif_msa(
         variants_list: list[dict] = []
         alignment: dict[str, str] = {"reference": ref_seq}
         for motif_id, seq in motifs.items():
-            if str(seq) == ref_seq:
+            seq_upper = "".join(c if c in "ACGT" else "N" for c in str(seq).upper())
+            if seq_upper == ref_seq:
                 alignment[str(motif_id)] = ref_seq
                 continue
             ref_aln, query_aln = normalized_alignments[str(motif_id)]

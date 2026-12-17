@@ -357,3 +357,272 @@ class TestGroup4LogoSettingHeatmapAndWdr7:
             assert len(fig.data) > 0
             assert fig.layout.width is None or fig.layout.width > 0
             assert fig.layout.height is None or fig.layout.height > 0
+
+
+class TestAuditC1ToC9AndM1ToM13:
+    def test_c1_homopolymer_sliding_never_mutates_sequences(self):
+        # 1) Real human WDR7 dataset: stripping gaps MUST reproduce exact original motif array
+        adata = vp.datasets.wdr7_hprc()
+        for refine in (True, False):
+            vp.anno.tl.sample_msa(adata, refine=refine)
+            for s in adata.obs_names:
+                orig = list(adata.uns["motif_array"][s])
+                aln = [m for m in adata.uns["aligned_motif_array"][s] if m != "-"]
+                assert aln == orig, f"sample_msa(refine={refine}) corrupted {s}"
+
+        # 2) motif_msa (both MSA and pairwise): SNPs inside homopolymers must never shift
+        seqs = ["GCAAAAACG", "GCCAAAACG", "GCAAAACCG", "GCAAAACG"]
+        ad_m = ad.AnnData(
+            X=np.ones((2, len(seqs))),
+            obs=pd.DataFrame({"copy_number": [4.0, 4.0]}, index=["s0", "s1"]),
+            var=pd.DataFrame(
+                {"motif": seqs, "motif_length": [len(s) for s in seqs], "copy_number": [10.0] * len(seqs)},
+                index=[str(i) for i in range(len(seqs))],
+            ),
+        )
+        for ref in (None, 0):
+            vp.anno.tl.motif_msa(ad_m, reference=ref)
+            aln_dict = ad_m.uns["motif_msa"]["alignment"]
+            for i, expected in enumerate(seqs):
+                restored = aln_dict[str(i)].replace("-", "")
+                assert restored == expected, f"motif_msa(ref={ref}) corrupted motif {i}: {restored} != {expected}"
+            # Motif 2 has SNP A->C at pos 6 (not pos 2!)
+            vdf = ad_m.uns["motif_msa"]["variants"]
+            m2_subs = vdf.filter((vdf["sample"] == "2") & (vdf["type"] == "sub"))
+            assert m2_subs.height == 1 and m2_subs["pos"][0] == 6
+
+    def test_c2_and_c8_structural_orientation_and_n_unique_1(self):
+        # C2: identical motif IDs with opposite strand orientations must have distance > 0
+        adata = _make_mini_adata({"s_plus": ["0", "0", "1", "1"], "s_minus": ["0", "0", "1", "1"]})
+        adata.uns["orientation_array"]["s_minus"] = ["-", "-", "-", "-"]
+        adata.varp["rc_motif_distance"] = np.array([[4.0, 4.0, 4.0], [4.0, 4.0, 4.0], [4.0, 4.0, 4.0]])
+        vp.anno.tl.sample_msa(adata)
+        vp.anno.tl.haplotype_neighbor(adata, metrics=["structural"], k=1)
+        D = adata.obsp["haplotype_structural_distance"]
+        assert D[0, 1] > 0.5 and D[0, 1] == pytest.approx(D[1, 0])
+
+        # C8: n_unique == 1 must still store obsp distance matrices so heatmap works
+        ad_id = _make_mini_adata({"a": ["0", "1"], "b": ["0", "1"]})
+        vp.anno.tl.sample_msa(ad_id)
+        vp.anno.tl.haplotype_neighbor(ad_id, metrics=["structural", "cnv", "composition"])
+        for m in ("structural", "cnv", "composition"):
+            key = f"haplotype_{m}_distance"
+            assert key in ad_id.obsp
+            assert ad_id.obsp[key].shape == (2, 2)
+            assert np.all(ad_id.obsp[key] == 0.0)
+        vp.anno.tl.haplotype_leiden(ad_id)
+        fig = vp.anno.pl.haplotype_distance_heatmap(ad_id, metric="structural", legend2=dict(visible=False))
+        assert len(fig.data) > 0
+
+    def test_c3_and_m13_motif_msa_same_pos_and_phase_rotation(self):
+        import polars as pl
+
+        ad_m = ad.AnnData(
+            X=np.array([[10, 5]], dtype=float),
+            obs=pd.DataFrame({"copy_number": [15.0]}, index=["s0"]),
+            var=pd.DataFrame(
+                {"motif": ["ACGTACGTAC", "ACGTTTGACGTAC"], "motif_length": [10, 13], "copy_number": [10.0, 5.0]},
+                index=["0", "1"],
+            ),
+        )
+        ad_m.uns["motif_msa"] = {
+            "mode": "pairwise",
+            "reference": "ACGTACGTAC",
+            "reference_id": "0",
+            "alignment": {"reference": "ACGTACGTAC", "0": "ACGTACGTAC", "1": "ACGTTTGACGTAC"},
+            "consensus": "ACGTACGTAC",
+            "n_motifs": 2,
+            "variants": pl.DataFrame([
+                {"sample": "1", "pos": 4, "type": "ins", "ref": None, "alt": None, "seq": "TT", "length": 2},
+                {"sample": "1", "pos": 4, "type": "sub", "ref": "A", "alt": "G", "seq": None, "length": 1},
+            ]),
+        }
+        fig = vp.anno.pl.motif_msa(ad_m, show_ins_bases=True)
+        # Row 0 is y=2, Row 1 is y=1, ref is y=3. Every variant trace for motif 1 must sit strictly at y=1!
+        variant_ys = [
+            float(t.y[0])
+            for t in fig.data
+            if t.hovertext and "Sample: 1" in str(t.hovertext)
+        ]
+        assert len(variant_ys) == 2
+        assert all(y == pytest.approx(1.0) for y in variant_ys)
+
+        # M13: end insertion (pos == seq_len) rotates with phase > 0
+        ad_m.uns["motif_msa"]["variants"] = pl.DataFrame([
+            {"sample": "1", "pos": 10, "type": "ins", "ref": None, "alt": None, "seq": "GG", "length": 2},
+        ])
+        fig_p = vp.anno.pl.motif_msa(ad_m, phase=3)
+        ins_xs = [
+            float(t.x[0])
+            for t in fig_p.data
+            if t.hovertext and "Type: insertion" in str(t.hovertext)
+        ]
+        assert ins_xs == [pytest.approx(7.0)]
+
+    def test_c4_and_m5_stacked_violin_smooth_gradient_and_int_groups(self):
+        adata = _make_mini_adata(
+            {"s1": ["0"], "s2": ["0", "0"], "s3": ["0", "0", "0", "0"]}
+        )
+        adata.obs["grp"] = [1, 2, 3]
+        fig = vp.anno.pl.copy_number_stacked_violin(adata, group_by="grp", motifs=["0"])
+        fills = [t.fillcolor for t in fig.data if getattr(t, "type", None) == "violin"]
+        # Middle group (median=2, norm=0.333) must get an intermediate pink color, not pure white or pure red
+        assert len(fills) == 3
+        assert len(set(fills)) == 3
+        # M5: tickvals must be strings matching trace x values
+        assert list(fig.layout.xaxis.tickvals) == ["1", "2", "3"]
+
+        # C4: CSS named colors and [pos, color] pairs must interpolate smoothly without TypeError
+        fig_css = vp.anno.pl.copy_number_stacked_violin(
+            adata, group_by="grp", motifs=["0"], colormap=["white", "blue"]
+        )
+        css_fills = [t.fillcolor for t in fig_css.data if getattr(t, "type", None) == "violin"]
+        assert len(set(css_fills)) == 3
+        fig_pairs = vp.anno.pl.copy_number_stacked_violin(
+            adata, group_by="grp", motifs=["0"], colormap=[[0.0, "white"], [1.0, "crimson"]]
+        )
+        assert len({t.fillcolor for t in fig_pairs.data if getattr(t, "type", None) == "violin"}) == 3
+
+    def test_c5_c6_m9_m10_heatmap_colorbar_small_figsize_zmid0(self):
+        rng = np.random.default_rng(7)
+        mat = rng.uniform(-3, 5, size=(10, 12))
+        r_labels = [f"VERY_LONG_SAMPLE_NAME_{i:02d}_CHROMOSOME_18" for i in range(10)]
+        c_labels = [f"M{j:02d}" for j in range(12)]
+        r_ann = {
+            "superpopulation_group": [[f"POP_{i%3}"] for i in range(10)],
+            "sequencing_batch": [[f"B{i%2}"] for i in range(10)],
+        }
+        # C5: colorbar x sits centered under the heatmap core [x0, 1.0]
+        fig = vp.anno.pl.heatmap_from_matrix(
+            mat, row_labels=r_labels, col_labels=c_labels,
+            row_annotation=r_ann, standard_scale="zscore_var",
+        )
+        hm_trace = [t for t in fig.data if getattr(t, "type", None) == "heatmap"][0]
+        x0, x1 = fig.layout.xaxis.domain
+        assert hm_trace.colorbar.x == pytest.approx((x0 + x1) / 2.0)
+        # M9: zscore diverging colormap centered at zmid=0
+        assert hm_trace.zmid == 0
+
+        # C6: small explicit figsize must scale down losslessly without Plotly ValueError
+        # or colorbar.y < -2.0 teleportation even with 5 annotations
+        r_ann5 = {f"Dim_{k}": [[f"G{i%3}"] for i in range(10)] for k in range(5)}
+        fig_small = vp.anno.pl.heatmap_from_matrix(
+            mat, row_labels=r_labels, col_labels=c_labels,
+            row_annotation=r_ann5, figsize=(250, 250),
+        )
+        sx0, sx1 = fig_small.layout.xaxis.domain
+        sy0, sy1 = fig_small.layout.yaxis.domain
+        assert 0.0 <= sx0 < sx1 <= 1.0
+        assert 0.0 <= sy0 < sy1 <= 1.0
+        hm_small = [t for t in fig_small.data if getattr(t, "type", None) == "heatmap"][0]
+        assert hm_small.colorbar.y >= -1.95
+        plot_h_small = fig_small.layout.height - fig_small.layout.margin.t - fig_small.layout.margin.b
+        assert plot_h_small >= 250 * 0.30
+
+    def test_c7_m2_read_bed_path_and_indexed_bed_null_score_bed12plus1(self, tmp_path):
+        import pysam
+
+        bed_path = tmp_path / "test.bed"
+        bed_path.write_text(
+            "chr1\t10\t20\ttr1\t.\t+\t10\t20\t255,0,0\t1\t10\t0\textra_val\n"
+            "chr1\t30\t50\ttr2\t42.5\t-\t30\t50\t0,255,0\t1\t20\t0\tother_val\n"
+        )
+        # M2: Path object works in read_bed and read_bedgraph
+        df_bed = vp.anno.pp.read_bed(bed_path).collect()
+        assert df_bed.height == 2
+        assert df_bed["score"][0] is None and df_bed["score"][1] == pytest.approx(42.5)
+
+        bg_path = tmp_path / "test.bedgraph"
+        bg_path.write_text("chr1\t0\t100\t3.5\n")
+        assert vp.anno.pp.read_bedgraph(bg_path).collect().height == 1
+
+        # C7: read_indexed_bed handles Path, '.' null score, AND 13-column BED12+1
+        gz_path = tmp_path / "test.bed.gz"
+        pysam.tabix_compress(str(bed_path), str(gz_path), force=True)
+        pysam.tabix_index(str(gz_path), preset="bed", force=True)
+        df_idx = vp.anno.pp.read_indexed_bed(gz_path, "chr1", 0, 100).collect()
+        assert df_idx.height == 2
+        assert df_idx.width == 13
+        assert df_idx["score"][0] is None and df_idx["score"][1] == pytest.approx(42.5)
+        assert df_idx["column_13"].to_list() == ["extra_val", "other_val"]
+
+    def test_c9_m1_m3_m4_m6_m7_m8_m11_m12_all_minor_fixes(self, caplog):
+        import logging
+        import polars as pl
+        from vampire.anno.pl._setting import _GLASBEY_COLORMAP
+        from vampire._report_utils._stats_cigar import get_copy_number
+
+        # M1: no duplicate hex codes in _GLASBEY_COLORMAP
+        assert len(_GLASBEY_COLORMAP) == len(set(_GLASBEY_COLORMAP))
+
+        # M3: motif_msa preserves 'N' and emits warning
+        ad_n = ad.AnnData(
+            X=np.array([[2.0, 2.0], [1.0, 3.0]]),
+            obs=pd.DataFrame({"copy_number": [4.0, 4.0]}, index=["s0", "s1"]),
+            var=pd.DataFrame(
+                {"motif": ["ACGTACGT", "ACGNACGT"], "motif_length": [8, 8], "copy_number": [3.0, 5.0]},
+                index=["0", "1"],
+            ),
+        )
+        with caplog.at_level(logging.WARNING):
+            vp.anno.tl.motif_msa(ad_n)
+        assert any("non-ACGT" in rec.message or "'N'" in rec.message for rec in caplog.records)
+        assert ad_n.uns["motif_msa"]["alignment"]["1"].replace("-", "") == "ACGNACGT"
+        fig_logo_n = vp.anno.pl.logo(ad_n, title="Motif With N")
+        assert fig_logo_n.layout.margin.t >= 60
+
+        # M4: motif_abundance_pca rejects <2 samples with clear ValueError
+        ad_1 = _make_mini_adata({"only": ["0", "1"]})
+        with pytest.raises(ValueError, match="at least 2 samples"):
+            vp.anno.tl.motif_abundance_pca(ad_1)
+
+        # C9: PCA numeric color + categorical shape hides bogus 'Samples' legend
+        ad_pca = _make_mini_adata({"s1": ["0", "0"], "s2": ["1", "1"], "s3": ["0", "1", "2"]})
+        ad_pca.obs["grp"] = ["A", "B", "A"]
+        vp.anno.tl.motif_abundance_pca(ad_pca)
+        fig_pca = vp.anno.pl.motif_abundance_pca(ad_pca, color_by="copy_number", shape_by="grp")
+        shown_names = [t.name for t in fig_pca.data if t.showlegend is not False]
+        assert "Samples" not in shown_names
+
+        # M6 & M7: tracksplot clips instead of dropping & expands degenerate y-ranges
+        bg_const = pl.DataFrame({"chrom": ["chr1"], "start": [0], "end": [100], "value": [5.0]})
+        bg_clip = pl.DataFrame({"chrom": ["chr1", "chr1"], "start": [0, 50], "end": [50, 100], "value": [50.0, 999.0]})
+        hm_single = pl.DataFrame({
+            "chrom1": ["chr1"], "start1": [0], "end1": [50],
+            "chrom2": ["chr1"], "start2": [0], "end2": [50], "value": [999.0],
+        })
+        fig_tp = vp.anno.pl.tracksplot(
+            [
+                {"name": "c", "type": "bedgraph", "plot_type": "line", "data": bg_const},
+                {"name": "d", "type": "bedgraph", "plot_type": "density", "data": bg_clip, "min_value": 0, "max_value": 100},
+                {"name": "h", "type": "heatmap", "data": hm_single, "min_value": 0, "max_value": 100},
+            ],
+            "chr1:0-100",
+        )
+        assert fig_tp.layout.yaxis.range[0] < 5.0 < fig_tp.layout.yaxis.range[1]
+        assert fig_tp.layout.yaxis3.range[1] > 0.0
+        # Density trace kept BOTH bins (clipped 999 -> 100 rather than dropping)
+        density_trace = [t for t in fig_tp.data if getattr(t, "type", None) == "heatmap"][0]
+        assert len(density_trace.x) == 2 and density_trace.z[0][1] == pytest.approx(100.0)
+
+        # M8: custom non-DNA logo uses 'Position' x-axis and expands top margin for title
+        fig_custom = vp.anno.pl.logo_from_matrix(
+            np.eye(4),
+            letters=["V", "A", "M", "P"],
+            colormap={"V": "#f64021", "A": "#f98016", "M": "#ffff00", "P": "#00cc66"},
+            feature="count",
+            title="Custom Title",
+        )
+        assert fig_custom.layout.xaxis.title.text == "Position"
+        assert fig_custom.layout.margin.t >= 60
+
+        # M11: waterfall legend categories are naturally sorted (H1, H2, ..., H10)
+        ad_wf = _make_mini_adata({"s1": ["0"], "s2": ["0"], "s3": ["0"]})
+        ad_wf.obs["hap"] = ["H10", "H2", "H1"]
+        fig_wf = vp.anno.pl.waterfall(ad_wf, row_annotation="hap")
+        wf_legend_names = [t.name for t in fig_wf.data if t.showlegend]
+        assert wf_legend_names == ["H1", "H2", "H10"]
+
+        # M12: get_copy_number(digits=None) preserves exact unrounded float
+        assert get_copy_number("2=", 6, digits=None) == pytest.approx(2.0 / 6.0)
+        assert get_copy_number("2=", 6, digits=1) == pytest.approx(0.3)

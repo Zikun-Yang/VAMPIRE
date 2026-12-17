@@ -75,12 +75,17 @@ def ops_to_cigar(ops: List[str], m: int) -> str:
 
     return "".join(cigar)
 
-def get_copy_number(cigar: str, m: int | None) -> float | None:
+def get_copy_number(
+    cigar: str,
+    m: int | None,
+    digits: int | None = 1,
+) -> float | None:
     """
     Get the copy number of the region
     Inputs:
         cigar : str, CIGAR string with '/' separators
         m : int | None, length of the motif
+        digits : int | None, decimal places to round to (None returns exact float)
     Outputs:
         copy number : float, complete copies + fractional last copy
     """
@@ -104,8 +109,8 @@ def get_copy_number(cigar: str, m: int | None) -> float | None:
             raise ValueError(f"op {op} is invalid!")
     
     if m == 0:
-        return round(float(complete_num), 1)
+        val = float(complete_num)
+        return round(val, digits) if digits is not None else val
     
-    cn: float = round(last_copy_length / m + complete_num, 1)
-
-    return cn
+    val = last_copy_length / m + complete_num
+    return round(val, digits) if digits is not None else val

@@ -61,6 +61,15 @@ def motif_abundance_pca(
         X = X.toarray()
     X = np.asarray(X, dtype=float)
 
+    if X.shape[0] < 2:
+        raise ValueError(
+            f"motif_abundance_pca requires at least 2 samples, got {X.shape[0]}."
+        )
+    if X.shape[1] < 1:
+        raise ValueError(
+            "motif_abundance_pca requires at least 1 motif feature, got 0."
+        )
+
     # Row-normalise to percentages
     row_sums = X.sum(axis=1, keepdims=True)
     X_pct = np.divide(X, row_sums, out=np.zeros_like(X), where=row_sums != 0)

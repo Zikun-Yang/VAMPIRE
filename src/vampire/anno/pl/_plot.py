@@ -340,8 +340,14 @@ def _plot_bedgraph_track_line(
     """
     import plotly.graph_objects as go
 
+    if data.height == 0:
+        return
+
     ymax = track.get("max_value", data["value"].max())
     ymin = track.get("min_value", data["value"].min())
+    if ymin == ymax:
+        pad = abs(ymin) * 0.1 if ymin != 0 else 1.0
+        ymin, ymax = ymin - pad, ymax + pad
 
     # build line plot from bedgraph data
     x_coords = []
@@ -419,8 +425,14 @@ def _plot_bedgraph_track_bar(
     """
     import plotly.graph_objects as go
 
+    if data.height == 0:
+        return
+
     ymax = track.get("max_value", data["value"].max())
     ymin = track.get("min_value", data["value"].min())
+    if ymin == ymax:
+        pad = abs(ymin) * 0.1 if ymin != 0 else 1.0
+        ymin, ymax = ymin - pad, ymax + pad
 
     # sort by start position
     data_sorted = data.sort("start")
@@ -472,29 +484,26 @@ def _plot_bedgraph_track_density(
     if data.height == 0:
         return
 
-    # determine value range
+    # determine value range (clip out-of-range values to [ymin, ymax] instead of
+    # dropping bins, so extreme bins saturate cleanly without leaving white holes)
     ymax = track.get("max_value", data["value"].max())
     ymin = track.get("min_value", data["value"].min())
 
-    data = data.filter((data["value"] >= ymin) & (data["value"] <= ymax))
     data_sorted = data.sort("start")
-
-    if data_sorted.height == 0:
-        return
 
     # x use the interval start
     x_vals = data_sorted["start"].to_list()
 
-    # 1D heatmap
-    z_vals = [data_sorted["value"].to_list()]
+    # 1D heatmap (clipped to [ymin, ymax] for rendering; raw values kept in customdata)
+    clipped_vals = np.clip(data_sorted["value"].to_numpy(), ymin, ymax)
+    z_vals = [clipped_vals.tolist()]
 
     all_columns = data_sorted.columns
 
     DEFAULT_COLORMAP: list[str] = ["#5E4FA2", "#3288BD", "#66C2A5", "#ABDDA4", "#E6F598", "#FFFFBF", "#FEE08B", "#FDAE61", "#F46D43", "#D53E4F", "#9E0142"]
     colorscale = track.get("colorscale", DEFAULT_COLORMAP)
     if all(isinstance(x, str) for x in colorscale):
-        values = data_sorted["value"].to_numpy()
-        colorscale = _get_colorscale(values, colorscale)
+        colorscale = _get_colorscale(clipped_vals, colorscale)
     elif all(_is_float_str_tuple(x) for x in colorscale):
         # nothing to do
         pass
@@ -767,12 +776,10 @@ def _plot_heatmap_track(
     if data.height == 0:
         return
 
-    # compute zmin/zmax
+    # compute zmin/zmax (clip values to [zmin, zmax] instead of dropping bins)
     zmax = track.get("max_value", data["value"].max())
     zmin = track.get("min_value", data["value"].min())
-    data = data.filter((data["value"] >= zmin) & (data["value"] <= zmax))
-    if data.height == 0:
-        return
+    data = data.with_columns(pl.col("value").clip(zmin, zmax).alias("value"))
 
     # prepare colorscale
     DEFAULT_COLORMAP: list[str] = ["#5E4FA2", "#3288BD", "#66C2A5", "#ABDDA4", "#E6F598", "#FFFFBF", "#FEE08B", "#FDAE61", "#F46D43", "#D53E4F", "#9E0142"]
@@ -899,8 +906,11 @@ def _plot_heatmap_track(
         col = 1
     )
 
+    y_span = (x_max - x_min) / 2
+    if y_span <= 0:
+        y_span = max(float(resolution) / 2.0, 1.0)
     fig.update_yaxes(
-        range = [0, (x_max - x_min) / 2] if not track.get("flip_y", False) else [(x_max - x_min) / 2, 0],
+        range = [0, y_span] if not track.get("flip_y", False) else [y_span, 0],
         scaleanchor = f"x{row}", # bind to the x-axis of the current row
         constrain="domain",
         showticklabels = False,  # hide tick labels (numbers)
@@ -1584,12 +1594,20 @@ def waterfall(
             dim_anno_x1 = rightmost_anno_x1 - dim_idx * (dim_width_paper + gap_paper)
             dim_anno_x0 = dim_anno_x1 - dim_width_paper
 
-            # Build ordered category list for this dimension
-            dim_cats_ordered: list[str] = []
-            for annos in track_annos:
-                for a in annos:
-                    if a not in dim_cats_ordered:
-                        dim_cats_ordered.append(a)
+            # Build naturally sorted category list for this dimension
+            # (e.g. H1, H2, ..., H10; AFR, AMR, EAS, EUR, SAS)
+            import re
+
+            def _natural_sort_key(val: str) -> list[int | str]:
+                return [
+                    int(tok) if tok.isdigit() else tok.lower()
+                    for tok in re.split(r"(\d+)", str(val))
+                ]
+
+            dim_cats_ordered: list[str] = sorted(
+                {a for annos in track_annos for a in annos},
+                key=_natural_sort_key,
+            )
 
             # Draw shapes for each track
             for t_idx, annos in enumerate(track_annos):
