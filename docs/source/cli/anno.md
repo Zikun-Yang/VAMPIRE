@@ -231,3 +231,4 @@ If `--use-raw` is set, the following additional files are generated:
 - `<prefix>_raw.motif.tsv`
 - `<prefix>_raw.distance.tsv`
 - `<prefix>_raw.h5ad` (unless `--skip-h5ad` is set)
+- `<prefix>_raw.web_summary.html` (unless `--skip-report` is set)

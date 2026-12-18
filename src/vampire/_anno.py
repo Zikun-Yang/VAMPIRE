@@ -703,6 +703,7 @@ def run_anno(cfg: dict[str, Any]) -> None:
         elif is_empty and not cfg.get("skip_h5ad", False):
             logger.warning("No motif is annotated, skip generating h5ad file")
 
+        raw_adata = None
         if cfg.get("use_raw", False):
             if is_empty:
                 logger.warning("No motif is annotated, skip generating _raw outputs")
@@ -725,13 +726,14 @@ def run_anno(cfg: dict[str, Any]) -> None:
                     f"Wrote {cfg['prefix']}_raw.annotation.tsv, {cfg['prefix']}_raw.concise.tsv, "
                     f"{cfg['prefix']}_raw.motif.tsv, {cfg['prefix']}_raw.distance.tsv"
                 )
-                if not cfg.get("skip_h5ad", False):
+                if not cfg.get("skip_h5ad", False) or not cfg.get("skip_report", False):
                     import vampire as vp
 
                     raw_adata = vp.anno.pp.read_anno(f"{cfg['prefix']}_raw.annotation.tsv")
                     raw_adata = vp.anno.pp.markdup(raw_adata)
-                    raw_adata.write(f"{cfg['prefix']}_raw.h5ad")
-                    logger.info(f"Wrote {cfg['prefix']}_raw.h5ad")
+                    if not cfg.get("skip_h5ad", False):
+                        raw_adata.write(f"{cfg['prefix']}_raw.h5ad")
+                        logger.info(f"Wrote {cfg['prefix']}_raw.h5ad")
 
         if not cfg.get("skip_report", False) and not is_empty:
             from vampire._report_utils import make_report, make_stats
@@ -751,6 +753,20 @@ def run_anno(cfg: dict[str, Any]) -> None:
             web_summary_dst = f"{cfg['prefix']}.web_summary.html"
             shutil.copy2(f"{job_dir}/web_summary.html", web_summary_dst)
             logger.info(f"Generated web summary: {web_summary_dst}")
+
+            if cfg.get("use_raw", False) and raw_adata is not None:
+                raw_report_cfg = dict(report_cfg)
+                raw_report_cfg["prefix"] = f"{cfg['prefix']}_raw"
+                raw_report_cfg["_adata"] = raw_adata
+                raw_data: dict[str, Any] = make_stats(raw_report_cfg)
+                make_report(
+                    job_dir,
+                    str(files("vampire.resources").joinpath("anno_web_summary_template.html")),
+                    raw_data,
+                )
+                raw_web_dst = f"{cfg['prefix']}_raw.web_summary.html"
+                shutil.copy2(f"{job_dir}/web_summary.html", raw_web_dst)
+                logger.info(f"Generated raw web summary: {raw_web_dst}")
 
         logger.info("Bye.")
     finally:

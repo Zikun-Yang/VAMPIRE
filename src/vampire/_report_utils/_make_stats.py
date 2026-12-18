@@ -150,6 +150,7 @@ def make_stats(params: dict) -> dict:
                     vp.anno.pl.waterfall(
                         adata,
                         sample_order = sample_order,
+                        colormap = "glasbey" if adata.n_vars > 11 else "rainbow",
                         font = dict(size=8),
                         deduplicate = True,
                     )
@@ -172,7 +173,7 @@ def fig_to_html(fig: go.Figure) -> str:
     """
     fig.update_layout(
         font=dict(
-            family="Arial",
+            family="Inter, Arial, Helvetica, sans-serif",
             size=14,
             color="black"
         )
