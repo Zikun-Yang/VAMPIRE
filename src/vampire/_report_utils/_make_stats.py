@@ -150,7 +150,7 @@ def make_stats(params: dict) -> dict:
                     vp.anno.pl.waterfall(
                         adata,
                         sample_order = sample_order,
-                        colormap = "glasbey" if adata.n_vars > 11 else "rainbow",
+                        colormap = "rainbow",
                         font = dict(size=8),
                         deduplicate = True,
                     )

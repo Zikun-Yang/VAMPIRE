@@ -8,8 +8,10 @@ logger = logging.getLogger(__name__)
 
 # Module-level colormap constants
 _RAINBOW_COLORMAP: list[str] = [
-    "#f94144", "#f8961e", "#f9c74f", "#90be6d", "#43aa8b", "#4d908e", "#577590", "#277da1", "#5983f2", "#898bf1",
-    "#8945dc"
+    "#f94144", "#f3722c", "#f8961e", "#f9c74f",
+    "#c5d86d", "#90be6d", "#43aa8b", "#00b4d8",
+    "#277da1", "#5983f2", "#485696", "#898bf1",
+    "#8945dc", "#b5179e", "#e05780", "#bc6c25",
 ]
 _GLASBEY_COLORMAP: list[str] = [
     "#5983f2", "#87db96", "#eef248", "#f25b76", "#f29dd3", "#38abbd", "#f2b668", "#a570f2", "#288126",
