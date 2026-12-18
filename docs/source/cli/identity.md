@@ -10,6 +10,16 @@ This subcommand slices each annotated sequence in `<prefix>.annotation.tsv` into
 vampire identity [options] <anno_prefix> <output_prefix>
 ```
 
+### Best Practice
+
+```bash
+# Centromeres / large satellites: 100-motif windows, strand-invariant (--mode invert) for inverted HOR blocks
+vampire identity -t 8 -w 100 --mode invert results/cen_anno results/cen_identity
+
+# Shorter VNTRs (tens of kb): lower -w (e.g., 10–30) and optionally include indels (--min-indel 1)
+vampire identity -t 8 -w 20 --min-indel 1 results/vntr_anno results/vntr_identity
+```
+
 ## Examples
 
 ```bash
@@ -38,7 +48,7 @@ vampire identity --mode invert results/locus_anno results/locus_identity_inv
 |--------|---------|-------------|
 | `-t, --thread, --threads` | `8` | Number of worker processes |
 | `-j, --job` | `None` | Temporary job directory (default: auto-cleaned workspace in `$TMPDIR`) |
-| `--debug` | `False` | Output debug logs and keep local `.vampire/<run_id>` workspace |
+| `--debug` | `False` | Enable verbose DEBUG logs and retain the `$TMPDIR/vampire_<run_id>` workspace on exit |
 
 ### Identity Options
 

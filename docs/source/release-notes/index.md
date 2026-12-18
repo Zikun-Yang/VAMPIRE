@@ -20,64 +20,20 @@ tocdepth: 0
 ### **[Latest] — v0.5.0**
 
 #### New Features
-- **Unified Rust/Rayon + CUDA core (`vampire._core`)**: Rebuilt `vampire scan`, `vampire anno`, and `vampire generator` on a native Rust extension with optional CUDA GPU acceleration (`--gpu`, `--gpu-strict`), eliminating intermediate temporary TSV files and dramatically accelerating genome-scale and population-scale runs.
-- **Streaming gzipped FASTA input**: Added direct `.fa.gz` streaming support for both `vampire scan` and `vampire anno`.
-- **BED12+1 genome browser export**: Added `<prefix>.bed` and matching AutoSql `<prefix>.as` export under `scan --format bed` with batch-independent, sequence- and orientation-sensitive OKLCH→RGB coloring for UCSC/IGV and `bedToBigBed`, plus `--skip-cigar`.
-- **TR simulator v2 (`vampire generator`)**: Rebuilt the synthetic TR generator in Rust with 5 structural layout modes (`block`, `ordered`, `interleaved`, `hor`, `pattern`), independent sub/ins/del rates with geometric multi-base indels, Ts/Tv substitution bias, flanking DNA, and multi-sample population simulation.
-- **Global version flag**: Added `vampire -V` / `--version` and `vampire.__version__`.
+- **Rust + CUDA core engine (`vampire._core`)**: Rebuilt `scan`, `anno`, and `generator` in Rust/Rayon with optional NVIDIA CUDA GPU acceleration (`--gpu`, `--gpu-strict`), removing intermediate disk I/O and dramatically improving runtime on genome- and population-scale inputs.
+- **Native `.fa.gz` streaming**: `vampire scan` and `vampire anno` now read plain and gzip-compressed FASTA files directly.
+- **BED12+1 genome browser export**: `vampire scan --format bed` exports color-coded BED12+1 tracks (`<prefix>.bed`) with matching AutoSql schemas (`<prefix>.as`), plus `--skip-cigar` for fast large-genome screening.
+- **TR simulator v2 (`vampire generator`)**: Rust-accelerated simulator supporting 5 layout modes (`block`, `ordered`, `interleaved`, `hor`, `pattern`), independent sub/ins/del rates, geometric multi-base indels, Ts/Tv bias, flanking DNA, and multi-sample cohorts.
+- **Version CLI & Python 3.13 support**: Added `vampire -V` / `--version`, `vampire.__version__`, and Python 3.10–3.13 support.
 
-#### Improvements
-- **Updated post-processing CLIs**: Modernized `vampire evaluate`, `vampire refine`, and `vampire identity` for the v0.4+ annotation schema (`--annotation-min-similarity`, `--skip-h5ad`, `--mode {raw,invert}`, default `identity -t 8`, spawn-safe multiprocessing, auto-creation of nested output directories).
-- **Upgraded `scan` alignment & post-processing**: Dynamic band unlocking, score-driven diffusion X-drop extension, same-strand overlap splicing and contained patching, and higher-order repeat (HOR) periodicity detection for accurate centromere annotation; removed unused `--rolling-win-size` and aligned `min_smoothness = 50`.
-- **Clean temporary workspace management**: Default job workspaces now live under `$TMPDIR` with automatic cleanup on exit and `SIGTERM`; `--debug` preserves local `.vampire/<run_id>` logs, and `-j/--job` refuses to overwrite existing non-empty directories.
-- **Pruned unused runtime dependencies**: Removed `numba`, `networkx`, `pyahocorasick`, `pybktree`, `ete3`, and `mafft` for faster, lighter installs.
-- **Publication-grade plotting defaults**: Set pure black (`font_color="black"`) text and axis ticks in `set_default_plotstyle()`, centered heatmap colorbars under the heatmap core, added lossless downscaling for compact explicit `figsize`, enabled `zmid=0` for z-score heatmaps, smoothed `copy_number_stacked_violin` default/CSS color gradients, and naturally sorted `waterfall` annotation legends.
+#### Breaking Changes
+- **`anno.tl.haplotype_neighbor()` distance-space fusion**: Metrics are now combined in distance space before constructing the kNN graph, with `fusion_method="euclid"` as the new default (replacing the previous element-wise similarity-graph fusion). Pass a custom callable metric to recover the pre-0.5 graph-level fusion if needed.
 
-#### Breaking changes
-- `anno.tl.haplotype_neighbor()` now combines the metrics in **distance space**
-  before building the kNN graph, instead of converting each metric into a
-  similarity graph and fusing those graphs element-wise.  The three metrics are
-  designed to have complementary blind spots, and the old behaviour let a
-  metric that is blind to a pair contribute `exp(0) = 1`, i.e. *maximum*
-  similarity, to the fused graph.  In practice the default fusion therefore
-  collapsed onto the copy-number axis: on the WDR7 HPRC locus the result had an
-  adjusted Rand index of 0.75 against a copy-number-only clustering and only
-  0.20 / 0.29 against composition-only / structural-only, and every edge the
-  fused graph rated at weight >= 0.99 came from a pair whose copy-number
-  distance was exactly zero.
-
-  `fusion_method` accepts `"euclid"`, `"max"`, `"mean"` and `"min"`, read
-  literally in distance space, and now defaults to `"euclid"`
-  (`sqrt(sum_m D_m ** 2)`, the Euclidean norm of the vector of rescaled
-  per-metric differences).  It equals `"max"` when a single metric dominates a
-  difference and approaches `"mean"` when several metrics are of comparable
-  size.  On the 576-dataset simulation grid it recovers the classes best
-  overall and is the most stable across the number of classes:
-
-  | `fusion_method` | mean ARI | K=4 | K=7 | K=10 | spread over K |
-  |---|---:|---:|---:|---:|---:|
-  | `"euclid"` (default) | **0.783** | 0.721 | 0.832 | 0.797 | 0.112 |
-  | `"mean"` | 0.751 | 0.623 | 0.819 | 0.811 | 0.196 |
-  | `"max"` | 0.689 | **0.806** | 0.697 | 0.565 | 0.241 |
-  | `"min"` | 0.500 | 0.336 | 0.640 | 0.525 | \-- |
-
-  `"max"` is still the best operator when there are few classes separated by a
-  single axis each, but it inherits the false positives of the noisiest metric
-  and degrades as the number of classes grows: at `k = 10` the mean fraction of
-  a node's ten nearest neighbours that share its class is 0.45-0.65 under
-  `"max"` versus 0.68-0.81 under `"euclid"` and `"mean"`.  Pass
-  `fusion_method="max"` explicitly to opt into it.  Note that the meaning of
-  `"max"`/`"min"` is the mirror image of the old graph-level description, where
-  `"max"` meant "at least one metric says they are similar".
-
-  To recover the pre-0.5 behaviour exactly, pass a custom callable metric that
-  performs the graph-level fusion itself.
-
-#### Bug fixes
-- **Homopolymer MSA sequence integrity**: Restricted homopolymer variant sliding in `anno.tl.sample_msa()` and `anno.tl.motif_msa()` to pure gap (`"-"`) runs so non-gap substitutions and motif orders are never altered; preserved ambiguous `'N'` bases with a warning instead of silently dropping them.
-- **Strand-aware structural distance**: Updated `anno.tl.haplotype_neighbor()` (`structural` metric) to incorporate `aligned_orientation_array` and `varp["rc_motif_distance"]`, and ensured `n_unique == 1` still populates zero `obsp` distance matrices.
-- **Order-invariant kNN graph**: `anno.tl.haplotype_neighbor()` no longer produces graphs that depend on the order of the samples. `_distance_to_knn_graph()` now masks the diagonal explicitly and keeps every neighbour tied with the *k*-th nearest distance, while treating non-finite distances as infinitely far away.
-- **IO & plotting edge cases**: Hardened `read_anno()` schema overrides and exact unrounded per-block copy numbers (`X.sum(axis=1)` matches `obs["copy_number"]`); fixed `read_indexed_bed()` for `.` null scores, BED12+N files, and `pathlib.Path` inputs; fixed `pl.motif_msa()` same-position multi-variant row bleed and circular `phase > 0` end insertions; fixed `pl.motif_abundance_pca()` spurious `"Samples"` legend; fixed `pl.tracksplot()` value clipping and degenerate y-ranges; removed duplicate `#f2b668` in `_GLASBEY_COLORMAP`.
+#### Improvements & Bug Fixes
+- **Overhauled auxiliary CLIs**: Updated and mathematically hardened `evaluate`, `refine`, and `identity` for the current annotation schema (arbitrary-length Rust cyclic edit distances, gap preservation, anti-leakage flank guards, true genomic strand handling, and `--max-indel -1` unlimited support).
+- **Lighter dependencies & cleaner workspaces**: Removed unused dependencies (`numba`, `networkx`, `pyahocorasick`, `pybktree`, `ete3`, `mafft`); default job directories now live in `$TMPDIR` with automatic cleanup on exit (`--debug` preserves the `$TMPDIR` workspace for inspection without creating `.vampire/` in the working directory).
+- **Publication-ready plotting & reports**: Pure black default text/ticks, extended 16-color rainbow palette, clean `Inter` web summary reports (`--use-raw` also emits `<prefix>_raw.web_summary.html`), and improved heatmap/violin/waterfall layout handling.
+- **Algorithm & I/O fixes**: Preserved sequence integrity during homopolymer MSA sliding and `'N'` bases, made structural haplotype distance strand-aware and order-invariant, and hardened BED/AnnData I/O edge cases.
 
 ### v0.4.3 (2026-07-14)
 

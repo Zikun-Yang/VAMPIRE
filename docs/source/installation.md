@@ -13,7 +13,7 @@ $ mamba activate vampire
 $ pip install vampire-tr
 ```
 
-Or install directly into an existing Python 3.10–3.12 environment:
+Or install directly into an existing Python 3.10–3.13 environment:
 
 ```console
 $ pip install vampire-tr
@@ -59,7 +59,7 @@ $ docker run --rm -v "$PWD":/data -w /data zikunyang/vampire-tr:latest \
 
 ## Requirements
 
-VAMPIRE requires Python 3.10–3.12. Core dependencies (including `polars`, `numpy`, `plotly`, `anndata`, `biopython`, `pysam`, `parasail`, etc.) are installed automatically when installing via `pip`. Prebuilt wheels include the compiled Rust extension (`vampire._core`); building from source additionally requires a Rust toolchain (`cargo` and `maturin`).
+VAMPIRE requires Python 3.10–3.13. Core dependencies (including `polars`, `numpy`, `plotly`, `anndata`, `biopython`, `pysam`, `parasail`, etc.) are installed automatically when installing via `pip`. Prebuilt wheels include the compiled Rust extension (`vampire._core`); building from source additionally requires a Rust toolchain (`cargo` and `maturin`).
 
 Optional `--gpu` acceleration for `vampire scan` and `vampire anno` requires an NVIDIA GPU with a working CUDA driver (no separate `nvcc` installation is required; bundled PTX and NVRTC kernels are loaded automatically, and VAMPIRE falls back cleanly to CPU if no GPU is available).
 

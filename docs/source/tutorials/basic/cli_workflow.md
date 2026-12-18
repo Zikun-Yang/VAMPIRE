@@ -9,10 +9,10 @@ This hands-on guide helps you pick the right VAMPIRE command and tune only the p
 | Your Goal | Command | Typical Input | Key Outputs |
 |---|---|---|---|
 | **Discover all TR loci** across a genome assembly or long contigs | `vampire scan` | Assembly FASTA (`.fa` / `.fa.gz`) | `<prefix>.tsv`, `<prefix>.bed` + `.as`, HTML report |
-| **Decompose one TR locus** into motifs across a population of samples | `vampire anno` | Multi-sample locus FASTA (`.fa` / `.fa.gz`) | `<prefix>.h5ad`, `annotation/concise/motif/distance.tsv`, HTML report |
-| **Check & curate** `anno` motif calls (merge over-split motifs, drop noise) | `vampire evaluate` → `vampire refine` | `<anno_prefix>` (+ `actions.tsv`) | Distance heatmaps (PDF), refined `.tsv` & `.h5ad` |
+| **Decompose one TR locus** into motifs across a population of samples | `vampire anno` | Multi-sample TR locus FASTA without flanking sequences (`.fa` / `.fa.gz`) | `<prefix>.h5ad`, `annotation/concise/motif/distance.tsv`, HTML report |
 | **Compute self-identity heatmap** (StainedGlass-style) along a satellite array | `vampire identity` | `<anno_prefix>` | `<output>_<seq>.bed` (for `vp.anno.pl.tracksplot`) |
 | **Simulate ground-truth TR datasets** for method testing or benchmarking | `vampire generator` | CLI parameters (no input file) | Simulated FASTA + truth tables |
+| *(Optional)* **Check & curate** `anno` motif calls (rarely needed) | `vampire evaluate` → `vampire refine` | `<anno_prefix>` (+ `actions.tsv`) | Distance heatmaps (PDF), refined `.tsv` & `.h5ad` |
 
 ---
 
@@ -48,7 +48,7 @@ vampire scan -t 8 genome.fa.gz results/genome_tr
 
 ## 3. Task 2 — Population Motif Decomposition at One Locus (`vampire anno`)
 
-Extract your target TR locus across samples into a multi-FASTA file (one sequence per haplotype/sample) and run:
+Extract your target TR locus **without flanking non-repetitive sequences** across samples into a multi-FASTA file (one sequence per haplotype/sample) and run:
 
 ```bash
 vampire anno -t 8 locus_samples.fa.gz results/locus_anno
@@ -100,9 +100,13 @@ adata = vp.anno.pp.read_anno("results/locus_anno.annotation.tsv")
 
 ---
 
-## 4. Task 3 — Checking & Curating Motif Calls (`evaluate` → `refine`)
+## 4. Optional — Checking & Curating Motif Calls (`evaluate` → `refine`)
 
-When decomposing a complex locus *de novo*, you may occasionally see two nearly identical motifs that should be merged, or a rare noisy motif that should be dropped.
+```{note}
+**Rarely needed in routine workflows.** `vampire anno` already polishes motifs automatically and produces ready-to-use `.h5ad` outputs. Only use `evaluate` / `refine` when you want to inspect pairwise motif distances or manually merge/delete specific motifs.
+```
+
+When decomposing an unusually complex locus *de novo*, you may occasionally see two nearly identical motifs that should be merged, or a rare noisy motif that should be dropped.
 
 **Step 1 — Inspect motif quality with `evaluate`:**
 

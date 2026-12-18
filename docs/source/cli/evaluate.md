@@ -10,6 +10,13 @@ This subcommand computes rotation-aware edit distances between every observed re
 vampire evaluate [options] <anno_prefix> <output_prefix>
 ```
 
+### Best Practice
+
+```bash
+# Optional: inspect pairwise cyclic motif distances with numeric values overlaid (rarely needed in routine runs)
+vampire evaluate -t 8 -s results/locus_anno results/locus_eval
+```
+
 ## Examples
 
 ```bash
@@ -35,7 +42,7 @@ vampire evaluate -t 8 -p 90 -s results/locus_anno results/locus_eval
 |--------|---------|-------------|
 | `-t, --thread, --threads` | `6` | Number of worker processes |
 | `-j, --job` | `None` | Temporary job directory (default: auto-cleaned workspace in `$TMPDIR`) |
-| `--debug` | `False` | Output debug logs and keep local `.vampire/<run_id>` workspace |
+| `--debug` | `False` | Enable verbose DEBUG logs and retain the `$TMPDIR/vampire_<run_id>` workspace on exit |
 
 ### Evaluation & Plotting Options
 

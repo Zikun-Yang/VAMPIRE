@@ -110,16 +110,19 @@ class TestDefaultJobDir:
         assert int(match.group(2)) == os.getpid()
 
         debug_dir = _default_job_dir(debug=True)
+        assert Path(debug_dir).parent == Path(tempfile.gettempdir())
         debug_match = re.fullmatch(
-            r"\.vampire/(\d{8}_\d{6})_(\d+)_([0-9a-f]{6})", debug_dir
+            r"vampire_(\d{8}_\d{6})_(\d+)_([0-9a-f]{6})", Path(debug_dir).name
         )
         assert debug_match, debug_dir
         assert int(debug_match.group(2)) == os.getpid()
 
     def test_concurrent_runs_do_not_share_a_job_dir(self, tmp_path):
-        """Four simultaneous runs must each keep their own job directory."""
+        """Four simultaneous runs must each keep their own job directory in TMPDIR."""
         motif = "GGC"
         length = 300
+        sys_tmp = tmp_path / "sys_tmp"
+        sys_tmp.mkdir()
 
         def _generate(i):
             return _run_cli(
@@ -136,6 +139,7 @@ class TestDefaultJobDir:
                     "--debug",
                 ],
                 tmp_path,
+                extra_env={"TMPDIR": str(sys_tmp)},
             )
 
         with ThreadPoolExecutor(max_workers=4) as executor:
@@ -149,33 +153,39 @@ class TestDefaultJobDir:
             assert len(sequence) == length
             assert set(sequence) <= set("ACGT")
 
-        job_dirs = [p for p in (tmp_path / ".vampire").iterdir() if p.is_dir()]
+        assert not (tmp_path / ".vampire").exists()
+        job_dirs = [p for p in sys_tmp.iterdir() if p.is_dir()]
         assert len(job_dirs) == 4, [p.name for p in job_dirs]
         for job_dir in job_dirs:
             assert (job_dir / "log.log").exists()
 
     def test_debug_keeps_job_dir_and_plain_run_cleans_up(self, tmp_path):
+        sys_tmp = tmp_path / "sys_tmp"
+        sys_tmp.mkdir()
         debug_prefix = str(tmp_path / "debug_sim")
         proc = _run_cli(
             ["generator", "-m", "GGC", "-l", "120", "-r", "0", "-p", debug_prefix, "--debug"],
             tmp_path,
+            extra_env={"TMPDIR": str(sys_tmp)},
         )
         assert proc.returncode == 0, proc.stderr
-        kept = [p for p in (tmp_path / ".vampire").iterdir() if p.is_dir()]
+        assert not (tmp_path / ".vampire").exists()
+        kept = [p for p in sys_tmp.iterdir() if p.is_dir()]
         assert len(kept) == 1
 
-        sys_tmp = tmp_path / "sys_tmp"
-        sys_tmp.mkdir()
+        plain_tmp = tmp_path / "plain_tmp"
+        plain_tmp.mkdir()
         plain_prefix = str(tmp_path / "plain_sim")
         proc = _run_cli(
             ["generator", "-m", "GGC", "-l", "120", "-r", "0", "-p", plain_prefix],
             tmp_path,
-            extra_env={"TMPDIR": str(sys_tmp)},
+            extra_env={"TMPDIR": str(plain_tmp)},
         )
         assert proc.returncode == 0, proc.stderr
-        # the plain run cleans up its OS temp dir and leaves only the debug directory in .vampire
-        assert len([p for p in (tmp_path / ".vampire").iterdir() if p.is_dir()]) == 1
-        assert list(sys_tmp.iterdir()) == []
+        # debug kept its temp dir in sys_tmp without touching cwd; plain run cleaned up plain_tmp
+        assert not (tmp_path / ".vampire").exists()
+        assert len([p for p in sys_tmp.iterdir() if p.is_dir()]) == 1
+        assert list(plain_tmp.iterdir()) == []
 
     def test_plain_run_creates_no_hidden_vampire_dir_and_cleans_up_on_error(self, tmp_path):
         cwd = tmp_path / "work"

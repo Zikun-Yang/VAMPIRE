@@ -10,6 +10,13 @@ Powered by VAMPIRE's Rust core (`vampire._core`), `vampire generator` supports s
 vampire generator -m <motif> ... -p <prefix> [options]
 ```
 
+### Best Practice
+
+```bash
+# Reproducible multi-haplotype benchmark with realistic substitutions, indels, and fixed seed (-s)
+vampire generator -m AACGTT AACGGT --mode hor -c 100 -r 0.03 -n 20 -t 4 -s 42 -p results/sim_hor
+```
+
 ## Examples
 
 ```bash
@@ -172,7 +179,7 @@ $$\pi_{\text{sub}} = \frac{p_{\text{sub}}}{1 + p_{\text{del}}(\mu - 1)}, \quad \
 | `-s, --seed` | `42` | Random seed (`>= 0`, deterministic & thread-count independent) |
 | `-t, --thread, --threads` | `1` | Worker threads for multi-sequence generation |
 | `-j, --job` | `None` | Job directory for temporary log files |
-| `--debug` | `False` | Output debug logs and keep job directory |
+| `--debug` | `False` | Enable verbose DEBUG logs and retain the `$TMPDIR/vampire_<run_id>` workspace on exit |
 
 ## Output Files
 

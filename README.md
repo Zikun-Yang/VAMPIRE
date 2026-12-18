@@ -44,7 +44,7 @@ By representing TR arrays as hierarchical motif compositions and quantifying cop
 
 ## Installation
 
-VAMPIRE requires **Python 3.10–3.12**. Prebuilt wheels on PyPI include the compiled Rust extension (`vampire._core`).
+VAMPIRE requires **Python 3.10–3.13**. Prebuilt wheels on PyPI include the compiled Rust extension (`vampire._core`).
 
 ### Pip (Recommended)
 

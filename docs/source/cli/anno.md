@@ -15,6 +15,17 @@ This subcommand runs on VAMPIRE's native Rust/Rayon engine (with optional CUDA G
 vampire anno [options] <input.fa|input.fa.gz> <output_prefix>
 ```
 
+### Best Practice
+
+```bash
+# Standard locus annotation across samples (input should be TR locus sequences without flanking DNA)
+vampire anno -t 16 locus_samples.fa.gz results/locus_anno
+
+# Track fine-grained single-bp motif variants (--use-raw), or include inverted repeat blocks (--reverse)
+vampire anno -t 16 --use-raw locus_samples.fa.gz results/locus_anno
+vampire anno -t 16 --reverse satellite_samples.fa.gz results/sat_anno
+```
+
 ## Examples
 
 ```bash
@@ -165,7 +176,7 @@ adata = vp.anno.pp.read_anno("IVL_anno.annotation.tsv", use_raw = True)
 |--------|---------|-------------|
 | `-t, --thread, --threads` | `4` | Number of threads |
 | `--no-auto` | `False` | Skip automatic estimation of k-mer size and related parameters |
-| `--debug` | `False` | Output debug info and keep local `.vampire/<run_id>` workspace |
+| `--debug` | `False` | Enable verbose DEBUG logs and retain the `$TMPDIR/vampire_<run_id>` workspace on exit |
 | `--seq-win-size` | `5000` | Parallel window size for annotation (bp) |
 | `--seq-ovlp-size` | `1000` | Overlap between consecutive windows (bp) |
 | `-j, --job` | `None` | Custom temporary job directory (default: auto-cleaned workspace in `$TMPDIR`; refuses existing non-empty directories) |

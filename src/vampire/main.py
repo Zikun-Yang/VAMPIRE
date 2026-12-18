@@ -34,19 +34,17 @@ def _add_gpu_options(parser_: argparse.ArgumentParser) -> None:
 
 
 def _default_job_dir(debug: bool = False) -> str:
-    """Return a per-run job directory that cannot collide with a concurrent run.
+    """Return a per-run job directory under the OS temporary directory.
 
-    Normal runs use the OS temporary directory (``$TMPDIR`` / ``/tmp``) so no
-    hidden ``.vampire/`` directory is left in the working tree. Debug runs keep
-    ``.vampire/<run_id>`` locally for easier inspection.
+    Both normal and ``--debug`` runs use ``$TMPDIR/vampire_<run_id>`` so no
+    hidden ``.vampire/`` directory is ever left in the working tree; ``--debug``
+    simply preserves that temporary directory on exit instead of deleting it.
     """
     run_id = "{}_{}_{}".format(
         time.strftime("%Y%m%d_%H%M%S"),
         os.getpid(),
         uuid.uuid4().hex[:6],
     )
-    if debug:
-        return os.path.join(".vampire", run_id)
     return os.path.join(tempfile.gettempdir(), f"vampire_{run_id}")
 
 

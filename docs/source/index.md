@@ -3,6 +3,18 @@
 [![PyPI Downloads](https://img.shields.io/pepy/dt/vampire-tr?logo=pypi)](https://pepy.tech/project/vampire-tr)
 [![Docs](https://readthedocs.org/projects/vampire-tr/badge/?version=latest)](https://vampire-tr.readthedocs.io/en/latest/index.html)
 
+```{image} _static/img/vampire_banner_light.png
+:alt: VAMPIRE — VAriation and Motif Patterns In tandem REpeats
+:class: only-light
+:width: 100%
+```
+
+```{image} _static/img/vampire_banner_dark.png
+:alt: VAMPIRE — VAriation and Motif Patterns In tandem REpeats
+:class: only-dark
+:width: 100%
+```
+
 
 ```{toctree}
 :hidden: true

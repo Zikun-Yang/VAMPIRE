@@ -10,6 +10,16 @@ Scan and annotate tandem repeats (TRs) across a genome or long sequences.
 vampire scan [options] <input.fa> <output_prefix>
 ```
 
+### Best Practice
+
+```bash
+# Recommended for most genome assemblies (BED12+1 track + HTML report; supports .fa and .fa.gz)
+vampire scan -t 16 --format bed genome.fa.gz results/genome_scan
+
+# On an NVIDIA GPU node, add --gpu for ~5–10x faster whole-genome scanning
+vampire scan -t 16 --gpu --format bed genome.fa.gz results/genome_scan
+```
+
 ## Examples
 
 ```bash
@@ -82,10 +92,10 @@ The `Motif` tab presents detailed characterization of the detected repeat motifs
 | Option | Default | Description |
 |--------|---------|-------------|
 | `-t, --thread, --threads` | `8` | Number of CPU threads (`>= 1`) |
-| `--debug` | `False` | Output debug logs and keep temporary files |
+| `--debug` | `False` | Enable verbose DEBUG logs and retain the `$TMPDIR/vampire_<run_id>` workspace on exit instead of auto-cleaning it |
 | `--seq-win-size` | `5000000` | Window size for scanning (bp) |
 | `--seq-ovlp-size` | `100000` | Overlap between consecutive scanning windows (bp) |
-| `-j, --job` | `None` | Temporary job directory (defaults to a unique directory in the OS temp dir and cleans up on exit/error; `--debug` keeps `.vampire/<run_id>` locally) |
+| `-j, --job` | `None` | Temporary job directory (defaults to a unique `$TMPDIR/vampire_<run_id>` directory that auto-cleans on exit/error; pass `--debug` to keep it for inspection) |
 
 ### GPU Options
 

@@ -10,6 +10,13 @@ This subcommand loads a `vampire anno` result set (`<prefix>.annotation.tsv`, `<
 vampire refine [options] <anno_prefix> <actions.tsv>
 ```
 
+### Best Practice
+
+```bash
+# Optional: manually merge/replace/delete motifs after inspecting evaluate heatmaps (rarely needed in routine runs)
+vampire refine -t 8 -o results/locus_refined results/locus_anno actions.tsv
+```
+
 ## Examples
 
 ```bash
@@ -52,7 +59,7 @@ The action file is a **headerless, 2-column tab-separated file** (`<target>\t<AC
 |--------|---------|-------------|
 | `-t, --thread, --threads` | `8` | Number of worker processes |
 | `-j, --job` | `None` | Temporary job directory (default: auto-cleaned workspace in `$TMPDIR`) |
-| `--debug` | `False` | Output debug logs and keep local `.vampire/<run_id>` workspace |
+| `--debug` | `False` | Enable verbose DEBUG logs and retain the `$TMPDIR/vampire_<run_id>` workspace on exit |
 
 ### Refinement & Output Options
 
