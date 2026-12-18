@@ -66,8 +66,8 @@ The action file is a **headerless, 2-column tab-separated file** (`<target>\t<AC
 
 Results are written with the output prefix (`-o`, default `<prefix>.revised`):
 
-- `<out>.annotation.tsv` — Refined per-segment annotation table
+- `<out>.annotation.tsv` — Refined per-segment annotation table (preserves existing unannotated `.` rows and marks rejected copies as `.` `{len}N` gaps so exact FASTA coordinates and sequences remain intact)
 - `<out>.concise.tsv` — Rebuilt per-sample locus summary
 - `<out>.motif.tsv` — Re-indexed motif catalog (`id` numbered contiguously `0..n-1`)
-- `<out>.distance.tsv` — Filtered and re-indexed pairwise motif distance table
+- `<out>.distance.tsv` — Recomputed canonical (`target <= query`) pairwise cyclic motif distance table
 - `<out>.h5ad` — Updated AnnData object (unless `--skip-h5ad` is set)

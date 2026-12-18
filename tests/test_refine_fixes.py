@@ -54,19 +54,23 @@ def _make_motif_table(id2motif):
 
 class TestStrandAwareDelete:
     def test_plus_delete_keeps_minus_copies(self):
+        # Non-palindromic motif 0 = AAAC (rc = GTTT): deleting 0+ marks AAAC unannotated ('.')
+        # while keeping 0- (GTTT) and 1+ (CCCC) untouched.
         annotation = _make_annotation(
             [
-                ["chr1", 100, 1, 2, 0, "+", "AT", 4, "2=/"],
-                ["chr1", 100, 3, 4, 0, "+", "AT", 4, "2=/"],
-                ["chr1", 100, 5, 6, 0, "-", "AT", 4, "2=/"],
-                ["chr1", 100, 7, 8, 1, "+", "GC", 4, "2=/"],
+                ["chr1", 100, 1, 4, 0, "+", "AAAC", 8, "4=/"],
+                ["chr1", 100, 5, 8, 0, "+", "AAAC", 8, "4=/"],
+                ["chr1", 100, 9, 12, 0, "-", "GTTT", 8, "4=/"],
+                ["chr1", 100, 13, 16, 1, "+", "CCCC", 8, "4=/"],
             ]
         )
-        # max distance for a 2bp motif at 0.9 similarity is 1; AT -> GC is 2
-        out = delete(annotation, [["0", "+"]], {0: "AT", 1: "GC"}, 0.9, 1)
-        assert out["sequence"].tolist() == ["AT", "GC"]
-        assert out["orientation"].tolist() == ["-", "+"]
-        assert out["motif"].tolist() == [0, 1]
+        out = delete(annotation, [["0", "+"]], {0: "AAAC", 1: "CCCC"}, 0.9, 1)
+        # All 4 rows preserved (first two marked unannotated '.' gap rows)
+        assert len(out) == 4
+        ann_only = out[out["motif"].notna()]
+        assert ann_only["sequence"].tolist() == ["GTTT", "CCCC"]
+        assert ann_only["orientation"].tolist() == ["-", "+"]
+        assert ann_only["motif"].tolist() == [0, 1]
 
     def test_deleting_both_strands_reassigns_every_copy(self):
         annotation = _make_annotation(
@@ -77,7 +81,7 @@ class TestStrandAwareDelete:
             ]
         )
         out = delete(annotation, [["2", None]], {2: "AT", 1: "AT"}, 0.9, 1)
-        assert set(out["motif"].tolist()) == {1}
+        assert set(out["motif"].dropna().tolist()) == {1}
 
     def test_only_requested_strand_rows_are_considered(self):
         annotation = _make_annotation(
@@ -86,9 +90,9 @@ class TestStrandAwareDelete:
                 ["chr1", 100, 3, 4, 0, "-", "AT", 4, "2=/"],
             ]
         )
-        # excluding every remaining candidate: only the plus-strand row is affected
+        # deleting both strands of the sole motif leaves no remaining target -> ValueError
         with pytest.raises(ValueError):
-            delete(annotation, [["0", "+"]], {0: "AT"}, 0.9, 1)
+            delete(annotation, [["0", None]], {0: "AT"}, 0.9, 1)
 
 
 class TestStaleIdCleanup:

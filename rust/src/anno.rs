@@ -155,11 +155,13 @@ pub fn levenshtein_bytes(a: &[u8], b: &[u8]) -> usize {
 
 /// Compute candidate cyclic rotation shifts of `a` (using doubled `aa`) against `b`.
 fn cyclic_candidate_shifts(aa: &[u8], la: usize, bb: &[u8], lb: usize) -> Vec<usize> {
-    if la < 36 {
+    // Exact full-rotation search up to 128 bp guarantees strict rotation-invariance
+    // and symmetry across STRs, VNTRs (e.g. 69 bp WDR7), and moderate monomers.
+    if la <= 128 {
         return (0..la).collect();
     }
 
-    // Fast 5-mer diagonal offset histogram for la >= 36
+    // Fast 5-mer diagonal offset histogram for la > 128
     let mut b_pos: [Vec<usize>; 1024] = std::array::from_fn(|_| Vec::new());
     let encode5 = |s: &[u8], i: usize| -> Option<usize> {
         let mut v = 0usize;
@@ -200,7 +202,18 @@ fn cyclic_candidate_shifts(aa: &[u8], la: usize, bb: &[u8], lb: usize) -> Vec<us
         .collect();
     shifts.sort_unstable_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
 
-    let mut cand_r: Vec<usize> = shifts.into_iter().take(6).map(|(_, r)| r).collect();
+    let top_seeds: Vec<usize> = shifts.into_iter().take(6).map(|(_, r)| r).collect();
+    let pad = la.abs_diff(lb).clamp(2, 6);
+    let mut cand_r: Vec<usize> = Vec::new();
+    for r in top_seeds {
+        for d in 0..=pad {
+            for cand in [(r + d) % la, (r + la - (d % la)) % la] {
+                if !cand_r.contains(&cand) {
+                    cand_r.push(cand);
+                }
+            }
+        }
+    }
     if !cand_r.contains(&0) {
         cand_r.push(0);
     }
@@ -216,8 +229,8 @@ fn cyclic_candidate_shifts(aa: &[u8], la: usize, bb: &[u8], lb: usize) -> Vec<us
 }
 
 /// Cyclic rotation-invariant edit distance `(min_distance, best_phase_shift)`.
-/// Tests all cyclic rotations of `a` for short motifs (`la < 36`), and uses 5-mer offset
-/// candidate pruning for long motifs (`la >= 36`) so pairwise comparisons of 300–1200bp motifs stay < 1ms.
+/// Tests all cyclic rotations of `a` for motifs up to `la <= 128`, and uses 5-mer offset
+/// candidate pruning with neighborhood refinement for longer motifs (`la > 128`).
 pub fn cyclic_edit_distance(a: &str, b: &str) -> (usize, usize) {
     let ab = a.as_bytes();
     let bb = b.as_bytes();

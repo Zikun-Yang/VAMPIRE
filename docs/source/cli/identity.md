@@ -45,12 +45,12 @@ vampire identity --mode invert results/locus_anno results/locus_identity_inv
 | Option | Default | Description |
 |--------|---------|-------------|
 | `-w, --window-size` | `100` | Window size in number of motif copies |
-| `--mode` | `raw` | Comparison mode: `raw` (forward vs. forward) or `invert` (forward vs. reverse-complement) |
-| `--min-indel` | `0` | Minimum indel length counted as an event in `perID_by_events` (`0` disables counting indels) |
-| `--max-indel` | `0` | Maximum indel length counted as an event in `perID_by_events` (`0` disables counting indels) |
+| `--mode` | `raw` | Comparison mode: `raw` (strictly forward vs. forward genomic sequence) or `invert` (strand-invariant max of forward and reverse-complement at true genomic coordinates) |
+| `--min-indel` | `0` | Minimum indel length counted as an event in `perID_by_events` (`0` with `--max-indel 0` disables counting indels) |
+| `--max-indel` | `0` | Maximum indel length counted as an event (`-1` = unlimited; defaults to `0` when `--min-indel 0`, or `-1` when `--min-indel > 0`) |
 
 ## Output Files
 
 For each annotated sequence `<seq>` in `<prefix>.annotation.tsv`, VAMPIRE writes a tab-separated 0-based half-open paired-interval BED file:
 
-- `<output>_<seq>.bed` — Columns: `#query_name`, `query_start`, `query_end`, `reference_name`, `reference_start`, `reference_end`, `perID_by_events`. Compatible with `vp.anno.pl.tracksplot()` (see the [Centromere visualization tutorial](../tutorials/basic/cen1_analysis.ipynb)).
+- `<output>_<seq>.bed` — Columns: `#query_name`, `query_start`, `query_end`, `reference_name`, `reference_start`, `reference_end`, `perID_by_events`. To load into `vp.anno.pl.tracksplot()`, pass a 7-column `polars` schema (or bgzip + tabix-index for `vp.anno.pp.read_indexed_bed()`, see the [Centromere visualization tutorial](../tutorials/basic/cen1_analysis.ipynb)).

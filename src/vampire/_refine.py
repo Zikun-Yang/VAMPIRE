@@ -11,28 +11,20 @@ suffix (``+``/``-``; omit to match both strands), e.g.::
 Actions:
     - REPLACE : reassign all copies of the first motif to the second motif
     - DELETE  : remove the motif(s); affected copies are reassigned to the most
-                similar remaining motif, or dropped
+                similar remaining (motif, strand), or marked unannotated (``"."``)
     - MERGE   : reassign all copies of the source motifs to the single source
-                motif with the lowest total edit distance
+                motif with the lowest total cyclic edit distance
 
-A copy is only reassigned when its (rotation-aware, NW) edit distance to the
-target motif is at most ``int(len(target_motif) * (1 - annotation_min_similarity))``
-— the same convention as ``vampire anno --annotation-min-similarity``;
-otherwise the copy is dropped from the annotation. The distance and the cigar
-are produced by the same alignment, so a copy is never kept with a cigar that
-disagrees with the threshold that accepted it.
+A copy is reassigned only when its alignment similarity
+``matches / (matches + mismatches + insertions + deletions) + 1e-9 >= annotation_min_similarity``
+— matching ``vampire anno`` exactly without IEEE-754 truncation drift. Rejected
+copies are converted to unannotated gap rows (``motif="."``, ``orientation="."``,
+``score=0``, ``cigar="{len}N"``) rather than deleted, preserving exact sequence
+reconstruction and contiguous coordinates.
 
 Motif ids in the output files are re-numbered to contiguous 0..n-1
-(ordered by descending copyNumber), following the `vampire anno` convention.
-
-Input files (produced by `vampire anno`):
-    - <prefix>.annotation.tsv : chrom, length, start, end, motif(id), orientation, sequence, score, cigar
-    - <prefix>.motif.tsv      : id, motif, copyNumber, label
-    - <prefix>.distance.tsv   : target, query, distance, is_rc
-
-Output files (same formats as `vampire anno`):
-    - <out>.annotation.tsv / <out>.concise.tsv / <out>.motif.tsv / <out>.distance.tsv
-    - <out>.h5ad (unless --skip-h5ad)
+(ordered by descending copyNumber), and ``distance.tsv`` is recomputed using
+Rust's canonical cyclic distance engine.
 """
 
 import logging
@@ -43,8 +35,9 @@ from typing import Any
 import edlib
 import pandas as pd
 
+from vampire._core import compute_motif_distances, cyclic_edit_distance
 from vampire._report_utils import get_copy_number
-from vampire._utils import canonicalize_motif_str, rc
+from vampire._utils import rc
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +52,6 @@ GAP_EXTEND_PENALTY = 4
 
 NAN_VALUES = ["."]  # unannotated rows are written as "." by vampire anno
 
-# Above this motif length a full cyclic-rotation search is too expensive per
-# copy; the canonical rotation is used as a single representative instead.
-MAX_ROTATIONS = 64
-
 
 def parse_string(s: str) -> list[list[str | None]]:
     """Parse a source field like ``'1,0'``, ``'2+'`` or ``'1,3-'`` into [id, dir] pairs."""
@@ -76,8 +65,17 @@ def parse_string(s: str) -> list[list[str | None]]:
     return sources
 
 
+def _expand_strand_keys(motif_id: str, direction: str | None) -> list[str]:
+    return [f"{motif_id}+", f"{motif_id}-"] if direction is None else [f"{motif_id}{direction}"]
+
+
 def parse_and_validate_actions(action_df: pd.DataFrame) -> list[tuple[list, str]]:
-    """Parse the action file and reject conflicting/duplicate actions."""
+    """Parse the action file and reject conflicting/duplicate modifications.
+
+    Multiple ``REPLACE`` actions may share the same destination motif (e.g.,
+    ``1,0 REPLACE`` and ``2,0 REPLACE``), provided the destination is not also
+    modified or deleted by another action.
+    """
     actions = []
     for _, row in action_df.iterrows():
         sources = parse_string(str(row["source"]))
@@ -88,55 +86,74 @@ def parse_and_validate_actions(action_df: pd.DataFrame) -> list[tuple[list, str]
             raise ValueError(f"REPLACE requires exactly 2 source motifs, got: {row['source']!r}")
         if action == "MERGE" and len(sources) < 2:
             raise ValueError(f"MERGE requires at least 2 source motifs, got: {row['source']!r}")
+        for s, _ in sources:
+            try:
+                int(s)
+            except ValueError as exc:
+                raise ValueError(
+                    f"invalid motif id {s!r} in action {action}: expected an integer id"
+                ) from exc
         actions.append((sources, action))
 
-    # conflict check: a single motif id (+strand) may only appear in one action
-    seen = []
-    for sources, _ in actions:
-        for s, d in sources:
-            names = [f"{s}+", f"{s}-"] if d is None else [f"{s}{d}"]
-            for name in names:
-                if name in seen:
+    # conflict check:
+    # - a single (motif_id, strand) may not be modified/deleted by multiple actions
+    # - a motif used as a REPLACE target may not be modified/deleted by another action
+    modified: set[str] = set()
+    targets: set[str] = set()
+    for sources, action in actions:
+        if action == "REPLACE":
+            (old_s, old_d), (new_s, new_d) = sources
+            if int(old_s) == int(new_s) and old_d == new_d:
+                raise ValueError(f"REPLACE source and target cannot be identical: {sources}")
+            old_keys = _expand_strand_keys(old_s, old_d)
+            new_keys = _expand_strand_keys(new_s, new_d)
+            for name in old_keys:
+                if name in modified or name in targets:
                     raise ValueError(f"Single objective {name} corresponds to multiple actions.")
-                seen.append(name)
+                modified.add(name)
+            for name in new_keys:
+                if name in modified:
+                    raise ValueError(f"Single objective {name} corresponds to multiple actions.")
+                targets.add(name)
+        else:
+            for s, d in sources:
+                for name in _expand_strand_keys(s, d):
+                    if name in modified or name in targets:
+                        raise ValueError(f"Single objective {name} corresponds to multiple actions.")
+                    modified.add(name)
 
     return actions
 
 
-def _rotation_candidates(ref: str) -> list[str]:
-    """Distinct cyclic rotations of ``ref`` used for rotation-invariant alignment."""
-    n = len(ref)
-    if n <= 1:
-        return [ref]
-    if n > MAX_ROTATIONS:
-        return [canonicalize_motif_str(ref)]
-    return list(dict.fromkeys(ref[r:] + ref[:r] for r in range(n)))
-
-
 def best_rotation_distance(target: str, ref: str) -> tuple[int, str]:
-    """Minimum NW edit distance between ``target`` and any rotation of ``ref``.
+    """Minimum global cyclic NW edit distance between ``target`` and any rotation of ``ref``.
 
-    Returns ``(distance, best_rotation)`` so callers can derive a cigar from the
-    exact same alignment that produced the distance.
+    Uses Rust's ``cyclic_edit_distance`` (rotation-invariant for arbitrary motif lengths).
+    Returns ``(distance, best_rotation)``.
     """
-    best: tuple[int, str] | None = None
-    for candidate in _rotation_candidates(ref):
-        distance = edlib.align(target, candidate, mode="NW", task="distance")["editDistance"]
-        if best is None or distance < best[0]:
-            best = (distance, candidate)
-            if distance == 0:
-                break
-    assert best is not None
-    return best
+    if not ref:
+        return len(target), ref
+    dist, shift = cyclic_edit_distance(ref, target)
+    best_rot = ref[shift:] + ref[:shift]
+    return int(dist), best_rot
 
 
 def compute_edit_distance(str1: str, str2: str) -> int:
-    """Rotation-aware NW edit distance (same metric the threshold uses)."""
+    """Rotation-aware global cyclic edit distance."""
     return best_rotation_distance(str1, str2)[0]
 
 
-def cigar_on_rotation(target: str, rotation: str) -> str:
-    """NW cigar in the anno convention (trailing '/') for a given ref rotation."""
+def cigar_on_rotation(target: str, rotation: str, *, is_partial: bool = False) -> str:
+    """Align ``target`` against ``rotation`` in anno CIGAR convention.
+
+    Full copies use global NW alignment with a trailing ``'/'``. Partial copies
+    (boundary copies whose original CIGAR lacked ``'/'``) use infix HW alignment
+    against the doubled motif ``rotation + rotation`` without a trailing ``'/'``
+    so ``get_copy_number`` computes their true fractional copy number.
+    """
+    if is_partial and len(target) < len(rotation):
+        alignment = edlib.align(target, rotation + rotation, mode="HW", task="path")
+        return alignment["cigar"]
     alignment = edlib.align(target, rotation, mode="NW", task="path")
     return alignment["cigar"] + "/"
 
@@ -145,6 +162,47 @@ def get_cigar(str1: str, str2: str) -> str:
     """NW cigar of ``str1`` vs the best rotation of ``str2`` (anno convention)."""
     _, rotation = best_rotation_distance(str1, str2)
     return cigar_on_rotation(str1, rotation)
+
+
+def _cigar_counts(cigar: str) -> tuple[int, int, int, int]:
+    """Return ``(matches, mismatches, ins_bases, del_bases)`` from a CIGAR string."""
+    matches = mismatches = ins = dels = 0
+    num = ""
+    for ch in cigar:
+        if ch.isdigit():
+            num += ch
+            continue
+        if ch == "/":
+            continue
+        n = int(num) if num else 0
+        num = ""
+        if ch == "=":
+            matches += n
+        elif ch == "X":
+            mismatches += n
+        elif ch == "I":
+            ins += n
+        elif ch == "D":
+            dels += n
+        elif ch == "N":
+            pass
+        else:
+            raise ValueError(f"unrecognized cigar op: {ch!r}")
+    return matches, mismatches, ins, dels
+
+
+def cigar_similarity(cigar: str) -> float:
+    """Alignment similarity ``matches / align_len``, matching ``vampire anno``."""
+    matches, mismatches, ins, dels = _cigar_counts(cigar)
+    align_len = matches + mismatches + ins + dels
+    if align_len == 0:
+        return 0.0
+    return matches / align_len
+
+
+def _passes_similarity(cigar: str, min_similarity: float) -> bool:
+    """Exact similarity check matching ``anno.rs`` (no IEEE-754 truncation drift)."""
+    return cigar_similarity(cigar) + 1e-9 >= min_similarity
 
 
 def score_from_cigar(cigar: str) -> int:
@@ -165,38 +223,58 @@ def score_from_cigar(cigar: str) -> int:
             score -= MISMATCH_PENALTY * n
         elif ch in ("I", "D"):
             score -= GAP_OPEN_PENALTY + GAP_EXTEND_PENALTY * (n - 1)
+        elif ch == "N":
+            pass
         else:
             raise ValueError(f"unrecognized cigar op: {ch!r}")
     return score
 
 
-def _best_strand_alignment(target: str, motif: str, direction: str | None) -> tuple[str, int, str]:
+def _align_one_strand(target: str, motif_oriented: str, is_partial: bool) -> tuple[int, str]:
+    """Align ``target`` to one oriented motif; return ``(edit_distance, cigar)``."""
+    if is_partial and len(target) < len(motif_oriented):
+        alignment = edlib.align(target, motif_oriented + motif_oriented, mode="HW", task="path")
+        return int(alignment["editDistance"]), alignment["cigar"]
+    distance, rotation = best_rotation_distance(target, motif_oriented)
+    cigar = cigar_on_rotation(target, rotation, is_partial=False)
+    return distance, cigar
+
+
+def _best_strand_alignment(
+    target: str,
+    motif: str,
+    direction: str | None,
+    *,
+    is_partial: bool = False,
+    orig_dir: str | None = None,
+) -> tuple[str, int, str]:
     """Best strand + rotation alignment of ``target`` against ``motif``.
 
-    Returns ``(direction, distance, cigar)``; distance and cigar come from the
-    same alignment, so thresholding and scoring stay consistent.
+    Returns ``(direction, distance, cigar)``. On exact distance ties (e.g.
+    palindromic motifs), preserves ``orig_dir`` if provided instead of flipping
+    strand arbitrarily.
     """
     if direction == "+":
-        distance, rotation = best_rotation_distance(target, motif)
-        return "+", distance, cigar_on_rotation(target, rotation)
+        distance, cigar = _align_one_strand(target, motif, is_partial)
+        return "+", distance, cigar
     if direction == "-":
-        distance, rotation = best_rotation_distance(target, rc(motif))
-        return "-", distance, cigar_on_rotation(target, rotation)
+        distance, cigar = _align_one_strand(target, rc(motif), is_partial)
+        return "-", distance, cigar
     if direction is None:
-        plus_distance, plus_rotation = best_rotation_distance(target, motif)
-        minus_distance, minus_rotation = best_rotation_distance(target, rc(motif))
-        if plus_distance <= minus_distance:
-            return "+", plus_distance, cigar_on_rotation(target, plus_rotation)
-        return "-", minus_distance, cigar_on_rotation(target, minus_rotation)
+        plus_distance, plus_cigar = _align_one_strand(target, motif, is_partial)
+        minus_distance, minus_cigar = _align_one_strand(target, rc(motif), is_partial)
+        if plus_distance < minus_distance:
+            return "+", plus_distance, plus_cigar
+        if minus_distance < plus_distance:
+            return "-", minus_distance, minus_cigar
+        if orig_dir == "-":
+            return "-", minus_distance, minus_cigar
+        return "+", plus_distance, plus_cigar
     raise ValueError(f"unrecognized direction: {direction!r}")
 
 
 class _AlignmentPool:
-    """One worker pool per action, reused for every alignment batch of it.
-
-    Previously each source-motif candidate spawned its own ``Pool``, so a single
-    action could pay the process-spawn cost several times.
-    """
+    """One worker pool per action, reused only when the batch is large enough."""
 
     def __init__(self, threads: int):
         self.threads = threads
@@ -232,59 +310,29 @@ def _assign_copy(annotation: pd.DataFrame, index: int, new_id: int, new_dir: str
     annotation.loc[index, "score"] = score_from_cigar(cigar)
 
 
+def _mark_unannotated(annotation: pd.DataFrame, index: int) -> None:
+    """Convert a rejected/deleted copy into an unannotated '.' gap row."""
+    seq = str(annotation.at[index, "sequence"])
+    annotation.loc[index, "motif"] = pd.NA
+    annotation.loc[index, "orientation"] = "."
+    annotation.loc[index, "score"] = 0
+    annotation.loc[index, "cigar"] = f"{len(seq)}N"
+
+
+def _row_is_partial(annotation: pd.DataFrame, idx: int) -> bool:
+    cigar = annotation.at[idx, "cigar"]
+    if pd.isna(cigar):
+        return False
+    return not str(cigar).endswith("/")
+
+
 def _align_task(task: tuple) -> tuple:
-    """Align one copy against a candidate motif in a worker process."""
-    index, target, motif, direction = task
-    direction, distance, cigar = _best_strand_alignment(target, motif, direction)
-    return index, direction, distance, cigar
-
-
-def merge(annotation: pd.DataFrame, sources: list, id2motif: dict, max_dist_ratio: float, threads: int) -> pd.DataFrame:
-    """Reassign copies of all source motifs to the single best source motif."""
-    # rows annotated as any of the source motifs
-    index_list: list[int] = []
-    for source, direction in sources:
-        mask = annotation["motif"] == int(source)
-        if direction is not None:
-            mask &= annotation["orientation"] == direction
-        index_list.extend(annotation[mask].index.tolist())
-    index_list = sorted(set(index_list))
-    if not index_list:
-        return annotation
-
-    # pick the source motif with the lowest total distance over all affected rows
-    best_total = None
-    best_results = None
-    best_id = None
-    best_max_distance = None
-    with _AlignmentPool(threads) as pool:
-        for source, direction in sources:
-            source_id = int(source)
-            motif_seq = id2motif[source_id]
-            max_distance = int(len(motif_seq) * max_dist_ratio)
-            tasks = [
-                (idx, annotation.at[idx, "sequence"], motif_seq, direction)
-                for idx in index_list
-            ]
-            results = pool.map(_align_task, tasks)
-            total_distance = sum(r[2] for r in results)
-            if best_total is None or total_distance < best_total:
-                best_total = total_distance
-                best_results = results
-                best_id = source_id
-                best_max_distance = max_distance
-
-    dropped = 0
-    for index, direction, distance, cigar in best_results:
-        if distance <= best_max_distance:
-            _assign_copy(annotation, index, best_id, direction, cigar)
-        else:
-            annotation.loc[index, "motif"] = pd.NA
-            dropped += 1
-    if dropped:
-        logger.info(f"merge: dropped {dropped} copies exceeding the distance threshold")
-
-    return annotation[annotation["motif"].notna()].copy()
+    """Align one copy against a candidate motif."""
+    index, target, motif, direction, is_partial, orig_dir = task
+    out_dir, distance, cigar = _best_strand_alignment(
+        target, motif, direction, is_partial=is_partial, orig_dir=orig_dir
+    )
+    return index, out_dir, distance, cigar
 
 
 def _affected_indexes(annotation: pd.DataFrame, sources: list) -> list[int]:
@@ -298,98 +346,228 @@ def _affected_indexes(annotation: pd.DataFrame, sources: list) -> list[int]:
     return sorted(set(index_list))
 
 
+def merge(
+    annotation: pd.DataFrame,
+    sources: list,
+    id2motif: dict,
+    min_similarity: float,
+    threads: int,
+    retired_pairs: set[tuple[int, str]] | None = None,
+) -> pd.DataFrame:
+    """Reassign copies of all source motifs to the single best source motif.
+
+    Copies that already belong to the winning motif (on a compatible strand)
+    keep their existing alignment and CIGAR untouched so valid boundary partial
+    copies are never degraded.
+    """
+    index_list = _affected_indexes(annotation, sources)
+    if not index_list:
+        return annotation
+
+    best_total = None
+    best_results = None
+    best_id = None
+    best_dir_spec = None
+    with _AlignmentPool(threads) as pool:
+        for source, direction in sources:
+            source_id = int(source)
+            motif_seq = id2motif[source_id]
+            tasks = [
+                (
+                    idx,
+                    annotation.at[idx, "sequence"],
+                    motif_seq,
+                    direction,
+                    _row_is_partial(annotation, idx),
+                    annotation.at[idx, "orientation"],
+                )
+                for idx in index_list
+            ]
+            results = pool.map(_align_task, tasks)
+            total_distance = sum(r[2] for r in results)
+            if best_total is None or total_distance < best_total:
+                best_total = total_distance
+                best_results = results
+                best_id = source_id
+                best_dir_spec = direction
+
+    unannotated = 0
+    for index, direction, _distance, cigar in best_results:
+        cur_id = annotation.at[index, "motif"]
+        cur_dir = annotation.at[index, "orientation"]
+        # Preserve already-aligned copies of the winning motif untouched
+        if pd.notna(cur_id) and int(cur_id) == best_id and (
+            best_dir_spec is None or cur_dir == best_dir_spec
+        ):
+            continue
+        if _passes_similarity(cigar, min_similarity):
+            _assign_copy(annotation, index, best_id, direction, cigar)
+        else:
+            _mark_unannotated(annotation, index)
+            unannotated += 1
+    if unannotated:
+        logger.info(
+            f"merge: marked {unannotated} copies below min_similarity={min_similarity} as unannotated ('.')"
+        )
+
+    if retired_pairs is not None:
+        for source, direction in sources:
+            sid = int(source)
+            if sid == best_id and direction == best_dir_spec:
+                continue
+            if direction is None:
+                if sid != best_id:
+                    retired_pairs.add((sid, "+"))
+                    retired_pairs.add((sid, "-"))
+            else:
+                if not (sid == best_id and best_dir_spec in (None, direction)):
+                    retired_pairs.add((sid, direction))
+    return annotation
+
+
 def _delete_task(task: tuple) -> tuple:
-    """Align one copy against one candidate motif in a worker process."""
-    index, target, alt_id, alt_seq = task
-    direction, distance, cigar = _best_strand_alignment(target, alt_seq, None)
+    """Align one copy against one candidate (motif_id, allowed_direction)."""
+    index, target, alt_id, alt_seq, allowed_dir, is_partial, orig_dir = task
+    direction, distance, cigar = _best_strand_alignment(
+        target, alt_seq, allowed_dir, is_partial=is_partial, orig_dir=orig_dir
+    )
     return index, alt_id, direction, distance, cigar
 
 
-def delete(annotation: pd.DataFrame, sources: list, id2motif: dict, max_dist_ratio: float, threads: int) -> pd.DataFrame:
-    """Delete motifs; reassign their copies to the most similar remaining motif."""
-    ids_to_del = {int(s) for s, _ in sources}
+def delete(
+    annotation: pd.DataFrame,
+    sources: list,
+    id2motif: dict,
+    min_similarity: float,
+    threads: int,
+    retired_pairs: set[tuple[int, str]] | None = None,
+) -> pd.DataFrame:
+    """Delete motif(s) (or specific strands); reassign copies to closest remaining target."""
+    newly_deleted: set[tuple[int, str]] = set()
+    for s, d in sources:
+        sid = int(s)
+        if d is None:
+            newly_deleted.add((sid, "+"))
+            newly_deleted.add((sid, "-"))
+        else:
+            newly_deleted.add((sid, d))
 
-    # rows to revise: only the requested (motif, strand) combinations, so
-    # "2+ DELETE" leaves the minus-strand copies of motif 2 untouched
+    excluded = (retired_pairs or set()) | newly_deleted
+    if retired_pairs is not None:
+        retired_pairs |= newly_deleted
+
     index_list = _affected_indexes(annotation, sources)
     if not index_list:
         logger.info("delete: no annotated copies reference the deleted motif(s)")
         return annotation
 
-    # remaining motif set (all ids named in the action are excluded as targets)
-    remaining = [i for i in id2motif if i not in ids_to_del]
-    if not remaining:
+    # Build remaining allowed (motif_id, allowed_direction) targets
+    remaining_targets: list[tuple[int, str | None]] = []
+    for mid in id2motif:
+        plus_ok = (mid, "+") not in excluded
+        minus_ok = (mid, "-") not in excluded
+        if plus_ok and minus_ok:
+            remaining_targets.append((mid, None))
+        elif plus_ok:
+            remaining_targets.append((mid, "+"))
+        elif minus_ok:
+            remaining_targets.append((mid, "-"))
+
+    if not remaining_targets:
         raise ValueError("DELETE would remove all motifs; nothing left to reassign to")
 
     tasks = []
     for idx in index_list:
         target = annotation.at[idx, "sequence"]
-        for alt_id in remaining:
-            tasks.append((idx, target, alt_id, id2motif[alt_id]))
+        is_partial = _row_is_partial(annotation, idx)
+        orig_dir = annotation.at[idx, "orientation"]
+        for alt_id, allowed_dir in remaining_targets:
+            tasks.append((idx, target, alt_id, id2motif[alt_id], allowed_dir, is_partial, orig_dir))
 
     with _AlignmentPool(threads) as pool:
         results = pool.map(_delete_task, tasks)
 
-    # per row, keep the closest alternative that is within its distance threshold
+    # per row, keep the closest alternative passing the similarity threshold
     best: dict[int, tuple] = {}
     for index, alt_id, direction, distance, cigar in results:
-        max_distance = int(len(id2motif[alt_id]) * max_dist_ratio)
-        if distance > max_distance:
+        if not _passes_similarity(cigar, min_similarity):
             continue
-        if index not in best or distance < best[index][3]:
-            best[index] = (alt_id, direction, cigar, distance)
+        sim = cigar_similarity(cigar)
+        cand_key = (distance, -sim, alt_id)
+        if index not in best or cand_key < best[index][0]:
+            best[index] = (cand_key, alt_id, direction, cigar)
 
-    dropped = 0
+    unannotated = 0
     for idx in index_list:
         if idx in best:
-            alt_id, direction, cigar, _ = best[idx]
+            _, alt_id, direction, cigar = best[idx]
             _assign_copy(annotation, idx, alt_id, direction, cigar)
         else:
-            annotation.loc[idx, "motif"] = pd.NA
-            dropped += 1
-    if dropped:
-        logger.info(f"delete: dropped {dropped} copies exceeding the distance threshold")
+            _mark_unannotated(annotation, idx)
+            unannotated += 1
+    if unannotated:
+        logger.info(
+            f"delete: marked {unannotated} copies below min_similarity={min_similarity} as unannotated ('.')"
+        )
 
-    return annotation[annotation["motif"].notna()].copy()
+    return annotation
 
 
-def replace(annotation: pd.DataFrame, sources: list, id2motif: dict, max_dist_ratio: float, threads: int) -> pd.DataFrame:
+def replace(
+    annotation: pd.DataFrame,
+    sources: list,
+    id2motif: dict,
+    min_similarity: float,
+    threads: int,
+    retired_pairs: set[tuple[int, str]] | None = None,
+) -> pd.DataFrame:
     """Reassign all copies of the old motif to the new motif."""
     (old, old_dir), (new, new_dir) = sources
     old_id, new_id = int(old), int(new)
     new_motif = id2motif[new_id]
 
+    if retired_pairs is not None:
+        if old_dir is None:
+            retired_pairs.add((old_id, "+"))
+            retired_pairs.add((old_id, "-"))
+        else:
+            retired_pairs.add((old_id, old_dir))
+
     index_list = _affected_indexes(annotation, [[old, old_dir]])
     if not index_list:
         return annotation
 
-    max_distance = int(len(new_motif) * max_dist_ratio)
     tasks = [
-        (idx, annotation.at[idx, "sequence"], new_motif, new_dir)
+        (
+            idx,
+            annotation.at[idx, "sequence"],
+            new_motif,
+            new_dir,
+            _row_is_partial(annotation, idx),
+            annotation.at[idx, "orientation"],
+        )
         for idx in index_list
     ]
     with _AlignmentPool(threads) as pool:
         results = pool.map(_align_task, tasks)
 
-    dropped = 0
-    for index, direction, distance, cigar in results:
-        if distance <= max_distance:
+    unannotated = 0
+    for index, direction, _distance, cigar in results:
+        if _passes_similarity(cigar, min_similarity):
             _assign_copy(annotation, index, new_id, direction, cigar)
         else:
-            annotation.loc[index, "motif"] = pd.NA
-            dropped += 1
-    if dropped:
-        logger.info(f"replace: dropped {dropped} copies exceeding the distance threshold")
+            _mark_unannotated(annotation, index)
+            unannotated += 1
+    if unannotated:
+        logger.info(
+            f"replace: marked {unannotated} copies below min_similarity={min_similarity} as unannotated ('.')"
+        )
 
-    return annotation[annotation["motif"].notna()].copy()
+    return annotation
 
 
 def prune_stale_motifs(annotation: pd.DataFrame, motif: pd.DataFrame, id2motif: dict) -> pd.DataFrame:
-    """Drop ids that no longer annotate any copy from ``id2motif`` and ``motif``.
-
-    Without this, a later action could reassign a copy to a motif id that was
-    deleted by an earlier action (a resurrected stale id).
-    """
+    """Drop ids that no longer annotate any copy from ``id2motif`` and ``motif``."""
     active = {int(m) for m in annotation["motif"].dropna().unique()}
     for motif_id in list(id2motif):
         if motif_id not in active:
@@ -397,71 +575,111 @@ def prune_stale_motifs(annotation: pd.DataFrame, motif: pd.DataFrame, id2motif: 
     return motif[motif["id"].astype(int).isin(active)].reset_index(drop=True)
 
 
-def _write_outputs(out: str, annotation: pd.DataFrame, motif: pd.DataFrame) -> None:
-    """Write annotation/concise/motif/distance files in the anno formats.
+def _write_outputs(
+    out: str,
+    annotation: pd.DataFrame,
+    motif: pd.DataFrame,
+    threads: int = 1,
+) -> None:
+    """Write annotation/concise/motif/distance files in the exact ``vampire anno`` format.
 
-    Motif ids are re-numbered to contiguous 0..n-1 ordered by descending
-    copyNumber (the same convention as `vampire anno`; `anno.pp.read_anno`
-    assumes contiguous ids when building the distance matrices).
+    - Preserves unannotated ``"."`` gap rows in ``annotation.tsv`` and ``concise.tsv``.
+    - Uses exact unrounded per-copy copyNumbers when summing, rounding totals to 1 decimal
+      to match ``vampire anno`` and prevent cumulative rounding drift vs ``adata.X``.
+    - Re-numbers active motif ids to contiguous ``0..n-1`` ordered by descending copyNumber.
+    - Recomputes canonical ``distance.tsv`` (``target <= query``) via Rust ``compute_motif_distances``.
     """
     id2motif = annotation.attrs["id2motif"]
-    prefix = annotation.attrs["prefix"]
 
     annotation = annotation.sort_values(["chrom", "start"]).reset_index(drop=True)
 
-    # per-copy copyNumber: derived from cigar, same as anno (get_copy_number)
-    copy_number = annotation.apply(
-        lambda r: get_copy_number(r["cigar"], len(id2motif[int(r["motif"])])), axis=1
-    )
+    # exact per-copy copyNumber (0.0 for unannotated '.' rows)
+    def _row_cn(r) -> float:
+        if pd.isna(r["motif"]):
+            return 0.0
+        return float(get_copy_number(r["cigar"], len(id2motif[int(r["motif"])]), digits=None))
+
+    copy_number = annotation.apply(_row_cn, axis=1)
     annotation = annotation.assign(copyNumber=copy_number)
 
-    # re-number motif ids by descending copyNumber (ties: keep original id order)
-    counts = annotation.groupby("motif")["copyNumber"].sum().round(1)
-    counts.index = counts.index.astype(int)
-    ranked = counts.reset_index().sort_values(["copyNumber", "motif"], ascending=[False, True])
+    # re-number active motif ids by descending total copyNumber (ties: original id order)
+    annotated_rows = annotation[annotation["motif"].notna()]
+    raw_counts = annotated_rows.groupby("motif")["copyNumber"].sum()
+    raw_counts.index = raw_counts.index.astype(int)
+    rounded_counts = raw_counts.round(1)
+    ranked = rounded_counts.reset_index().sort_values(
+        ["copyNumber", "motif"], ascending=[False, True]
+    )
     old2new = {int(old): new for new, old in enumerate(ranked["motif"])}
     annotation["motif"] = annotation["motif"].map(old2new).astype("Int64")
 
-    # annotation.tsv
-    anno_out = annotation[["chrom", "length", "start", "end", "motif", "orientation", "sequence", "score", "cigar"]]
+    # annotation.tsv (unannotated rows written with '.')
+    anno_out = annotation[
+        ["chrom", "length", "start", "end", "motif", "orientation", "sequence", "score", "cigar"]
+    ]
     anno_out.to_csv(f"{out}.annotation.tsv", sep="\t", index=False, na_rep=".")
     logger.info(f"Wrote {out}.annotation.tsv")
 
-    # concise.tsv (same format as anno: one row per chrom)
-    concise = (
-        annotation.groupby("chrom", sort=False)
-        .agg(
-            length=("length", "first"),
-            start=("start", "min"),
-            end=("end", "max"),
-            motif=("motif", lambda x: ",".join(x.astype(str))),
-            orientation=("orientation", lambda x: ",".join(x)),
-            copyNumber=("copyNumber", "sum"),
-            score=("score", "sum"),
-            cigar=("cigar", lambda x: "".join(x)),
+    # concise.tsv (same convention as anno.rs: motif/orientation list annotated copies only;
+    # start/end/cigar cover the entire sequence span including unannotated N gaps)
+    concise_rows = []
+    for chrom, grp in annotation.groupby("chrom", sort=False):
+        ann_grp = grp[grp["motif"].notna()]
+        motif_str = (
+            ",".join(ann_grp["motif"].astype(int).astype(str).tolist())
+            if not ann_grp.empty
+            else "."
         )
-        .reset_index()
+        orient_str = (
+            ",".join(ann_grp["orientation"].astype(str).tolist())
+            if not ann_grp.empty
+            else "."
+        )
+        concise_rows.append(
+            {
+                "chrom": chrom,
+                "length": grp["length"].iloc[0],
+                "start": int(grp["start"].min()),
+                "end": int(grp["end"].max()),
+                "motif": motif_str,
+                "orientation": orient_str,
+                "copyNumber": round(float(grp["copyNumber"].sum()), 1),
+                "score": int(grp["score"].sum()),
+                "cigar": "".join(grp["cigar"].astype(str).tolist()),
+            }
+        )
+    concise = pd.DataFrame(
+        concise_rows,
+        columns=["chrom", "length", "start", "end", "motif", "orientation", "copyNumber", "score", "cigar"],
     )
-    concise["copyNumber"] = concise["copyNumber"].round(1)
-    concise = concise[["chrom", "length", "start", "end", "motif", "orientation", "copyNumber", "score", "cigar"]]
     concise.to_csv(f"{out}.concise.tsv", sep="\t", index=False, na_rep=".")
     logger.info(f"Wrote {out}.concise.tsv")
 
     # motif.tsv: recompute copyNumber, drop motifs without copies, re-number ids
-    motif_out = motif[motif["id"].isin(old2new)].copy()
-    motif_out["copyNumber"] = motif_out["id"].map(counts)
-    motif_out["id"] = motif_out["id"].map(old2new)
-    motif_out = motif_out.sort_values("id", ascending=True)
+    motif_out = motif[motif["id"].astype(int).isin(old2new)].copy()
+    motif_out["copyNumber"] = motif_out["id"].astype(int).map(rounded_counts)
+    motif_out["id"] = motif_out["id"].astype(int).map(old2new)
+    motif_out = motif_out.sort_values("id", ascending=True).reset_index(drop=True)
     motif_out = motif_out[["id", "motif", "copyNumber", "label"]]
     motif_out.to_csv(f"{out}.motif.tsv", sep="\t", index=False, na_rep=".")
     logger.info(f"Wrote {out}.motif.tsv")
 
-    # distance.tsv: keep distances among remaining motif ids, re-numbered
-    dist = pd.read_table(f"{prefix}.distance.tsv", sep="\t", header=0)
-    dist = dist[dist["target"].isin(old2new) & dist["query"].isin(old2new)].copy()
-    dist["target"] = dist["target"].map(old2new)
-    dist["query"] = dist["query"].map(old2new)
-    dist.to_csv(f"{out}.distance.tsv", sep="\t", index=False, columns=["target", "query", "distance", "is_rc"])
+    # distance.tsv: recompute canonical (target <= query) pairwise cyclic distances via Rust
+    motif_pairs = list(zip(motif_out["motif"].tolist(), motif_out["copyNumber"].astype(float).tolist()))
+    rust_dists = compute_motif_distances(motif_pairs, threads=threads)
+    dist = pd.DataFrame(
+        [
+            {
+                "target": d.target,
+                "query": d.query,
+                "distance": d.distance,
+                "is_rc": d.is_rc,
+            }
+            for d in rust_dists
+        ],
+        columns=["target", "query", "distance", "is_rc"],
+    )
+    dist.to_csv(f"{out}.distance.tsv", sep="\t", index=False)
     logger.info(f"Wrote {out}.distance.tsv")
 
 
@@ -488,20 +706,31 @@ def run_refine(cfg: dict[str, Any]) -> None:
     if str(out_parent):
         out_parent.mkdir(parents=True, exist_ok=True)
 
-    max_dist_ratio = 1 - min_similarity
-
     # parse and check action file
-    action_df = pd.read_table(cfg["action"], sep="\t", header=None, names=["source", "action"])
-    actions = parse_and_validate_actions(action_df)
+    if action_path.stat().st_size == 0:
+        actions: list[tuple[list, str]] = []
+    else:
+        action_df = pd.read_table(cfg["action"], sep="\t", header=None, names=["source", "action"])
+        actions = parse_and_validate_actions(action_df)
 
     annotation = pd.read_table(f"{prefix}.annotation.tsv", sep="\t", header=0, na_values=NAN_VALUES)
     motif = pd.read_table(f"{prefix}.motif.tsv", sep="\t", header=0, na_values=NAN_VALUES)
     motif = motif.dropna(subset=["id", "motif"]).reset_index(drop=True)
 
-    # drop unannotated rows; motif column holds motif ids (nullable Int64 so
-    # that dropped copies can be marked NA without upcasting to float)
-    annotation = annotation.dropna(subset=["motif"]).reset_index(drop=True)
+    # preserve unannotated ('.') rows; normalize orientation/score/cigar on them
     annotation["motif"] = annotation["motif"].astype("Int64")
+    unann_mask = annotation["motif"].isna()
+    if unann_mask.any():
+        annotation.loc[unann_mask, "orientation"] = "."
+        annotation.loc[unann_mask, "score"] = 0
+        nan_cigar = unann_mask & annotation["cigar"].isna()
+        if nan_cigar.any():
+            annotation.loc[nan_cigar, "cigar"] = (
+                annotation.loc[nan_cigar, "sequence"].fillna("").astype(str).str.len().astype(str) + "N"
+            )
+        annotation["score"] = annotation["score"].fillna(0).astype(int)
+    else:
+        annotation["score"] = annotation["score"].astype(int)
 
     id2motif = {int(row["id"]): row["motif"] for _, row in motif.iterrows()}
     annotation.attrs["id2motif"] = id2motif
@@ -511,36 +740,47 @@ def run_refine(cfg: dict[str, Any]) -> None:
     for sources, action in actions:
         for source, _ in sources:
             if int(source) not in id2motif:
-                raise ValueError(f"action {action} references motif id {source}, which is not in {prefix}.motif.tsv")
+                raise ValueError(
+                    f"action {action} references motif id {source}, which is not in {prefix}.motif.tsv"
+                )
 
-    # revise annotation file
+    # revise annotation file; track retired (motif_id, strand) pairs without
+    # prematurely pruning ids that later actions still reference as targets
+    retired_pairs: set[tuple[int, str]] = set()
     for sources, action in actions:
         if action == "MERGE":
             logger.info(f"merging: {sources}")
-            annotation = merge(annotation, sources, id2motif, max_dist_ratio, threads)
+            annotation = merge(
+                annotation, sources, id2motif, min_similarity, threads, retired_pairs=retired_pairs
+            )
         elif action == "DELETE":
             logger.info(f"deleting: {sources}")
-            annotation = delete(annotation, sources, id2motif, max_dist_ratio, threads)
+            annotation = delete(
+                annotation, sources, id2motif, min_similarity, threads, retired_pairs=retired_pairs
+            )
         elif action == "REPLACE":
             logger.info(f"replacing: {sources}")
-            annotation = replace(annotation, sources, id2motif, max_dist_ratio, threads)
+            annotation = replace(
+                annotation, sources, id2motif, min_similarity, threads, retired_pairs=retired_pairs
+            )
 
-        # keep id2motif / motif in sync so later actions cannot revive stale ids
-        motif = prune_stale_motifs(annotation, motif, id2motif)
         annotation.attrs["id2motif"] = id2motif
         annotation.attrs["prefix"] = prefix
 
-    if annotation.empty:
+    if annotation["motif"].notna().sum() == 0:
         raise ValueError(
             "refine removed every annotated copy; loosen --annotation-min-similarity "
             "or review the action file"
         )
 
-    _write_outputs(out, annotation, motif)
+    motif = prune_stale_motifs(annotation, motif, id2motif)
+    annotation.attrs["id2motif"] = id2motif
+    _write_outputs(out, annotation, motif, threads=threads)
 
     # regenerate h5ad
     if not cfg.get("skip_h5ad", False):
         import vampire as vp
+
         adata = vp.anno.pp.read_anno(f"{out}.annotation.tsv")
         adata = vp.anno.pp.markdup(adata)
         adata.write(f"{out}.h5ad")

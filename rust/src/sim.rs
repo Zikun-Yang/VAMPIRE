@@ -650,11 +650,16 @@ fn evolve_copy(
         // Active decision step
         stats.n_decisions += 1;
 
-        // 1) Independent insertion event BEFORE resolving reference base j
+        // 1) Independent insertion event BEFORE resolving reference base j.
+        // In length-capped mode, avoid letting a pre-j==0 insertion consume the
+        // entire remaining emission budget (which would emit a 0-ref-base phantom copy).
         if ins_rate > 0.0 && rng.next_f64() < ins_rate {
             let mut ins_len = rng.sample_shifted_geometric(p_ext, max_indel);
             if let Some(cap) = max_emit {
-                let rem = cap.saturating_sub(emitted.len());
+                let mut rem = cap.saturating_sub(emitted.len());
+                if consumed_ref == 0 && emitted.is_empty() {
+                    rem = rem.saturating_sub(1);
+                }
                 ins_len = ins_len.min(rem);
             }
             if ins_len > 0 {
@@ -1128,9 +1133,17 @@ fn plan_block_specs_for_length(
                 rem = rem.saturating_sub(add);
             }
 
-            let mut specs = Vec::with_capacity(n_blocks);
+            let mut specs: Vec<BlockSpec> = Vec::with_capacity(n_blocks);
             for (&mid, &len_i) in block_motifs.iter().zip(alloc.iter()) {
                 if len_i > 0 {
+                    if let Some(last) = specs.last_mut() {
+                        if last.motif_id == mid {
+                            if let Some(prev_len) = last.target_len.as_mut() {
+                                *prev_len += len_i;
+                                continue;
+                            }
+                        }
+                    }
                     let is_rc = cfg.revcomp_prob > 0.0 && rng.next_f64() < cfg.revcomp_prob;
                     specs.push(BlockSpec {
                         motif_id: mid,
@@ -1274,7 +1287,7 @@ fn simulate_one_sequence(
                     let consumed_ref = outcome.consumed_ref;
                     push_copy(outcome, mid, is_rc, &mut seq_bytes, &mut copies, &mut stats);
                     tr_emitted += emitted_len;
-                    if emitted_len > 0 {
+                    if emitted_len > 0 || consumed_ref > 0 {
                         append_or_merge_block(
                             &mut blocks,
                             b_start,
@@ -1284,10 +1297,6 @@ fn simulate_one_sequence(
                             is_rc,
                             consumed_ref,
                         );
-                    }
-                    // Reset pending_del when switching to a different motif
-                    if k > 1 {
-                        pending_del = 0;
                     }
                 }
             } else {
@@ -1308,7 +1317,7 @@ fn simulate_one_sequence(
                     let emitted_len = outcome.emitted.len();
                     let consumed_ref = outcome.consumed_ref;
                     push_copy(outcome, mid, is_rc, &mut seq_bytes, &mut copies, &mut stats);
-                    if emitted_len > 0 {
+                    if emitted_len > 0 || consumed_ref > 0 {
                         append_or_merge_block(
                             &mut blocks,
                             b_start,
@@ -1318,9 +1327,6 @@ fn simulate_one_sequence(
                             is_rc,
                             consumed_ref,
                         );
-                    }
-                    if k > 1 {
-                        pending_del = 0;
                     }
                 }
                 if frac > 1e-9 {
@@ -1344,7 +1350,7 @@ fn simulate_one_sequence(
                     let emitted_len = outcome.emitted.len();
                     let consumed_ref = outcome.consumed_ref;
                     push_copy(outcome, mid, is_rc, &mut seq_bytes, &mut copies, &mut stats);
-                    if emitted_len > 0 {
+                    if emitted_len > 0 || consumed_ref > 0 {
                         append_or_merge_block(
                             &mut blocks,
                             b_start,
@@ -1362,7 +1368,6 @@ fn simulate_one_sequence(
         LayoutMode::Interleaved => {
             let cdf = normalized_cdf(&cfg.weights);
             let mut pending_del = 0usize;
-            let mut last_key: Option<(usize, bool)> = None;
 
             if let Some(target_len) = seq_target_length {
                 let mut tr_emitted = 0usize;
@@ -1372,10 +1377,6 @@ fn simulate_one_sequence(
                     iters += 1;
                     let mid = rng.sample_cdf(&cdf);
                     let is_rc = cfg.revcomp_prob > 0.0 && rng.next_f64() < cfg.revcomp_prob;
-                    if last_key != Some((mid, is_rc)) {
-                        pending_del = 0;
-                        last_key = Some((mid, is_rc));
-                    }
                     let tmpl = if is_rc {
                         motifs_rc[mid].as_bytes()
                     } else {
@@ -1395,7 +1396,7 @@ fn simulate_one_sequence(
                     let consumed_ref = outcome.consumed_ref;
                     push_copy(outcome, mid, is_rc, &mut seq_bytes, &mut copies, &mut stats);
                     tr_emitted += emitted_len;
-                    if emitted_len > 0 {
+                    if emitted_len > 0 || consumed_ref > 0 {
                         append_or_merge_block(
                             &mut blocks,
                             b_start,
@@ -1414,10 +1415,6 @@ fn simulate_one_sequence(
                 for _ in 0..full_copies {
                     let mid = rng.sample_cdf(&cdf);
                     let is_rc = cfg.revcomp_prob > 0.0 && rng.next_f64() < cfg.revcomp_prob;
-                    if last_key != Some((mid, is_rc)) {
-                        pending_del = 0;
-                        last_key = Some((mid, is_rc));
-                    }
                     let tmpl = if is_rc {
                         motifs_rc[mid].as_bytes()
                     } else {
@@ -1429,7 +1426,7 @@ fn simulate_one_sequence(
                     let emitted_len = outcome.emitted.len();
                     let consumed_ref = outcome.consumed_ref;
                     push_copy(outcome, mid, is_rc, &mut seq_bytes, &mut copies, &mut stats);
-                    if emitted_len > 0 {
+                    if emitted_len > 0 || consumed_ref > 0 {
                         append_or_merge_block(
                             &mut blocks,
                             b_start,
@@ -1444,9 +1441,6 @@ fn simulate_one_sequence(
                 if frac > 1e-9 {
                     let mid = rng.sample_cdf(&cdf);
                     let is_rc = cfg.revcomp_prob > 0.0 && rng.next_f64() < cfg.revcomp_prob;
-                    if last_key != Some((mid, is_rc)) {
-                        pending_del = 0;
-                    }
                     let tmpl_full = if is_rc {
                         motifs_rc[mid].as_bytes()
                     } else {
@@ -1466,7 +1460,7 @@ fn simulate_one_sequence(
                     let emitted_len = outcome.emitted.len();
                     let consumed_ref = outcome.consumed_ref;
                     push_copy(outcome, mid, is_rc, &mut seq_bytes, &mut copies, &mut stats);
-                    if emitted_len > 0 {
+                    if emitted_len > 0 || consumed_ref > 0 {
                         append_or_merge_block(
                             &mut blocks,
                             b_start,
@@ -1804,11 +1798,16 @@ pub fn simulate_tr_to_files_rs(
         .map_err(|e| format!("Failed writing {}: {}", womut_path, e))?;
         for seq in &res.sequences {
             for b in &seq.blocks {
+                let out_start = if b.actual_length > 0 {
+                    b.start + start_offset
+                } else {
+                    b.start
+                };
                 writeln!(
                     womut,
                     "{}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{}\t{}",
                     seq.chrom,
-                    b.start + start_offset,
+                    out_start,
                     b.end,
                     b.motif_id,
                     b.motif,

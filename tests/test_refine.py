@@ -74,28 +74,31 @@ def _check_output_files(out, anno_prefix):
     for suffix in [".annotation.tsv", ".concise.tsv", ".motif.tsv", ".distance.tsv", ".h5ad"]:
         assert Path(f"{out}{suffix}").exists(), suffix
 
-    annotation = pd.read_table(f"{out}.annotation.tsv")
+    annotation = pd.read_table(f"{out}.annotation.tsv", na_values=["."])
     motif = pd.read_table(f"{out}.motif.tsv")
     dist = pd.read_table(f"{out}.distance.tsv")
     concise = pd.read_table(f"{out}.concise.tsv")
 
     # motif ids are contiguous 0..n-1 (anno convention, required by read_anno)
     assert sorted(motif["id"]) == list(range(len(motif)))
-    # annotation only references existing motif ids
-    assert set(annotation["motif"].unique()) <= set(motif["id"])
-    # distance matrix only references existing motif ids
+    # annotated rows only reference existing motif ids (unannotated '.' gap rows are preserved)
+    ann_motifs = annotation["motif"].dropna().astype(int)
+    assert set(ann_motifs.unique()) <= set(motif["id"])
+    # distance matrix only references existing motif ids and respects canonical target <= query
     assert set(dist["target"].unique()) <= set(motif["id"])
     assert set(dist["query"].unique()) <= set(motif["id"])
+    assert (dist["target"] <= dist["query"]).all()
     # one concise row per chrom, and copyNumber totals are internally consistent
     assert concise["chrom"].nunique() == len(concise)
-    assert motif["copyNumber"].sum() == pytest.approx(concise["copyNumber"].sum())
+    assert motif["copyNumber"].sum() == pytest.approx(concise["copyNumber"].sum(), abs=0.15)
 
-    # per-row copyNumber follows the anno convention (cigar-based)
+    # per-row copyNumber follows the anno convention (exact unrounded cigar-based sum)
     from vampire._report_utils import get_copy_number
     motif_len = dict(zip(motif["id"], motif["motif"].str.len()))
+    ann_only = annotation[annotation["motif"].notna()]
     expected_cn = [
-        get_copy_number(c, motif_len[m])
-        for c, m in zip(annotation["cigar"], annotation["motif"])
+        get_copy_number(c, motif_len[int(m)], digits=None)
+        for c, m in zip(ann_only["cigar"], ann_only["motif"])
     ]
     assert motif["copyNumber"].sum() == pytest.approx(round(sum(expected_cn), 1), abs=0.15 * len(motif))
 

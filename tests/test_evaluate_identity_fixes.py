@@ -211,8 +211,9 @@ class TestWindowMotifs:
     def test_worker_receives_only_window_rows(self):
         rows = [("AC", "+"), ("GT", "-")]
         seq, (motifs, directions) = get_motifs((0, rows, 2))
-        assert seq == "ACAC"
-        assert motifs == ["AC", "AC"]
+        # annotation.tsv stores sequences on the genomic forward strand regardless of orientation
+        assert seq == "ACGT"
+        assert motifs == ["AC", "GT"]
         assert directions == ["+", "-"]
 
     def test_short_window_is_skipped(self):

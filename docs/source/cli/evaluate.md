@@ -48,7 +48,7 @@ vampire evaluate -t 8 -p 90 -s results/locus_anno results/locus_eval
 
 Results are written with the provided `<output>` prefix (8 files total):
 
-- `<output>_raw_merged_distance.tsv` / `<output>_raw_merged.pdf` — Mean raw edit distance, strands merged per motif
-- `<output>_raw_separate_distance.tsv` / `<output>_raw_separate.pdf` — Mean raw edit distance, `+` and `-` strands separated
-- `<output>_normalized_merged_distance.tsv` / `<output>_normalized_merged.pdf` — Reference-distance-normalized edit distance (`|dist(copy, motif) - dist(assigned_motif, motif)|`), strands merged
-- `<output>_normalized_separate_distance.tsv` / `<output>_normalized_separate.pdf` — Reference-distance-normalized edit distance (`|dist(copy, motif) - dist(assigned_motif, motif)|`), strands separated
+- `<output>_raw_merged_distance.tsv` / `<output>_raw_merged.pdf` — Mean global cyclic edit distance (bp), strands merged per motif
+- `<output>_raw_separate_distance.tsv` / `<output>_raw_separate.pdf` — Mean global cyclic edit distance (bp), `+` and `-` strands separated
+- `<output>_normalized_merged_distance.tsv` / `<output>_normalized_merged.pdf` — Mean signed distance residual (`dist(copy, motif) - dist(assigned_motif, motif)`, bp; negative values highlight copies closer to another motif), strands merged
+- `<output>_normalized_separate_distance.tsv` / `<output>_normalized_separate.pdf` — Mean signed distance residual (`dist(copy, motif) - dist(assigned_motif, motif)`, bp), `+` and `-` strands separated

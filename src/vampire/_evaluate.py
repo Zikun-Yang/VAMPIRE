@@ -4,21 +4,22 @@ Input files (produced by ``vampire anno``):
     - <prefix>.annotation.tsv : chrom, length, start, end, motif(id), orientation, sequence, score, cigar
     - <prefix>.motif.tsv      : id, motif, copyNumber, label
 
-Rows are read once and every distinct sequence pair is aligned once; the four
-``(mode, strand_mode)`` matrices are then assembled from that cache instead of
-re-reading the TSVs and re-running edlib four times.
+Rows are read once and every distinct sequence pair is aligned once using
+Rust's phase-invariant global cyclic edit distance (``vampire._core.cyclic_edit_distance``);
+the four ``(mode, strand_mode)`` matrices are then assembled from that cache.
 
 Output files:
-    - <output>_{mode}_{strand_mode}_distance.tsv : mean edit-distance matrix (motif id labelled)
-    - <output>_{mode}_{strand_mode}.pdf          : clustered heatmap of the distance matrix
+    - <output>_{mode}_{strand_mode}_distance.tsv : mean cyclic edit-distance (``raw``) or
+      mean signed residual ``d_actual - d_ref`` (``normalized``) matrix
+    - <output>_{mode}_{strand_mode}.pdf          : clustered heatmap of the matrix
 """
 
 import logging
 import multiprocessing
+import re
 from pathlib import Path
 from typing import Any
 
-import edlib
 import matplotlib
 
 matplotlib.use("Agg")  # headless-safe
@@ -28,9 +29,11 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from scipy.cluster.hierarchy import leaves_list, linkage
+from scipy.spatial.distance import pdist
 from tqdm import tqdm
 
-from vampire._utils import canonicalize_motif_str, rc
+from vampire._core import cyclic_edit_distance
+from vampire._utils import rc
 
 Pool = multiprocessing.get_context("spawn").Pool
 
@@ -38,45 +41,29 @@ logger = logging.getLogger(__name__)
 
 NAN_VALUES = ["."]  # unannotated rows are written as "." by vampire anno
 
-# Above this motif length a full cyclic-rotation search is too expensive per
-# pair; the canonical rotation is used as a single representative instead.
-MAX_ROTATIONS = 64
-
-
-def _hw_distance(seq_a: str, seq_b: str) -> int:
-    """Plain infix (HW) edit distance."""
-    if seq_a == seq_b:
-        return 0
-    return edlib.align(seq_a, seq_b, mode="HW", task="distance")["editDistance"]
-
 
 def rotational_distance(seq: str, motif: str) -> int:
-    """Infix edit distance between ``seq`` and any cyclic rotation of ``motif``.
+    """Global phase-invariant cyclic edit distance between ``seq`` and ``motif``.
 
-    Two copies of the same tandem repeat that start at a different phase are the
-    same repeat; rotating the reference motif before aligning makes the score
-    phase-invariant instead of penalising a shifted reading frame.
+    Uses Rust's ``cyclic_edit_distance`` (exact full-rotation search for short
+    motifs and 5-mer offset voting for arbitrarily long motifs), ensuring
+    symmetry and rotation invariance for all motif lengths (including 69 bp
+    VNTRs and 171+ bp centromeric satellites).
     """
-    n = len(motif)
-    if n <= 1:
-        return _hw_distance(seq, motif)
-    if n > MAX_ROTATIONS:
-        return _hw_distance(seq, canonicalize_motif_str(motif))
-    best = None
-    for rotation in dict.fromkeys(motif[r:] + motif[:r] for r in range(n)):
-        distance = _hw_distance(seq, rotation)
-        if best is None or distance < best:
-            best = distance
-            if best == 0:
-                break
-    return best
+    if seq == motif:
+        return 0
+    dist, _ = cyclic_edit_distance(motif, seq)
+    return int(dist)
 
 
 def calculate_dist(task: tuple) -> list:
-    """Edit distances between one annotated copy and every reference motif.
+    """Cyclic edit distances between one annotated copy and every reference motif.
 
-    ``normalized`` mode subtracts the distance of the assigned reference motif,
-    highlighting copies that are closer to a different reference motif.
+    ``raw`` mode returns ``d(actual, motif_j)``.
+    ``normalized`` mode returns the signed residual ``d(actual, motif_j) - d(ref, motif_j)``:
+    negative values highlight copies closer to motif ``j`` than their assigned
+    reference consensus is (merge/reassignment candidates); positive values
+    indicate copies diverged farther from motif ``j``.
     """
     actual_motif, ref_motif, annotated_motif, mode = task
     result = [actual_motif, ref_motif]
@@ -84,7 +71,7 @@ def calculate_dist(task: tuple) -> list:
         dist_actual = rotational_distance(actual_motif, motif)
         if mode == "normalized":
             dist_ref = rotational_distance(ref_motif, motif)
-            result.append(abs(dist_actual - dist_ref))
+            result.append(dist_actual - dist_ref)
         else:
             result.append(dist_actual)
     return result
@@ -96,8 +83,17 @@ def _distance_task(pair: tuple) -> tuple:
 
 
 def _pair_key(seq: str, motif: str) -> tuple:
-    """Cache key: the motif is always the rotated side, so the order matters."""
-    return (seq, motif)
+    """Canonical unordered cache key (cyclic edit distance is symmetric)."""
+    return (seq, motif) if seq <= motif else (motif, seq)
+
+
+def _label_sort_key(label: str) -> tuple[int, int, str]:
+    """Sort motif labels numerically (0, 1, 2, ..., 10) with '+' before '-'."""
+    m = re.match(r"^(\d+)([+-]?)$", str(label))
+    if m:
+        strand_rank = 0 if m.group(2) in ("", "+") else 1
+        return (int(m.group(1)), strand_rank, str(label))
+    return (10**9, 0, str(label))
 
 
 def read_inputs(prefix: str) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -121,8 +117,7 @@ def prepare_view(
     Returns ``(annotation, ref_entries)`` where ``annotation`` carries
     ``sequence``, ``motif`` (reference sequence on the compared strand), and
     ``ref_label`` (unique motif-id / strand label), and ``ref_entries`` is the
-    ordered list of ``(label, motif_seq)`` pairs (avoiding collisions when a
-    motif is palindromic or two distinct motif IDs are reverse complements).
+    ordered list of ``(label, motif_seq)`` pairs.
     """
     annotation = annotation.copy()
 
@@ -143,24 +138,27 @@ def prepare_view(
     else:
         annotation["ref_label"] = motif_ids.astype(str)
 
-    # ordered reference entries (label, seq); deduplicated by label
+    # ordered reference entries (label, seq); only include observed (motif, strand) labels in separate mode
     ref_entries: list[tuple[str, str]] = []
     seen_labels: set[str] = set()
+    observed_labels = set(annotation["ref_label"].unique().tolist())
     for _, row in motif.iterrows():
         mid = int(row["id"])
         mseq = row["motif"]
-        lbl = f"{mid}+" if strand_mode == "separate" else f"{mid}"
-        if lbl not in seen_labels:
-            seen_labels.add(lbl)
-            ref_entries.append((lbl, mseq))
+        if strand_mode == "separate":
+            for ori, seq_ori in (("+", mseq), ("-", rc(mseq))):
+                lbl = f"{mid}{ori}"
+                if lbl in observed_labels and lbl not in seen_labels:
+                    seen_labels.add(lbl)
+                    ref_entries.append((lbl, seq_ori))
+        else:
+            lbl = f"{mid}"
+            if lbl in observed_labels and lbl not in seen_labels:
+                seen_labels.add(lbl)
+                ref_entries.append((lbl, mseq))
 
     minus_mask = annotation["orientation"] == "-"
     if strand_mode == "separate":
-        for mid in motif_ids.loc[minus_mask].unique():
-            lbl = f"{int(mid)}-"
-            if lbl not in seen_labels:
-                seen_labels.add(lbl)
-                ref_entries.append((lbl, rc(id2motif[int(mid)])))
         annotation.loc[minus_mask, "motif"] = annotation.loc[minus_mask, "motif"].apply(rc)
     else:
         annotation.loc[minus_mask, "sequence"] = annotation.loc[minus_mask, "sequence"].apply(rc)
@@ -169,7 +167,7 @@ def prepare_view(
 
 
 def _collect_pairs(view: pd.DataFrame, ref_entries: list[tuple[str, str]]) -> set[tuple]:
-    """Every (sequence, reference motif) pair needed to encode this view."""
+    """Every unique unordered (sequence, reference motif) pair needed to encode this view."""
     pairs: set[tuple] = set()
     sequences = set(view["motif"].unique().tolist()) | set(view["sequence"].unique().tolist())
     ref_seqs = list(dict.fromkeys(seq for _, seq in ref_entries))
@@ -177,6 +175,19 @@ def _collect_pairs(view: pd.DataFrame, ref_entries: list[tuple[str, str]]) -> se
         for m in ref_seqs:
             pairs.add(_pair_key(seq, m))
     return pairs
+
+
+def _adaptive_heatmap_layout(n: int, show_distance: bool) -> tuple[tuple[float, float], float, float]:
+    """Choose readable figure size, annotation font size, and tick font size for N motifs."""
+    if show_distance:
+        cell_in = 0.70 if n <= 12 else (0.58 if n <= 25 else 0.52)
+        annot_fs = 8.0 if n <= 12 else (6.5 if n <= 25 else 5.5)
+    else:
+        cell_in = 0.65 if n <= 12 else (0.45 if n <= 25 else 0.34)
+        annot_fs = 6.0
+    tick_fs = 9.0 if n <= 20 else (7.5 if n <= 35 else 6.5)
+    side = max(6.5, min(32.0, n * cell_in + 2.8))
+    return (side + 1.4, side), annot_fs, tick_fs
 
 
 def run_evaluate(cfg: dict[str, Any]) -> None:
@@ -209,7 +220,7 @@ def run_evaluate(cfg: dict[str, Any]) -> None:
     for strand_mode in strand_modes:
         views[strand_mode] = prepare_view(annotation, motif, strand_mode)
 
-    # one alignment pass over the union of all (sequence, motif) pairs
+    # one alignment pass over the union of all unique unordered pairs
     pairs: set[tuple] = set()
     for strand_mode in strand_modes:
         view, ref_entries = views[strand_mode]
@@ -217,7 +228,8 @@ def run_evaluate(cfg: dict[str, Any]) -> None:
     pair_list = sorted(pairs)
     logger.info(f"evaluate: {len(pair_list)} unique sequence pairs to align")
 
-    if threads > 1 and len(pair_list) > 1:
+    # Rust cyclic_edit_distance is sub-millisecond per pair; only spawn workers for large workloads
+    if threads > 1 and len(pair_list) >= 5000:
         chunksize = max(1, len(pair_list) // max(1, threads * 4))
         with Pool(processes=threads) as pool:
             alignments = list(
@@ -229,7 +241,7 @@ def run_evaluate(cfg: dict[str, Any]) -> None:
             )
     else:
         alignments = [_distance_task(pair) for pair in pair_list]
-    dist_cache: dict[tuple, int] = {(a, b): d for a, b, d in alignments}
+    dist_cache: dict[tuple, int] = {_pair_key(a, b): d for a, b, d in alignments}
 
     for mode in ["raw", "normalized"]:
         for strand_mode in strand_modes:
@@ -251,18 +263,20 @@ def run_evaluate(cfg: dict[str, Any]) -> None:
                     d_actual = dist_cache[_pair_key(actual, m_seq)]
                     if mode == "normalized":
                         d_ref = dist_cache[_pair_key(ref_seq, m_seq)]
-                        row.append(abs(d_actual - d_ref))
+                        row.append(d_actual - d_ref)
                     else:
                         row.append(d_actual)
                 values.append(row)
             stats = pd.DataFrame(values, columns=["actual_motif", "ref_motif"] + ref_labels)
 
-            # get average distances
-            average_dist = stats.groupby("ref_motif")[ref_labels].mean().reset_index()
-
-            # set row and column same
-            rownames = average_dist["ref_motif"].to_list()
-            average_dist = average_dist.loc[:, ["ref_motif"] + rownames]
+            # get average distances ordered numerically by motif id
+            average_dist = stats.groupby("ref_motif", sort=False)[ref_labels].mean().reset_index()
+            ordered_labels = sorted(average_dist["ref_motif"].tolist(), key=_label_sort_key)
+            average_dist = (
+                average_dist.set_index("ref_motif")
+                .loc[ordered_labels, ordered_labels]
+                .reset_index()
+            )
 
             # ------------------------------------------------------------
             # save distance matrix
@@ -277,45 +291,68 @@ def run_evaluate(cfg: dict[str, Any]) -> None:
             # plot clustered heatmap
             # ------------------------------------------------------------
             data_matrix = average_dist.values.astype(float)
-            if mode == "normalized":
-                data_matrix = np.abs(data_matrix)
 
-            # cluster by row (linkage requires >= 2 observations)
+            # cluster row profiles using explicit condensed Euclidean pdist (avoids ClusterWarning)
             if data_matrix.shape[0] > 1:
-                row_linkage = linkage(data_matrix, method="ward", metric="euclidean")
-                row_order = leaves_list(row_linkage)
+                row_pdist = pdist(data_matrix, metric="euclidean")
+                if np.all(row_pdist == 0):
+                    row_order = np.arange(data_matrix.shape[0])
+                else:
+                    row_linkage = linkage(row_pdist, method="ward")
+                    row_order = leaves_list(row_linkage)
             else:
                 row_order = np.arange(data_matrix.shape[0])
 
             # set columns index same as row's
             clustered_data = data_matrix[row_order, :][:, row_order]
 
-            # get labels
             row_labels = average_dist.index[row_order].tolist()
             col_labels = row_labels
 
-            # plot
-            vmax = max(1, np.percentile(data_matrix, percentage))  # set vmax
-            plt.figure(figsize=(12, 8))
-            cmap = "Reds" if mode == "normalized" else "Reds_r"
+            figsize, annot_fs, tick_fs = _adaptive_heatmap_layout(
+                clustered_data.shape[0], show_distance
+            )
+            fig, ax = plt.subplots(figsize=figsize)
+            if mode == "normalized":
+                vlim = max(1.0, float(np.percentile(np.abs(data_matrix), percentage)))
+                vmin, vmax = -vlim, vlim
+                cmap = "RdBu_r"
+                cbar_kws = {
+                    "label": "Mean Distance Residual (d_actual - d_ref, bp)",
+                    "extend": "both",
+                }
+                title = f"Signed Distance Residual Heatmap (normalized, dir {strand_mode})"
+            else:
+                vmin = 0.0
+                vmax = max(1.0, float(np.percentile(data_matrix, percentage)))
+                cmap = "Reds_r"
+                cbar_kws = {
+                    "label": "Mean Cyclic Edit Distance (bp)",
+                    "extend": "max",
+                }
+                title = f"Average Cyclic Edit Distance Heatmap (raw, dir {strand_mode})"
+
             sns.heatmap(
                 clustered_data,
-                vmin=0,
+                ax=ax,
+                vmin=vmin,
                 vmax=vmax,
+                center=0.0 if mode == "normalized" else None,
                 cmap=cmap,
                 annot=show_distance,
                 fmt=".2f",
                 xticklabels=col_labels,
                 yticklabels=row_labels,
-                cbar_kws={"label": "Mean Edit Distance"},
+                cbar_kws=cbar_kws,
                 square=True,
-                annot_kws={"fontsize": 6},
+                annot_kws={"fontsize": annot_fs},
             )
-            plt.title(f"Average Edit Distance Heatmap ({mode} distance, dir {strand_mode})")
-            plt.xlabel("Reference Motif")
-            plt.ylabel("Actual Motif")
-            plt.tight_layout()
+            ax.tick_params(axis="both", labelsize=tick_fs)
+            ax.set_title(title)
+            ax.set_xlabel("Reference Motif")
+            ax.set_ylabel("Actual Motif")
+            fig.tight_layout()
             pdf_path = f"{output}_{mode}_{strand_mode}.pdf"
-            plt.savefig(pdf_path, dpi=300)
-            plt.close()
+            fig.savefig(pdf_path, dpi=300)
+            plt.close(fig)
             logger.info(f"Wrote {pdf_path}")

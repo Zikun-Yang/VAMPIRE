@@ -6,6 +6,7 @@ Both subcommands consume the output of ``vampire anno``; each test first runs
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -85,8 +86,11 @@ class TestEvaluate:
                 # square matrix with identical row/column labels
                 assert mat.shape[0] == mat.shape[1]
                 assert list(map(str, mat.index)) == list(map(str, mat.columns))
-                # edit distances are non-negative
-                assert (mat.to_numpy(dtype=float) >= 0).all()
+                # raw edit distances are non-negative; normalized residuals are finite signed floats
+                vals = mat.to_numpy(dtype=float)
+                assert np.isfinite(vals).all()
+                if mode == "raw":
+                    assert (vals >= 0).all()
 
 
 class TestIdentity:

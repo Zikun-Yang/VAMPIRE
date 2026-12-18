@@ -1,0 +1,488 @@
+"""First-principles mathematical & scientific regression tests for auxiliary CLIs.
+
+Directly verifies the mathematical invariants fixed across:
+  - ``vampire generator``: HOR/interleaved empty-copy accounting, cross-monomer
+    deletion balance, zero-ref-base phantom-copy guard, block adjacency.
+  - ``vampire evaluate``: >64 bp cyclic distance (WDR7 69 bp), unequal-length
+    symmetry (no HW false 0.0), signed normalized residuals, numeric label sorting.
+  - ``vampire refine``: >64 bp cyclic merge without strand flips, '.' gap
+    preservation & 100% FASTA reconstruction, partial-copy preservation, exact
+    similarity threshold without IEEE-754 truncation, canonical distance.tsv,
+    multiple REPLACE to same target, strand-specific DELETE, palindromic ties.
+  - ``vampire identity``: anti-self-flank leakage on adjacent & partial windows,
+    HW->NW terminal SNV accuracy, smooth HOR phase alignment, true genomic
+    coordinates in raw vs invert modes, and --min-indel/--max-indel=-1 semantics.
+"""
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from vampire._core import simulate_tr
+from vampire._evaluate import rotational_distance, run_evaluate
+from vampire._identity import _align_query_to_target, run_identity
+from vampire._refine import parse_and_validate_actions, run_refine
+from vampire._utils import rc
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+# ---------------------------------------------------------------------------
+# 1. vampire generator
+# ---------------------------------------------------------------------------
+
+
+class TestGeneratorFirstPrinciples:
+    def test_hor_and_interleaved_preserve_empty_copies_in_blocks(self):
+        for mode in ("hor", "interleaved"):
+            res = simulate_tr(
+                ["GGC", "GGT"],
+                mode=mode,
+                copy_number=1000.0,
+                del_rate=0.5,
+                indel_ext_prob=0.6,
+                seed=42,
+            )
+            seq = res.sequences[0]
+            assert seq.stats.n_empty_copies > 0
+            total_cn = sum(b.copy_number for b in seq.blocks)
+            total_ref = sum(b.ref_length for b in seq.blocks)
+            assert total_cn == pytest.approx(1000.0, abs=1e-6)
+            assert total_ref == 3000
+
+    def test_hor_cross_monomer_deletion_length_stays_balanced(self):
+        res = simulate_tr(
+            ["GGC", "GGT"],
+            mode="hor",
+            copy_number=40000.0,
+            ins_rate=0.02,
+            del_rate=0.02,
+            indel_ext_prob=0.75,
+            seed=7,
+        )
+        st = res.stats
+        mean_ins = st.n_ins_bases / st.n_ins_events
+        mean_del = st.n_del_bases / st.n_del_events
+        # Theoretical geometric mean is 1/(1-0.75) = 4.0 bp; both ins & del must match closely
+        assert abs(mean_ins - 4.0) < 0.35
+        assert abs(mean_del - 4.0) < 0.35
+        # Symmetric ins/del rates must stay length-balanced within ~1.5%
+        assert abs(st.tr_length - st.n_ref_bases) / st.n_ref_bases < 0.015
+
+    def test_no_zero_ref_base_phantom_copy_in_length_mode(self):
+        for seed in range(20):
+            res = simulate_tr(
+                ["ACGTACGT"],
+                length=81,
+                mode="hor",
+                ins_rate=0.3,
+                indel_ext_prob=0.5,
+                seed=seed,
+            )
+            seq = res.sequences[0]
+            assert len(seq.sequence) == 81
+            for b in seq.blocks:
+                assert b.ref_length > 0
+                assert b.copy_number > 0.0
+
+    def test_block_mode_no_adjacent_duplicate_on_tiny_length(self):
+        for seed in range(20):
+            res = simulate_tr(
+                ["ACGTAC", "TGCATG"],
+                mode="block",
+                blocks=4,
+                length=10,
+                seed=seed,
+            )
+            mids = [b.motif_id for b in res.sequences[0].blocks]
+            for a, b in zip(mids, mids[1:]):
+                assert a != b, f"adjacent duplicate block in seed={seed}: {mids}"
+
+
+# ---------------------------------------------------------------------------
+# 2. vampire evaluate
+# ---------------------------------------------------------------------------
+
+
+class TestEvaluateFirstPrinciples:
+    def test_long_motif_cyclic_rotation_invariance_over_64bp(self, tmp_path):
+        # 69-bp WDR7-like motifs differing by only 2 SNPs, phase-shifted by 14 bp
+        m0 = "AATAGGGATATGTGAGCTATGATAGTTATGTCCCTTATAGAATTTCACATATCCCTATTCTCAGACAGG"
+        m1_base = "AATAGGGATATGTGAGCTATGATAGTTATGTCCCTTATAGAATTTCACATATCCCTATTCTCAGGCAGG"
+        # shift m1 by 14 bp and add 1 more SNP -> true cyclic dist = 2
+        m1_rot = m1_base[14:] + m1_base[:14]
+        assert rotational_distance(m0, m0[20:] + m0[:20]) == 0
+        assert rotational_distance(m0, m1_rot) == 1
+        assert rotational_distance(m1_rot, m0) == 1
+
+        # Unequal lengths (2 bp vs 69 bp) must be symmetric (67 in BOTH directions, never 0)
+        assert rotational_distance("AA", m0) == 67
+        assert rotational_distance(m0, "AA") == 67
+
+        # Build synthetic anno prefix and run evaluate
+        prefix = tmp_path / "wdr7_syn"
+        pd.DataFrame(
+            [
+                {"id": 0, "motif": m0, "copyNumber": 2.0, "label": "UNKNOWN"},
+                {"id": 1, "motif": m1_rot, "copyNumber": 2.0, "label": "UNKNOWN"},
+                {"id": 2, "motif": "AA", "copyNumber": 1.0, "label": "UNKNOWN"},
+            ]
+        ).to_csv(f"{prefix}.motif.tsv", sep="\t", index=False)
+        pd.DataFrame(
+            [
+                {"chrom": "s1", "length": 278, "start": 1, "end": 69, "motif": 0, "orientation": "+", "sequence": m0[10:] + m0[:10], "score": 138, "cigar": "69=/"},
+                {"chrom": "s1", "length": 278, "start": 70, "end": 138, "motif": 0, "orientation": "+", "sequence": m0[25:] + m0[:25], "score": 138, "cigar": "69=/"},
+                {"chrom": "s1", "length": 278, "start": 139, "end": 207, "motif": 1, "orientation": "+", "sequence": m1_base, "score": 138, "cigar": "69=/"},
+                {"chrom": "s1", "length": 278, "start": 208, "end": 276, "motif": 1, "orientation": "+", "sequence": m1_rot, "score": 138, "cigar": "69=/"},
+                {"chrom": "s1", "length": 278, "start": 277, "end": 278, "motif": 2, "orientation": "+", "sequence": "AA", "score": 4, "cigar": "2=/"},
+            ]
+        ).to_csv(f"{prefix}.annotation.tsv", sep="\t", index=False)
+
+        out = tmp_path / "eval_out"
+        run_evaluate({"prefix": str(prefix), "output": str(out), "threads": 1, "show_distance": True})
+
+        raw_m = pd.read_table(f"{out}_raw_merged_distance.tsv", index_col=0)
+        raw_m.index = raw_m.index.astype(str)
+        assert raw_m.loc["0", "0"] == 0.0
+        assert raw_m.loc["1", "1"] == 0.0
+        assert raw_m.loc["0", "1"] == 1.0
+        assert raw_m.loc["1", "0"] == 1.0
+        assert raw_m.loc["2", "0"] == 67.0
+        assert raw_m.loc["0", "2"] == 67.0
+
+        # Signed normalized matrix: exact cyclic copies must give 0.0 everywhere
+        norm_m = pd.read_table(f"{out}_normalized_merged_distance.tsv", index_col=0)
+        assert np.allclose(norm_m.to_numpy(dtype=float), 0.0)
+
+    def test_normalized_preserves_negative_sign_for_misassigned_copy(self, tmp_path):
+        # Motif 0 = AAAAAA, Motif 1 = CCCCCC; copy assigned to 0 is actually "CCCCCC" -> d_actual(copy, 1) - d_ref(0, 1) = 0 - 6 = -6
+        prefix = tmp_path / "signed"
+        pd.DataFrame(
+            [
+                {"id": 0, "motif": "AAAAAA", "copyNumber": 1.0, "label": "UNKNOWN"},
+                {"id": 1, "motif": "CCCCCC", "copyNumber": 1.0, "label": "UNKNOWN"},
+            ]
+        ).to_csv(f"{prefix}.motif.tsv", sep="\t", index=False)
+        pd.DataFrame(
+            [
+                {"chrom": "s1", "length": 12, "start": 1, "end": 6, "motif": 0, "orientation": "+", "sequence": "CCCCCC", "score": 0, "cigar": "6X/"},
+                {"chrom": "s1", "length": 12, "start": 7, "end": 12, "motif": 1, "orientation": "+", "sequence": "CCCCCC", "score": 12, "cigar": "6=/"},
+            ]
+        ).to_csv(f"{prefix}.annotation.tsv", sep="\t", index=False)
+
+        out = tmp_path / "eval_signed"
+        run_evaluate({"prefix": str(prefix), "output": str(out), "threads": 1})
+        norm_m = pd.read_table(f"{out}_normalized_merged_distance.tsv", index_col=0)
+        norm_m.index = norm_m.index.astype(str)
+        assert norm_m.loc["0", "1"] == -6.0
+        assert norm_m.loc["0", "0"] == 6.0
+
+
+# ---------------------------------------------------------------------------
+# 3. vampire refine
+# ---------------------------------------------------------------------------
+
+
+class TestRefineFirstPrinciples:
+    def _write_synthetic_anno(self, prefix: Path, motif_rows: list[dict], anno_rows: list[dict]):
+        pd.DataFrame(motif_rows).to_csv(f"{prefix}.motif.tsv", sep="\t", index=False)
+        pd.DataFrame(anno_rows).to_csv(f"{prefix}.annotation.tsv", sep="\t", index=False, na_rep=".")
+        pd.DataFrame(
+            [{"target": 0, "query": 0, "distance": 0, "is_rc": False}]
+        ).to_csv(f"{prefix}.distance.tsv", sep="\t", index=False)
+
+    def test_refine_long_69bp_merge_preserves_plus_strand_and_partial_copies(self, tmp_path):
+        m0 = "AATAGGGATATGTGAGCTATGATAGTTATGTCCCTTATAGAATTTCACATATCCCTATTCTCAGACAGG"
+        m1_raw = "AATAGGGATATGTGAGCTATGATAGTTATGTCCCTTATAGAATTTCACATATCCCTATTCTCAGGCAGG"
+        m1 = m1_raw[14:] + m1_raw[:14]  # phase-shifted 69-bp motif (dist=1)
+        partial_m0 = m0[:25]  # boundary partial copy of winning motif 0
+
+        prefix = tmp_path / "wdr7_merge"
+        self._write_synthetic_anno(
+            prefix,
+            [
+                {"id": 0, "motif": m0, "copyNumber": 2.4, "label": "UNKNOWN"},
+                {"id": 1, "motif": m1, "copyNumber": 1.0, "label": "UNKNOWN"},
+            ],
+            [
+                {"chrom": "s1", "length": 232, "start": 1, "end": 69, "motif": 0, "orientation": "+", "sequence": m0, "score": 138, "cigar": "69=/"},
+                {"chrom": "s1", "length": 232, "start": 70, "end": 138, "motif": 0, "orientation": "+", "sequence": m0, "score": 138, "cigar": "69=/"},
+                {"chrom": "s1", "length": 232, "start": 139, "end": 207, "motif": 1, "orientation": "+", "sequence": m1, "score": 138, "cigar": "69=/"},
+                {"chrom": "s1", "length": 232, "start": 208, "end": 232, "motif": 0, "orientation": "+", "sequence": partial_m0, "score": 50, "cigar": "25="},
+            ],
+        )
+        act = tmp_path / "act.tsv"
+        act.write_text("0,1\tMERGE\n")
+        out = tmp_path / "out"
+        run_refine(
+            {
+                "prefix": str(prefix),
+                "action": str(act),
+                "out": str(out),
+                "threads": 1,
+                "annotation_min_similarity": 0.9,
+                "skip_h5ad": False,
+            }
+        )
+        ann = pd.read_table(f"{out}.annotation.tsv", na_values=["."])
+        # All 4 copies retained on '+' strand (no false '-' flip, no dropped partial copy!)
+        assert ann["motif"].notna().all()
+        assert (ann["orientation"] == "+").all()
+        assert (ann["score"] > 0).all()
+        # Partial copy kept exact cigar without trailing '/'
+        assert ann.iloc[-1]["cigar"] == "25="
+        assert "".join(ann["sequence"]) == m0 + m0 + m1 + partial_m0
+
+    def test_refine_preserves_unannotated_dots_and_marks_rejected_as_N_gaps(self, tmp_path):
+        prefix = tmp_path / "gaps"
+        self._write_synthetic_anno(
+            prefix,
+            [
+                {"id": 0, "motif": "AAAAAA", "copyNumber": 1.0, "label": "UNKNOWN"},
+                {"id": 1, "motif": "CCCCCC", "copyNumber": 1.0, "label": "UNKNOWN"},
+            ],
+            [
+                {"chrom": "s1", "length": 18, "start": 1, "end": 3, "motif": ".", "orientation": ".", "sequence": "TTT", "score": 0, "cigar": "3N"},
+                {"chrom": "s1", "length": 18, "start": 4, "end": 9, "motif": 0, "orientation": "+", "sequence": "AAAAAA", "score": 12, "cigar": "6=/"},
+                {"chrom": "s1", "length": 18, "start": 10, "end": 15, "motif": 1, "orientation": "+", "sequence": "CCCCCC", "score": 12, "cigar": "6=/"},
+                {"chrom": "s1", "length": 18, "start": 16, "end": 18, "motif": ".", "orientation": ".", "sequence": "GGG", "score": 0, "cigar": "3N"},
+            ],
+        )
+        act = tmp_path / "act.tsv"
+        act.write_text("1,0\tREPLACE\n")
+        out = tmp_path / "out"
+        run_refine(
+            {
+                "prefix": str(prefix),
+                "action": str(act),
+                "out": str(out),
+                "threads": 1,
+                "annotation_min_similarity": 0.6,
+                "skip_h5ad": False,
+            }
+        )
+        ann = pd.read_table(f"{out}.annotation.tsv", na_values=["."])
+        concise = pd.read_table(f"{out}.concise.tsv")
+        # Full 18-bp sequence & coordinates preserved verbatim
+        assert "".join(ann["sequence"]) == "TTTAAAAAACCCCCCGGG"
+        assert concise.iloc[0]["start"] == 1 and concise.iloc[0]["end"] == 18
+        # Rejected CCCCCC converted into 6N unannotated gap row
+        assert pd.isna(ann.iloc[2]["motif"])
+        assert ann.iloc[2]["cigar"] == "6N"
+        assert concise.iloc[0]["cigar"] == "3N6=/6N3N"
+
+    def test_refine_exact_boundary_similarity_no_ieee754_truncation(self, tmp_path):
+        # 10-bp motif with 2 SNPs -> exact 0.80 similarity; must pass --annotation-min-similarity 0.8
+        prefix = tmp_path / "ieee"
+        self._write_synthetic_anno(
+            prefix,
+            [
+                {"id": 0, "motif": "ACGTACGTAC", "copyNumber": 1.0, "label": "UNKNOWN"},
+                {"id": 1, "motif": "ACGTACGTGC", "copyNumber": 1.0, "label": "UNKNOWN"},
+            ],
+            [
+                {"chrom": "s1", "length": 20, "start": 1, "end": 10, "motif": 0, "orientation": "+", "sequence": "ACGTACGTAC", "score": 20, "cigar": "10=/"},
+                {"chrom": "s1", "length": 20, "start": 11, "end": 20, "motif": 1, "orientation": "+", "sequence": "ACGTACGTTT", "score": 10, "cigar": "8=2X/"},
+            ],
+        )
+        act = tmp_path / "act.tsv"
+        act.write_text("1,0\tREPLACE\n")
+        out = tmp_path / "out"
+        run_refine(
+            {
+                "prefix": str(prefix),
+                "action": str(act),
+                "out": str(out),
+                "threads": 1,
+                "annotation_min_similarity": 0.8,
+                "skip_h5ad": True,
+            }
+        )
+        ann = pd.read_table(f"{out}.annotation.tsv", na_values=["."])
+        assert ann["motif"].notna().all()
+
+    def test_refine_allows_multiple_replace_to_same_target_and_strand_delete(self, tmp_path):
+        # Multiple REPLACE pointing to motif 0 must be accepted
+        df = pd.DataFrame({"source": ["1,0", "2,0"], "action": ["REPLACE", "REPLACE"]})
+        actions = parse_and_validate_actions(df)
+        assert len(actions) == 2
+
+        # Strand-specific 0+ DELETE on single-motif locus with 0+ and 0- reassigns to 0-
+        prefix = tmp_path / "strand_del"
+        self._write_synthetic_anno(
+            prefix,
+            [{"id": 0, "motif": "AAAACG", "copyNumber": 2.0, "label": "UNKNOWN"}],
+            [
+                {"chrom": "s1", "length": 12, "start": 1, "end": 6, "motif": 0, "orientation": "+", "sequence": "CGTTTT", "score": 0, "cigar": "6X/"},
+                {"chrom": "s1", "length": 12, "start": 7, "end": 12, "motif": 0, "orientation": "-", "sequence": "CGTTTT", "score": 12, "cigar": "6=/"},
+            ],
+        )
+        act = tmp_path / "act.tsv"
+        act.write_text("0+\tDELETE\n")
+        out = tmp_path / "out"
+        run_refine(
+            {
+                "prefix": str(prefix),
+                "action": str(act),
+                "out": str(out),
+                "threads": 1,
+                "annotation_min_similarity": 0.8,
+                "skip_h5ad": True,
+            }
+        )
+        ann = pd.read_table(f"{out}.annotation.tsv", na_values=["."])
+        assert (ann["orientation"] == "-").all()
+
+
+# ---------------------------------------------------------------------------
+# 4. vampire identity
+# ---------------------------------------------------------------------------
+
+
+class TestIdentityFirstPrinciples:
+    def _write_anno_tsv(self, prefix: Path, rows: list[dict]):
+        pd.DataFrame(rows).to_csv(f"{prefix}.annotation.tsv", sep="\t", index=False)
+
+    def _read_bed(self, path: Path) -> pd.DataFrame:
+        cols = [
+            "query_name", "query_start", "query_end",
+            "reference_name", "reference_start", "reference_end",
+            "perID_by_events",
+        ]
+        return pd.read_table(path, comment="#", header=None, names=cols)
+
+    def test_no_adjacent_or_partial_flank_self_leakage(self, tmp_path):
+        # Part A: 2 adjacent unrelated windows W0 = A*100, W1 = C*100 -> must be exact 0.0% (no self-flank leakage!)
+        rows_2 = []
+        pos = 1
+        for _ in range(10):
+            rows_2.append({"chrom": "c2", "length": 200, "start": pos, "end": pos + 9, "motif": 0, "orientation": "+", "sequence": "A" * 10, "score": 20, "cigar": "10=/"})
+            pos += 10
+        for _ in range(10):
+            rows_2.append({"chrom": "c2", "length": 200, "start": pos, "end": pos + 9, "motif": 1, "orientation": "+", "sequence": "C" * 10, "score": 20, "cigar": "10=/"})
+            pos += 10
+        prefix2 = tmp_path / "leak2"
+        self._write_anno_tsv(prefix2, rows_2)
+        run_identity({"prefix": str(prefix2), "output": str(tmp_path / "id2"), "window_size": 10, "threads": 1, "mode": "raw", "min_indel": 1})
+        bed2 = self._read_bed(tmp_path / "id2_c2.bed")
+        assert bed2[(bed2["query_start"] == 0) & (bed2["reference_start"] == 100)]["perID_by_events"].iloc[0] == pytest.approx(0.0)
+
+        # Part B: 3 windows W0 = A*100, W1 = C*100, W2 = A*50 (partial tail)
+        # W1 vs W2 must NOT match W0's flank inside W1_ext (must be 0.0%, was 100% before fix!)
+        rows = []
+        pos = 1
+        for _ in range(10):
+            rows.append({"chrom": "c1", "length": 250, "start": pos, "end": pos + 9, "motif": 0, "orientation": "+", "sequence": "A" * 10, "score": 20, "cigar": "10=/"})
+            pos += 10
+        for _ in range(10):
+            rows.append({"chrom": "c1", "length": 250, "start": pos, "end": pos + 9, "motif": 1, "orientation": "+", "sequence": "C" * 10, "score": 20, "cigar": "10=/"})
+            pos += 10
+        for _ in range(5):
+            rows.append({"chrom": "c1", "length": 250, "start": pos, "end": pos + 9, "motif": 0, "orientation": "+", "sequence": "A" * 10, "score": 20, "cigar": "10=/"})
+            pos += 10
+
+        prefix = tmp_path / "leak"
+        self._write_anno_tsv(prefix, rows)
+        out = tmp_path / "id"
+        run_identity({"prefix": str(prefix), "output": str(out), "window_size": 10, "threads": 1, "mode": "raw", "min_indel": 1})
+
+        bed = self._read_bed(tmp_path / "id_c1.bed")
+        w0_w1 = bed[(bed["query_start"] == 0) & (bed["reference_start"] == 100)]["perID_by_events"].iloc[0]
+        w1_w2 = bed[(bed["query_start"] == 100) & (bed["reference_start"] == 200)]["perID_by_events"].iloc[0]
+        w0_w2 = bed[(bed["query_start"] == 0) & (bed["reference_start"] == 200)]["perID_by_events"].iloc[0]
+        assert w1_w2 == pytest.approx(0.0)
+        assert w0_w1 <= 25.0  # at most the 20-bp W2 flank at W1's right boundary, never 98-100% self-leakage
+        assert w0_w2 == pytest.approx(100.0)
+
+    def test_terminal_snvs_not_swallowed_by_hw_mode(self):
+        # 2/10 terminal SNVs -> must be exact 80.0%, NOT 100%
+        ident = _align_query_to_target("ACGTACGTAC", "ACGTACGTTT", 0, 10, 0, 0)
+        assert ident == pytest.approx(80.0)
+
+    def test_shifted_hor_preserves_smooth_100_percent_identity(self, tmp_path):
+        # 3-monomer HOR tiled 20 times (60 copies), window_size=10 -> adjacent windows are phase-shifted (10 % 3 = 1)
+        monomers = ["AACGTTGCAC", "GGTCAATGCT", "TTAGCGATCA"]
+        rows = []
+        pos = 1
+        for i in range(60):
+            seq = monomers[i % 3]
+            rows.append({"chrom": "hor", "length": 600, "start": pos, "end": pos + 9, "motif": i % 3, "orientation": "+", "sequence": seq, "score": 20, "cigar": "10=/"})
+            pos += 10
+        prefix = tmp_path / "hor"
+        self._write_anno_tsv(prefix, rows)
+        out = tmp_path / "id_hor"
+        run_identity({"prefix": str(prefix), "output": str(out), "window_size": 10, "threads": 1, "mode": "raw"})
+        bed = self._read_bed(tmp_path / "id_hor_hor.bed")
+        # Every pair of phase-shifted HOR windows aligns in-phase at 100%
+        assert (bed["perID_by_events"] == 100.0).all()
+
+    def test_raw_vs_invert_preserve_true_genomic_coordinates(self, tmp_path):
+        # [W0: 0..100 = A(+), W1: 100..200 = B(+), W2: 200..300 = rc(B)(-), W3: 300..400 = rc(A)(-)]
+        rng = np.random.default_rng(123)
+        bases = np.array(list("ACGT"))
+        A_copies = ["".join(rng.choice(bases, 10)) for _ in range(10)]
+        B_copies = ["".join(rng.choice(bases, 10)) for _ in range(10)]
+        # Genomic forward sequence of an inverted block [A, B, rc(B), rc(A)]
+        rcB_copies = [rc(c) for c in reversed(B_copies)]
+        rcA_copies = [rc(c) for c in reversed(A_copies)]
+
+        all_copies = (
+            [(c, "+") for c in A_copies]
+            + [(c, "+") for c in B_copies]
+            + [(c, "-") for c in rcB_copies]
+            + [(c, "-") for c in rcA_copies]
+        )
+        rows = []
+        pos = 1
+        for seq, ori in all_copies:
+            rows.append({"chrom": "inv", "length": 400, "start": pos, "end": pos + 9, "motif": 0, "orientation": ori, "sequence": seq, "score": 20, "cigar": "10=/"})
+            pos += 10
+
+        prefix = tmp_path / "inv"
+        self._write_anno_tsv(prefix, rows)
+
+        # raw mode: strictly forward vs forward (W0 vs W3 must NOT be 100%)
+        out_raw = tmp_path / "id_raw"
+        run_identity({"prefix": str(prefix), "output": str(out_raw), "window_size": 10, "threads": 1, "mode": "raw"})
+        bed_raw = self._read_bed(tmp_path / "id_raw_inv.bed")
+        raw_w0_w3 = bed_raw[(bed_raw["query_start"] == 0) & (bed_raw["reference_start"] == 300)]["perID_by_events"].iloc[0]
+        assert raw_w0_w3 < 75.0
+
+        # invert mode: W0 [0..100) vs W3 [300..400) == 100%, W1 [100..200) vs W2 [200..300) == 100%, W0 vs W2 < 75%
+        out_inv = tmp_path / "id_inv"
+        run_identity({"prefix": str(prefix), "output": str(out_inv), "window_size": 10, "threads": 1, "mode": "invert"})
+        bed_inv = self._read_bed(tmp_path / "id_inv_inv.bed")
+        inv_w0_w3 = bed_inv[(bed_inv["query_start"] == 0) & (bed_inv["reference_start"] == 300)]["perID_by_events"].iloc[0]
+        inv_w1_w2 = bed_inv[(bed_inv["query_start"] == 100) & (bed_inv["reference_start"] == 200)]["perID_by_events"].iloc[0]
+        inv_w0_w2 = bed_inv[(bed_inv["query_start"] == 0) & (bed_inv["reference_start"] == 200)]["perID_by_events"].iloc[0]
+        assert inv_w0_w3 == pytest.approx(100.0)
+        assert inv_w1_w2 == pytest.approx(100.0)
+        assert inv_w0_w2 < 75.0
+
+    def test_min_indel_without_max_indel_defaults_to_unlimited(self, tmp_path):
+        # Should NOT crash when min_indel=1 and max_indel is omitted (None -> -1 unlimited)
+        base = "ACGTACGTAC" * 10
+        del5 = base[:45] + base[50:]
+        rows = []
+        pos = 1
+        for seq in [base[i : i + 10] for i in range(0, 100, 10)]:
+            rows.append({"chrom": "c1", "length": 195, "start": pos, "end": pos + len(seq) - 1, "motif": 0, "orientation": "+", "sequence": seq, "score": 20, "cigar": "10=/"})
+            pos += len(seq)
+        # second window has 5-bp internal deletion in copy 5
+        copies2 = [base[i : i + 10] for i in range(0, 100, 10)]
+        copies2[4] = copies2[4][:5]
+        for seq in copies2:
+            rows.append({"chrom": "c1", "length": 195, "start": pos, "end": pos + len(seq) - 1, "motif": 0, "orientation": "+", "sequence": seq, "score": 20, "cigar": f"{len(seq)}=/"})
+            pos += len(seq)
+        assert "".join(copies2) == del5
+
+        prefix = tmp_path / "ind"
+        self._write_anno_tsv(prefix, rows)
+        out = tmp_path / "id_ind"
+        run_identity({"prefix": str(prefix), "output": str(out), "window_size": 10, "threads": 1, "min_indel": 1})
+        bed = self._read_bed(tmp_path / "id_ind_c1.bed")
+        val = bed[(bed["query_start"] == 0) & (bed["reference_start"] == 100)]["perID_by_events"].iloc[0]
+        # 95 matches + 1 deletion event -> 95 / 96 * 100 = 98.9583%
+        assert val == pytest.approx(95.0 / 96.0 * 100.0, abs=0.05)

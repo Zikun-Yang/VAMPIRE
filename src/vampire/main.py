@@ -359,9 +359,9 @@ def main():
 
     id_opts = parser_identity.add_argument_group("Identity Options")
     id_opts.add_argument("-w", "--window-size", type=int, default=100, metavar="INT", help="Window size in motif copies [100]")
-    id_opts.add_argument("--mode", type=str, choices=["raw", "invert"], default="raw", help="Strand handling mode: raw or invert [raw]")
-    id_opts.add_argument("--min-indel", type=int, default=0, metavar="BP", help="Minimum indel length counted as an event [0]")
-    id_opts.add_argument("--max-indel", type=int, default=0, metavar="BP", help="Maximum indel length counted as an event [0]")
+    id_opts.add_argument("--mode", type=str, choices=["raw", "invert"], default="raw", help="Strand handling mode: raw (forward-vs-forward) or invert (strand-invariant max of fwd and rc) [raw]")
+    id_opts.add_argument("--min-indel", type=int, default=0, metavar="BP", help="Minimum indel length counted as an event (0 with --max-indel 0 disables indels) [0]")
+    id_opts.add_argument("--max-indel", type=int, default=None, metavar="BP", help="Maximum indel length counted as an event (-1 = unlimited; defaults to 0 when --min-indel is 0, else -1) [0]")
 
     id_general = parser_identity.add_argument_group("General Options")
     id_general.add_argument("-t", "--thread", "--threads", dest="threads", type=int, default=8, metavar="INT", help="Number of threads [8]")
