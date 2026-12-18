@@ -91,6 +91,14 @@ Verify your installation with `vampire --version` and `vampire --help`. See the 
 
 ### CLI Usage
 
+Want to try VAMPIRE right away on real human data (< 10 seconds)? Run the bundled [`examples/quickstart.sh`](examples/quickstart.sh) script:
+
+```bash
+bash examples/quickstart.sh
+```
+
+Or run individual subcommands directly:
+
 ```bash
 # 1. Genome-wide TR discovery (plain or gzipped FASTA; add --gpu for CUDA acceleration)
 vampire scan -t 16 genome.fa.gz genome_scan
