@@ -70,9 +70,11 @@ From: ubuntu:22.04
     /opt/conda/bin/conda init bash
     /opt/conda/bin/conda clean -afy
 
-    # Install VAMPIRE (specific version if provided, otherwise latest stable)
-    if [ -n "{{ VAMPIRE_VERSION }}" ]; then
-        /opt/conda/bin/pip install --root-user-action=ignore "vampire-tr=={{ VAMPIRE_VERSION }}"
+    # Install VAMPIRE (specific version if provided, otherwise latest stable; strip optional leading "v")
+    VERSION="{{ VAMPIRE_VERSION }}"
+    VERSION="${VERSION#v}"
+    if [ -n "${VERSION}" ]; then
+        /opt/conda/bin/pip install --root-user-action=ignore "vampire-tr==${VERSION}"
     else
         /opt/conda/bin/pip install --root-user-action=ignore vampire-tr
     fi

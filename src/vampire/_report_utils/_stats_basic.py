@@ -1,4 +1,5 @@
 import gzip
+import os
 import sys
 import shlex
 import polars as pl
@@ -34,7 +35,10 @@ def get_full_command_line():
     Output:
         command: str
     """
-    cmd_parts = [shlex.quote(arg) for arg in sys.argv]
+    if not sys.argv:
+        return ""
+    prog = os.path.basename(sys.argv[0]) or sys.argv[0]
+    cmd_parts = [shlex.quote(prog)] + [shlex.quote(arg) for arg in sys.argv[1:]]
     return ' '.join(cmd_parts)
 
 def get_representative_motifs(df: pl.DataFrame) -> pl.DataFrame:

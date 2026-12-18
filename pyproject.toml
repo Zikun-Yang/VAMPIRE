@@ -116,4 +116,8 @@ include = [
     "src/vampire/resources/**/*",
     "src/vampire/datasets/data/*",
 ]
+exclude = [
+    "**/__pycache__/**",
+    "**/*.pyc",
+]
 
