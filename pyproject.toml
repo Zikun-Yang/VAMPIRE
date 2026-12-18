@@ -8,7 +8,20 @@ version = "0.5.0"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-keywords = ["tandem repeat", "kmer", "de bruijn graph"]
+keywords = ["tandem repeat", "vntr", "str", "satellite", "kmer", "de bruijn graph", "bioinformatics"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 description = "An integrated tool for annotating the motif variation and complex patterns in tandem repeats."
 authors = [
     {name = "Zikun Yang", email = "ericyangzk@gmail.com"},
@@ -58,7 +71,12 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://vampire-tr.readthedocs.io/en/latest/"
+Homepage = "https://github.com/Zikun-Yang/VAMPIRE"
+Documentation = "https://vampire-tr.readthedocs.io/en/latest/"
+Repository = "https://github.com/Zikun-Yang/VAMPIRE"
+Issues = "https://github.com/Zikun-Yang/VAMPIRE/issues"
+Changelog = "https://vampire-tr.readthedocs.io/en/latest/release-notes/index.html"
+Preprint = "https://doi.org/10.1101/2025.06.15.659631"
 
 [project.scripts]
 vampire = "vampire.main:main"

@@ -26,5 +26,13 @@ agent.md
 prd*.md
 PRD*.md
 
+# Docs build artifacts
+docs/build/
+
+# Example script runtime outputs
+examples/output/
+
+# Stray local exports (keep documentation images tracked)
 *.html
 *.png
+!docs/source/_static/img/**

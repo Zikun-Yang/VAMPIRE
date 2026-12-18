@@ -1,0 +1,43 @@
+cff-version: 1.2.0
+title: "VAMPIRE: VAriation and Motif Patterns In tandem REpeats"
+message: "If you use VAMPIRE in your research, please cite the preprint below."
+type: software
+authors:
+  - family-names: Yang
+    given-names: Zikun
+    email: ericyangzk@gmail.com
+  - family-names: Zhang
+    given-names: Shilong
+    email: shilong.zhang.cn@gmail.com
+  - family-names: Logsdon
+    given-names: Glennis A.
+  - family-names: Mao
+    given-names: Yafei
+    email: yafmao@gmail.com
+repository-code: "https://github.com/Zikun-Yang/VAMPIRE"
+url: "https://vampire-tr.readthedocs.io/en/latest/"
+license: MIT
+version: "0.5.0"
+keywords:
+  - tandem repeat
+  - VNTR
+  - STR
+  - satellite DNA
+  - motif variation
+  - bioinformatics
+preferred-citation:
+  type: article
+  authors:
+    - family-names: Yang
+      given-names: Zikun
+    - family-names: Zhang
+      given-names: Shilong
+    - family-names: Logsdon
+      given-names: Glennis A.
+    - family-names: Mao
+      given-names: Yafei
+  title: "VAMPIRE: Analyzing variation and motif pattern in tandem repeats"
+  journal: "bioRxiv"
+  year: 2025
+  doi: "10.1101/2025.06.15.659631"
+  url: "https://www.biorxiv.org/content/10.1101/2025.06.15.659631v1"

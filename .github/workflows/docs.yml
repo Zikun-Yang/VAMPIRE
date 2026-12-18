@@ -33,5 +33,4 @@ jobs:
 
       - name: Build documentation
         run: |
-          cd docs
-          make html
+          sphinx-build -b html -W docs/source docs/build/html
