@@ -931,12 +931,24 @@ def heatmap_from_matrix(
             ", ".join(hidden_legends),
         )
     layout_font_override = dict(font=dict(size=eff_font_size)) if scale_factor < 1.0 else {}
+    # Always populate ticktext when labels exist (or from symmetric row_labels in distance
+    # heatmaps) so Plotly hover %{x}/%{y} renders sample/motif names even when tick labels
+    # are visually hidden via showticklabels=False.
+    hover_col_ticktext = (
+        col_labels_reordered
+        if has_col_labels
+        else (
+            [row_labels[i] for i in col_order]
+            if (is_distance and has_row_labels and n_rows == n_cols)
+            else []
+        )
+    )
     fig.update_layout(
         xaxis=dict( # heatmap
             domain=[x_heatmap_left, 1],
             range=[-0.5, n_cols - 0.5],
             tickvals=list(range(n_cols)),
-            ticktext=col_labels_reordered if (showticklabels and has_col_labels) else [],
+            ticktext=hover_col_ticktext,
             tickangle=90,
             showticklabels=showticklabels and has_col_labels,
             showline=False,
@@ -961,7 +973,7 @@ def heatmap_from_matrix(
             domain=[0, y_heatmap_top],
             range=[-0.5, n_rows - 0.5],
             tickvals=list(range(n_rows)),
-            ticktext=row_labels_reordered if (showticklabels and has_row_labels) else [],
+            ticktext=row_labels_reordered if has_row_labels else [],
             showticklabels=showticklabels and has_row_labels,
             side="right",
             showline=False,

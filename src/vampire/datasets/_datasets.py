@@ -54,7 +54,8 @@ def wdr7_hprc() -> ad.AnnData:
     Returns
     -------
     ad.AnnData
-        Pre-built v0.5.0 annotated AnnData object (including
+        Pre-built v0.5.0 annotated AnnData object generated with
+        ``vampire anno --use-raw`` (27 phase-locked raw motifs, including
         ``obs["unique_group"]`` and ``uns["block_copy_number"]``).
     """
     import anndata as ad

@@ -172,7 +172,19 @@ def copy_number_violin(
 
     fig = go.Figure()
     group_counts = {}
-    _, colormap = _get_categorical_colormap(groups, colormap if colormap is not None else _COLORMAP_OPTIONS["rainbow"])
+    if isinstance(colormap, dict):
+        # Support both raw dtype keys (e.g. int 0) and string keys (e.g. "0")
+        resolved_cm: dict = {}
+        for g in groups:
+            if g in colormap:
+                resolved_cm[g] = colormap[g]
+            elif str(g) in colormap:
+                resolved_cm[g] = colormap[str(g)]
+        _, colormap = _get_categorical_colormap(groups, resolved_cm)
+    else:
+        _, colormap = _get_categorical_colormap(
+            groups, colormap if colormap is not None else _COLORMAP_OPTIONS["rainbow"]
+        )
     for i, group in enumerate(groups):
         if group_by is None:
             mask = np.ones(adata.n_obs, dtype=bool)
@@ -490,11 +502,12 @@ def copy_number_stacked_violin(
             # use darkest color if all values identical
             median_norm[row_idx] = 1.0
 
+    v_spacing = min(0.01, 0.5 / max(1, n_motifs - 1)) if n_motifs > 1 else 0.0
     fig = make_subplots(
         rows=n_motifs,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.01,
+        vertical_spacing=v_spacing,
     )
 
     # Add left-side motif labels aligned to each subplot's vertical centre

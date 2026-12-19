@@ -697,6 +697,8 @@ def haplotype_neighbor(
         }
         return adata
 
+    if k is not None and k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
     if k is None:
         k = max(5, min(15, int(np.sqrt(n_unique))))
     k = min(k, n_unique - 1)

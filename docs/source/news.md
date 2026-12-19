@@ -2,7 +2,7 @@
 
 <!-- marker: after prelude -->
 
-## VAMPIRE v0.5.0 Release
+## 2026-12-19 - VAMPIRE v0.5.0 Release
 
 - **Rust/Rayon + CUDA core engine**: Rebuilt `vampire scan`, `vampire anno`, and `vampire generator` on a unified native Rust core (`vampire._core`) with optional `--gpu` / `--gpu-strict` CUDA acceleration and streaming `.fa.gz` input support.
 - **BED12+1 genome browser export**: Added `scan --format bed` with AutoSql (`.as`) schema and batch-independent, sequence- and orientation-sensitive OKLCH→RGB coloring.

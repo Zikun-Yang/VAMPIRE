@@ -150,7 +150,7 @@ $$\pi_{\text{sub}} = \frac{p_{\text{sub}}}{1 + p_{\text{del}}(\mu - 1)}, \quad \
 | `--blocks` | auto | Number of blocks in `block` mode |
 | `--min-block-copies` | `2` | Minimum copies per block in `block` mode |
 | `--pattern` | `None` | Exact recipe string `<motif_idx>:<copies>,...` (prefix `-` for reverse strand, e.g. `0:20,1:10,-0:15`) |
-| `--revcomp-prob` | `0.0` | Probability in `[0, 1]` of reverse-complement orientation per block/sequence |
+| `--revcomp-prob` | `0.0` | Probability in `[0, 1]` of reverse-complement orientation per block/sequence (ignored in `--mode pattern`, where `-idx` sets strand explicitly) |
 
 ### Mutation Model Options
 

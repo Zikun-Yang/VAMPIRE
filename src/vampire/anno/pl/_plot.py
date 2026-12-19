@@ -505,7 +505,7 @@ def _plot_bedgraph_track_density(
     DEFAULT_COLORMAP: list[str] = ["#5E4FA2", "#3288BD", "#66C2A5", "#ABDDA4", "#E6F598", "#FFFFBF", "#FEE08B", "#FDAE61", "#F46D43", "#D53E4F", "#9E0142"]
     colorscale = track.get("colorscale", DEFAULT_COLORMAP)
     if all(isinstance(x, str) for x in colorscale):
-        colorscale = _get_colorscale(clipped_vals, colorscale)
+        colorscale = _get_colorscale(clipped_vals, colorscale, zmin=ymin, zmax=ymax)
     elif all(_is_float_str_tuple(x) for x in colorscale):
         # nothing to do
         pass
@@ -789,7 +789,7 @@ def _plot_heatmap_track(
     if all(isinstance(x, str) for x in colorscale):
         # assign breaks to colors
         values = data["value"].to_numpy()
-        colorscale = _get_colorscale(values, colorscale)
+        colorscale = _get_colorscale(values, colorscale, zmin=zmin, zmax=zmax)
     elif all(_is_float_str_tuple(x) for x in colorscale):
         # nothing to do
         pass
@@ -961,6 +961,11 @@ def _make_solid_arrow(
 
     ARROW_WIDTH: float = 1.0
     Y_CENTER: float = 0.0
+    if dx == 0:
+        return np.array([
+            [x0, y0 - ARROW_WIDTH / 2],
+            [x0, y0 + ARROW_WIDTH / 2],
+        ])
     BODY_LENGTH: float = (abs(dx) - arrowhead_length) / abs(dx)
 
     if BODY_LENGTH <= 0:
@@ -1019,7 +1024,12 @@ def _is_float_str_tuple(x):
         and isinstance(x[1], str)
     )
 
-def _get_colorscale(values: np.ndarray, color_list: list[str]) -> np.ndarray:
+def _get_colorscale(
+    values: np.ndarray,
+    color_list: list[str],
+    zmin: float | None = None,
+    zmax: float | None = None,
+) -> list[tuple[float, str]]:
     """
     Get numeric color break boundaries for given values.
 
@@ -1029,47 +1039,57 @@ def _get_colorscale(values: np.ndarray, color_list: list[str]) -> np.ndarray:
         Array of values.
     color_list : list[str]
         list of colors.
+    zmin : float | None, optional
+        Lower color-axis bound used by the heatmap trace. Defaults to ``finite.min()``.
+    zmax : float | None, optional
+        Upper color-axis bound used by the heatmap trace. Defaults to ``finite.max()``.
 
     Returns
     -------
     list[tuple[float, str]]
         list of color scale tuples with lower/upper boundaries and colors.
     """
-    values = np.asarray(values)
+    values = np.asarray(values, dtype=float)
     ncolors = len(color_list)
 
     # corner case: empty
     if values.size == 0 or ncolors == 0:
         return []
 
-    zmin = values.min()
-    zmax = values.max()
-
-    # corner case: all values identical
-    if np.all(values == values[0]):
+    finite = values[np.isfinite(values)]
+    if finite.size == 0:
         return [(0.0, color_list[0]), (1.0, color_list[0])]
 
-    # equal-quantile breaks
+    lo = float(zmin) if (zmin is not None and np.isfinite(zmin)) else float(finite.min())
+    hi = float(zmax) if (zmax is not None and np.isfinite(zmax)) else float(finite.max())
+
+    # corner case: degenerate range
+    if hi <= lo:
+        return [(0.0, color_list[0]), (1.0, color_list[0])]
+
+    # equal-quantile breaks over finite values, spanning [lo, hi]
     probs = np.linspace(0, 1, ncolors + 1)
-    breaks = np.quantile(values, probs)
+    breaks = np.quantile(finite, probs)
+    breaks = np.clip(breaks, lo, hi)
+    breaks = np.unique(np.concatenate(([lo], breaks, [hi])))
 
-    # remove duplicate breakpoints
-    breaks = np.unique(breaks)
+    if len(breaks) <= 1:
+        return [(0.0, color_list[0]), (1.0, color_list[0])]
 
-    # still only one value after unique
-    if len(breaks) == 1:
-        breaks = np.array([breaks[0], breaks[0]])
-
-    breaks = (breaks - zmin) / (zmax - zmin)
+    breaks = (breaks - lo) / (hi - lo)
     breaks[0] = 0.0
     breaks[-1] = 1.0
-    colorscale = color_list[:len(breaks)-1]
+    n_bins = len(breaks) - 1
+    if n_bins == 1:
+        return [(0.0, color_list[0]), (1.0, color_list[-1])]
+    idx = np.round(np.linspace(0, ncolors - 1, n_bins)).astype(int)
+    sampled_colors = [color_list[i] for i in idx]
     # construct colorscale with double points
     colorscale = [
         (float(pos), color)
-        for i, color in enumerate(colorscale)
+        for i, color in enumerate(sampled_colors)
         for pos in (breaks[i], breaks[i + 1])
-    ]   
+    ]
 
     return colorscale
 
@@ -1544,22 +1564,41 @@ def waterfall(
                     "Key category color dicts by dimension name, e.g. {'dim': {...}}."
                 )
 
-        # Collect per-dimension, per-track annotation labels
+        # Collect per-dimension, per-track annotation labels (sanitize NaN/None to "NA"
+        # and sort categories naturally so palette order matches legend order, e.g. H1..H12).
+        import re as _re
+
+        def _natural_anno_sort_key(val: str) -> tuple[int, list[int | str]]:
+            s = str(val)
+            is_na = 1 if s in ("NA", "Unknown") else 0
+            return (
+                is_na,
+                [int(tok) if tok.isdigit() else tok.lower() for tok in _re.split(r"(\d+)", s)],
+            )
+
+        def _clean_anno_val(v: Any) -> str:
+            if v is None or (isinstance(v, (float, np.floating)) and np.isnan(v)):
+                return "NA"
+            return str(v)
+
         track_anno_by_dim: dict[str, list[list[str]]] = {}
         dim_palettes: dict[str, dict[str, str]] = {}
         for dim_name, mapping in row_annotations.items():
             track_anno_by_dim[dim_name] = [
-                [mapping.get(s, "Unknown") for s in samples]
+                [_clean_anno_val(mapping.get(s, "Unknown")) for s in samples]
                 for _, _, _, samples in draw_items
             ]
-            all_cats = sorted(set(
-                a for annos in track_anno_by_dim[dim_name] for a in annos
-            ))
+            all_cats = sorted(
+                {a for annos in track_anno_by_dim[dim_name] for a in annos},
+                key=_natural_anno_sort_key,
+            )
             if isinstance(row_annotation_colormap, dict):
                 cur_colormap = row_annotation_colormap.get(dim_name)
             else:
                 cur_colormap = row_annotation_colormap
             _, palette = _get_categorical_colormap(all_cats, cur_colormap)
+            if "NA" in palette and (not isinstance(cur_colormap, dict) or "NA" not in cur_colormap):
+                palette["NA"] = "#bdbdbd"
             dim_palettes[dim_name] = palette
 
         # Compute exact track height from the rendered figure
@@ -1624,19 +1663,9 @@ def waterfall(
             dim_anno_x1 = rightmost_anno_x1 - dim_idx * (dim_width_paper + gap_paper)
             dim_anno_x0 = dim_anno_x1 - dim_width_paper
 
-            # Build naturally sorted category list for this dimension
-            # (e.g. H1, H2, ..., H10; AFR, AMR, EAS, EUR, SAS)
-            import re
-
-            def _natural_sort_key(val: str) -> list[int | str]:
-                return [
-                    int(tok) if tok.isdigit() else tok.lower()
-                    for tok in re.split(r"(\d+)", str(val))
-                ]
-
             dim_cats_ordered: list[str] = sorted(
                 {a for annos in track_annos for a in annos},
-                key=_natural_sort_key,
+                key=_natural_anno_sort_key,
             )
 
             # Draw shapes for each track
@@ -1899,9 +1928,14 @@ def waterfall_legend(
         calc_height=lambda: _sizing.waterfall_legend_height(n_items, font_size),
     )
 
+    x_max = max(
+        (ymax - ymin) / float(height) * float(width),
+        1.5 + max(2.5, max_label_len * 0.68),
+    )
+
     fig.update_layout(
         xaxis=dict(
-            range=[0, (ymax - ymin) / float(height) * float(width)],
+            range=[0, x_max],
             zeroline=False,
             showticklabels=False,
             showline=False,

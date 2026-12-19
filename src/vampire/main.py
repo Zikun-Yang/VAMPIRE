@@ -120,7 +120,7 @@ def main():
 
     # Candidate Finding Options
     candidate_group = parser_scan.add_argument_group("Candidate Finding Options")
-    candidate_group.add_argument("--ksize", type=_parse_int_list, default=[17, 13, 9, 5, 3], help="List of k-mer sizes for detect, e.g. --ksize 17,13,9,5,3 [17, 13, 9, 5, 3]")
+    candidate_group.add_argument("--ksize", type=_parse_int_list, default=[17, 13, 9, 5, 3], help="List of k-mer sizes for detect, e.g. --ksize 17,13,9,5,3 [17,13,9,5,3]")
     candidate_group.add_argument("--min-smoothness", type=int, default=50, help="Minimum smoothness score to call candidates [50]")
 
     # Alignment Options
@@ -257,7 +257,7 @@ def main():
     gen_struct.add_argument("--blocks", type=int, default=None, metavar="INT", help="Number of blocks in 'block' mode [auto]")
     gen_struct.add_argument("--min-block-copies", dest="min_block_copies", type=int, default=2, metavar="INT", help="Minimum copies per block in 'block' mode [2]")
     gen_struct.add_argument("--pattern", type=str, default=None, metavar="SPEC", help="Exact recipe '<idx>:<copies>,...' (prefix '-' for reverse strand, e.g. '0:20,1:10,-0:15') [None]")
-    gen_struct.add_argument("--revcomp-prob", dest="revcomp_prob", type=float, default=0.0, metavar="PROB", help="Probability in [0, 1] of reverse-complement orientation per block/sequence [0.0]")
+    gen_struct.add_argument("--revcomp-prob", dest="revcomp_prob", type=float, default=0.0, metavar="PROB", help="Probability in [0, 1] of reverse-complement orientation per block/sequence (ignored in pattern mode) [0.0]")
 
     gen_mut = parser_generator.add_argument_group("Mutation Model Options")
     gen_mut.add_argument("-r", "--mutation-rate", dest="mutation_rate", default=None, type=float, metavar="RATE", help="Shortcut total mutation event rate in [0, 1] (mutually exclusive with --sub/ins/del-rate) [0.0]")

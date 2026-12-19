@@ -2177,6 +2177,8 @@ fn try_align_short_internal_gap(
     ge_gap: &[i32],
     params: &ScoringParams,
     min_similarity: f64,
+    lead_is_boundary: bool,
+    trail_is_boundary: bool,
 ) -> Option<(i32, Vec<CopySpan>)> {
     let gl = gap_seq.len();
     let m = motif_oriented.len();
@@ -2304,14 +2306,14 @@ fn try_align_short_internal_gap(
 
     let start_j = c % m;
     if non_i <= m && start_j + non_i <= m {
-        // Strictly internal gap: represent missing motif bases as `D` + `/` (never interior `H`).
+        // Interior gaps use `D` + `/` (never interior `H`); true sequence boundaries preserve `H` + `|`.
         let (cig, eff_non_i, _pen) = format_copy_cigar_with_bounds(
             &ops_rev,
             m,
             start_j,
             non_i,
-            false,
-            false,
+            lead_is_boundary,
+            trail_is_boundary,
             params,
         );
         return Some((
@@ -2346,8 +2348,8 @@ fn try_align_short_internal_gap(
         params,
         min_similarity,
         gl,
-        false,
-        false,
+        lead_is_boundary,
+        trail_is_boundary,
     )
     .into_iter()
     .filter(|sp| !sp.require_abut)
@@ -3059,6 +3061,8 @@ fn rescue_internal_partial_gaps(
     params: &ScoringParams,
     reverse: bool,
     min_similarity: f64,
+    chunk_at_seq_start: bool,
+    chunk_at_seq_end: bool,
 ) -> Vec<CopySpan> {
     if chosen.len() < 2 {
         return chosen;
@@ -3170,6 +3174,8 @@ fn rescue_internal_partial_gaps(
                     gap_ge,
                     params,
                     min_similarity,
+                    false,
+                    false,
                 ) {
                     let replace = best_rescue.as_ref().is_none_or(|(prev_sc, _)| sc > *prev_sc);
                     if replace {
@@ -3204,6 +3210,8 @@ fn rescue_internal_partial_gaps(
                         &ge[left.end..right.end],
                         params,
                         min_similarity,
+                        false,
+                        chunk_at_seq_end && right.end == valid_enc.len(),
                     ) {
                         out.extend(spans);
                         skip_cur = true;
@@ -3232,6 +3240,8 @@ fn rescue_internal_partial_gaps(
                         &ge[left.start..right.start],
                         params,
                         min_similarity,
+                        chunk_at_seq_start && left.start == 0,
+                        false,
                     ) {
                         out.pop();
                         out.extend(spans);
@@ -3357,11 +3367,11 @@ fn cigar_starts_at_phase0(cigar: &str) -> bool {
     !(i > 0 && i < b.len() && (b[i] == b'H' || b[i] == b'D'))
 }
 
-/// Returns true iff a copy CIGAR ends at motif phase `m` (no trailing `{k}H|` or `{k}D/`).
+/// Returns true iff a copy CIGAR ends at motif phase `m` (no trailing `{k}H|`, `{k}D|`, or `{k}D/`).
 #[inline]
 fn cigar_ends_at_phase_m(cigar: &str) -> bool {
     (cigar.ends_with('/') && !cigar.ends_with("D/"))
-        || (cigar.ends_with('|') && !cigar.ends_with("H|"))
+        || (cigar.ends_with('|') && !cigar.ends_with("H|") && !cigar.ends_with("D|"))
 }
 
 /// Strictly-abutting terminal exact complete-copy extension for compound TRs:
@@ -3766,17 +3776,23 @@ fn stitch_sequence_windows(
 struct PreparedSeq {
     chrom: String,
     raw_len: usize,
+    raw_seq: String,
     valid_enc: Vec<i8>,
     valid_str: String,
     valid2raw: Vec<usize>,
+    /// Maximal contiguous ACGT chunks `(v_start, v_end)` in `valid_enc` separated by non-ACGT (`N`/IUPAC) runs.
+    chunks: Vec<(usize, usize)>,
 }
 
 fn prepare_sequence(chrom: &str, raw_seq: &str) -> PreparedSeq {
     let bytes = raw_seq.as_bytes();
     let raw_len = bytes.len();
+    let raw_upper = raw_seq.to_ascii_uppercase();
     let mut valid_enc = Vec::with_capacity(raw_len);
     let mut valid_chars = Vec::with_capacity(raw_len);
     let mut valid2raw = Vec::with_capacity(raw_len);
+    let mut chunks: Vec<(usize, usize)> = Vec::new();
+    let mut chunk_start: Option<usize> = None;
     for (idx, &b) in bytes.iter().enumerate() {
         let u = b.to_ascii_uppercase();
         let code = match u {
@@ -3784,19 +3800,32 @@ fn prepare_sequence(chrom: &str, raw_seq: &str) -> PreparedSeq {
             b'C' => 1i8,
             b'G' => 2i8,
             b'T' => 3i8,
-            _ => continue,
+            _ => {
+                if let Some(cs) = chunk_start.take() {
+                    chunks.push((cs, valid_enc.len()));
+                }
+                continue;
+            }
         };
+        if chunk_start.is_none() {
+            chunk_start = Some(valid_enc.len());
+        }
         valid_enc.push(code);
         valid_chars.push(u);
         valid2raw.push(idx);
+    }
+    if let Some(cs) = chunk_start {
+        chunks.push((cs, valid_enc.len()));
     }
     let valid_str = unsafe { String::from_utf8_unchecked(valid_chars) };
     PreparedSeq {
         chrom: chrom.to_string(),
         raw_len,
+        raw_seq: raw_upper,
         valid_enc,
         valid_str,
         valid2raw,
+        chunks,
     }
 }
 
@@ -3998,23 +4027,25 @@ fn anno_sequences_inner(
         .min(eff_win / 2);
     let win_step = (eff_win - eff_ovlp).max(1);
 
-    // Flatten `(seq_idx, w_idx, w_start, w_end)` jobs so long sequences parallelize across all threads!
+    // Flatten `(seq_idx, w_idx, w_start, w_end)` jobs tiled strictly within contiguous ACGT chunks
+    // (never crossing non-ACGT `N`/IUPAC runs) so long sequences parallelize across all threads.
     let mut win_jobs: Vec<(usize, usize, usize, usize)> = Vec::new();
     for (si, p) in prepared.iter().enumerate() {
-        let vl = p.valid_enc.len();
-        if vl == 0 {
+        if p.valid_enc.is_empty() {
             continue;
         }
-        let mut ws = 0usize;
         let mut wi = 0usize;
-        loop {
-            let we = (ws + eff_win).min(vl);
-            win_jobs.push((si, wi, ws, we));
-            wi += 1;
-            if we == vl {
-                break;
+        for &(cs, ce) in &p.chunks {
+            let mut ws = cs;
+            loop {
+                let we = (ws + eff_win).min(ce);
+                win_jobs.push((si, wi, ws, we));
+                wi += 1;
+                if we == ce {
+                    break;
+                }
+                ws += win_step;
             }
-            ws += win_step;
         }
     }
 
@@ -4145,8 +4176,9 @@ fn anno_sequences_inner(
                         .into_par_iter()
                         .map(|widx| {
                             let (si, _wi, ws, we) = win_jobs[widx];
-                            let is_seq_start = ws == 0;
-                            let is_seq_end = we == prepared[si].valid_enc.len();
+                            let p = &prepared[si];
+                            let is_seq_start = p.valid2raw[ws] == 0;
+                            let is_seq_end = p.valid2raw[we - 1] + 1 == p.raw_len;
                             let win_enc = win_slices[widx];
                             let win_len = win_enc.len();
                             let (go, ge) = compute_scaled_gaps(win_enc, &cfg.scoring);
@@ -4216,9 +4248,10 @@ fn anno_sequences_inner(
         win_jobs
             .par_iter()
             .map(|&(si, wi, ws, we)| {
-                let enc_slice = &prepared[si].valid_enc[ws..we];
-                let is_seq_start = ws == 0;
-                let is_seq_end = we == prepared[si].valid_enc.len();
+                let p = &prepared[si];
+                let enc_slice = &p.valid_enc[ws..we];
+                let is_seq_start = p.valid2raw[ws] == 0;
+                let is_seq_end = p.valid2raw[we - 1] + 1 == p.raw_len;
                 let spans = annotate_one_window(
                     enc_slice,
                     &motif_fwd,
@@ -4242,37 +4275,61 @@ fn anno_sequences_inner(
         per_seq_wins[si].push((ws, we, spans));
     }
 
-    // Stitch windows + run short internal partial-copy rescue + isolated micro-island filtering per sequence in parallel
+    // Stitch windows + run short internal partial-copy rescue + isolated micro-island filtering per contiguous ACGT chunk
     let motif_lens: Vec<usize> = motif_fwd.iter().map(|v| v.len()).collect();
     let per_seq_spans: Vec<Vec<CopySpan>> = per_seq_wins
         .into_par_iter()
         .enumerate()
         .map(|(si, mut wins)| {
+            let p = &prepared[si];
             wins.sort_unstable_by_key(|w| w.0);
-            let stitched = stitch_sequence_windows(wins);
-            let (go, ge) = compute_scaled_gaps(&prepared[si].valid_enc, &cfg.scoring);
-            let rescued = rescue_internal_partial_gaps(
-                &prepared[si].valid_enc,
-                &go,
-                &ge,
-                stitched,
-                &motif_fwd,
-                &motif_rev,
-                &cfg.scoring,
-                cfg.reverse,
-                cfg.annotation_min_similarity,
-            );
-            let extended = extend_abutting_terminal_exact_copies(
-                &prepared[si].valid_enc,
-                rescued,
-                &motif_fwd,
-                &motif_rev,
-                &cfg.scoring,
-            );
-            if !cfg.no_denovo && prepared[si].valid_enc.len() >= 1000 {
-                filter_isolated_micro_islands(extended, &motif_lens)
+            let mut seq_spans: Vec<CopySpan> = Vec::new();
+            let mut win_idx = 0usize;
+            for &(cs, ce) in &p.chunks {
+                let mut chunk_wins: Vec<(usize, usize, Vec<CopySpan>)> = Vec::new();
+                while win_idx < wins.len() && wins[win_idx].0 < ce {
+                    let (ws, we, sp_vec) = std::mem::take(&mut wins[win_idx]);
+                    chunk_wins.push((ws - cs, we - cs, sp_vec));
+                    win_idx += 1;
+                }
+                if chunk_wins.is_empty() {
+                    continue;
+                }
+                let chunk_enc = &p.valid_enc[cs..ce];
+                let chunk_at_seq_start = p.valid2raw[cs] == 0;
+                let chunk_at_seq_end = p.valid2raw[ce - 1] + 1 == p.raw_len;
+                let stitched = stitch_sequence_windows(chunk_wins);
+                let (go, ge) = compute_scaled_gaps(chunk_enc, &cfg.scoring);
+                let rescued = rescue_internal_partial_gaps(
+                    chunk_enc,
+                    &go,
+                    &ge,
+                    stitched,
+                    &motif_fwd,
+                    &motif_rev,
+                    &cfg.scoring,
+                    cfg.reverse,
+                    cfg.annotation_min_similarity,
+                    chunk_at_seq_start,
+                    chunk_at_seq_end,
+                );
+                let mut extended = extend_abutting_terminal_exact_copies(
+                    chunk_enc,
+                    rescued,
+                    &motif_fwd,
+                    &motif_rev,
+                    &cfg.scoring,
+                );
+                for sp in &mut extended {
+                    sp.start += cs;
+                    sp.end += cs;
+                }
+                seq_spans.extend(extended);
+            }
+            if !cfg.no_denovo && p.valid_enc.len() >= 1000 {
+                filter_isolated_micro_islands(seq_spans, &motif_lens)
             } else {
-                extended
+                seq_spans
             }
         })
         .collect();
@@ -4352,36 +4409,36 @@ fn anno_sequences_inner(
     let mut concise: Vec<AnnoConciseRow> = Vec::with_capacity(prepared.len());
 
     for (p, spans) in prepared.iter().zip(per_seq_spans.iter()) {
-        let vl = p.valid_enc.len();
-        if vl == 0 {
-            if p.raw_len > 0 {
-                annotations.push(AnnoRow {
-                    chrom: p.chrom.clone(),
-                    length: p.raw_len,
-                    start: 1,
-                    end: p.raw_len,
-                    motif: ".".to_string(),
-                    orientation: ".".to_string(),
-                    sequence: String::new(),
-                    score: 0,
-                    cigar: format!("{}N", p.raw_len),
-                });
-                concise.push(AnnoConciseRow {
-                    chrom: p.chrom.clone(),
-                    length: p.raw_len,
-                    start: 1,
-                    end: p.raw_len,
-                    motif: ".".to_string(),
-                    orientation: ".".to_string(),
-                    copy_number: 0.0,
-                    score: 0,
-                    cigar: format!("{}N", p.raw_len),
-                });
-            }
+        if p.raw_len == 0 {
+            continue;
+        }
+        if p.valid_enc.is_empty() {
+            annotations.push(AnnoRow {
+                chrom: p.chrom.clone(),
+                length: p.raw_len,
+                start: 1,
+                end: p.raw_len,
+                motif: ".".to_string(),
+                orientation: ".".to_string(),
+                sequence: p.raw_seq.clone(),
+                score: 0,
+                cigar: format!("{}N", p.raw_len),
+            });
+            concise.push(AnnoConciseRow {
+                chrom: p.chrom.clone(),
+                length: p.raw_len,
+                start: 1,
+                end: p.raw_len,
+                motif: ".".to_string(),
+                orientation: ".".to_string(),
+                copy_number: 0.0,
+                score: 0,
+                cigar: format!("{}N", p.raw_len),
+            });
             continue;
         }
 
-        let mut cursor = 0usize;
+        let mut raw_cursor = 0usize;
         let mut seq_rows: Vec<AnnoRow> = Vec::with_capacity(spans.len() + 2);
         let mut motif_id_strs: Vec<String> = Vec::new();
         let mut orient_strs: Vec<String> = Vec::new();
@@ -4392,37 +4449,34 @@ fn anno_sequences_inner(
             let Some(new_mid) = old_to_new_id[sp.motif_id] else {
                 continue;
             };
-            if sp.start > cursor {
-                let gl = sp.start - cursor;
-                let g_cig = format!("{gl}N");
-                let r_start = p.valid2raw[cursor] + 1;
-                let r_end = p.valid2raw[sp.start - 1] + 1;
+            let r0 = p.valid2raw[sp.start];
+            let r1 = p.valid2raw[sp.end - 1] + 1;
+            if r0 > raw_cursor {
+                let gl = r0 - raw_cursor;
                 seq_rows.push(AnnoRow {
                     chrom: p.chrom.clone(),
                     length: p.raw_len,
-                    start: r_start,
-                    end: r_end,
+                    start: raw_cursor + 1,
+                    end: r0,
                     motif: ".".to_string(),
                     orientation: ".".to_string(),
-                    sequence: p.valid_str[cursor..sp.start].to_string(),
+                    sequence: p.raw_seq[raw_cursor..r0].to_string(),
                     score: 0,
-                    cigar: g_cig,
+                    cigar: format!("{gl}N"),
                 });
             }
 
             let mid_str = new_mid.to_string();
             let is_rev = sp.is_rev ^ flip_strand_by_mid[sp.motif_id];
             let orient = if is_rev { "-" } else { "+" };
-            let r_start = p.valid2raw[sp.start] + 1;
-            let r_end = p.valid2raw[sp.end - 1] + 1;
             seq_rows.push(AnnoRow {
                 chrom: p.chrom.clone(),
                 length: p.raw_len,
-                start: r_start,
-                end: r_end,
+                start: r0 + 1,
+                end: r1,
                 motif: mid_str.clone(),
                 orientation: orient.to_string(),
-                sequence: p.valid_str[sp.start..sp.end].to_string(),
+                sequence: p.raw_seq[r0..r1].to_string(),
                 score: sp.score,
                 cigar: sp.cigar.clone(),
             });
@@ -4433,24 +4487,21 @@ fn anno_sequences_inner(
                 total_cn += (sp.non_i_ops as f64) / (mlen as f64);
             }
             total_score = total_score.saturating_add(sp.score);
-            cursor = sp.end;
+            raw_cursor = r1;
         }
 
-        if cursor < vl {
-            let gl = vl - cursor;
-            let g_cig = format!("{gl}N");
-            let r_start = p.valid2raw[cursor] + 1;
-            let r_end = p.valid2raw[vl - 1] + 1;
+        if raw_cursor < p.raw_len {
+            let gl = p.raw_len - raw_cursor;
             seq_rows.push(AnnoRow {
                 chrom: p.chrom.clone(),
                 length: p.raw_len,
-                start: r_start,
-                end: r_end,
+                start: raw_cursor + 1,
+                end: p.raw_len,
                 motif: ".".to_string(),
                 orientation: ".".to_string(),
-                sequence: p.valid_str[cursor..vl].to_string(),
+                sequence: p.raw_seq[raw_cursor..p.raw_len].to_string(),
                 score: 0,
-                cigar: g_cig,
+                cigar: format!("{gl}N"),
             });
         }
 
@@ -4505,17 +4556,10 @@ fn build_empty_motif_result(prepared: &[PreparedSeq], effective_k: usize) -> Ann
         if p.raw_len == 0 {
             continue;
         }
-        let vl = p.valid_enc.len();
-        let (r_start, r_end, cig, seq) = if vl > 0 {
-            (
-                p.valid2raw[0] + 1,
-                p.valid2raw[vl - 1] + 1,
-                format!("{vl}N"),
-                p.valid_str.clone(),
-            )
-        } else {
-            (1, p.raw_len, format!("{}N", p.raw_len), String::new())
-        };
+        let r_start = 1usize;
+        let r_end = p.raw_len;
+        let cig = format!("{}N", p.raw_len);
+        let seq = p.raw_seq.clone();
         annotations.push(AnnoRow {
             chrom: p.chrom.clone(),
             length: p.raw_len,

@@ -388,8 +388,9 @@ class TestAuditC1ToC9AndM1ToM13:
                 assert restored == expected, f"motif_msa(ref={ref}) corrupted motif {i}: {restored} != {expected}"
             # Motif 2 has SNP A->C at pos 6 (not pos 2!)
             vdf = ad_m.uns["motif_msa"]["variants"]
-            m2_subs = vdf.filter((vdf["sample"] == "2") & (vdf["type"] == "sub"))
-            assert m2_subs.height == 1 and m2_subs["pos"][0] == 6
+            assert isinstance(vdf, pd.DataFrame)
+            m2_subs = vdf[(vdf["sample"] == "2") & (vdf["type"] == "sub")]
+            assert len(m2_subs) == 1 and int(m2_subs["pos"].iloc[0]) == 6
 
     def test_c2_and_c8_structural_orientation_and_n_unique_1(self):
         # C2: identical motif IDs with opposite strand orientations must have distance > 0

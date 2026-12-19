@@ -460,13 +460,15 @@ def make_raw(
         if canon != ref_canon:
             display_seq[canon] = _align_phase(ref_motif, display_seq[canon])
 
-    # Assign each unique (parent_id, fwd, is_5p_bnd, is_3p_bnd) partial copy to its best complete raw motif.
-    partial_cache: dict[tuple[int | None, str, bool, bool], tuple[str, str, int, float, bool]] = {}
+    # Assign each unique (parent_id, seq, ori, is_5p_bnd, is_3p_bnd) partial copy to its best complete raw motif.
+    # Always align forward genomic `seq` against oriented `target` (`dseq` for '+', `rc(dseq)` for '-')
+    # so 5'/3' boundary flags (`lead_h`/`trail_h`) and CIGAR op direction match `anno.rs` identically.
+    partial_cache: dict[tuple[int | None, str, str, bool, bool], tuple[str, str, int, float, bool]] = {}
 
     def _match_partial(
-        pid: int | None, fwd: str, is_5p_bnd: bool, is_3p_bnd: bool
+        pid: int | None, seq: str, ori: str, is_5p_bnd: bool, is_3p_bnd: bool
     ) -> tuple[str, str, int, float, bool]:
-        key = (pid, fwd, is_5p_bnd, is_3p_bnd)
+        key = (pid, seq, ori, is_5p_bnd, is_3p_bnd)
         cached = partial_cache.get(key)
         if cached is not None:
             return cached
@@ -475,13 +477,13 @@ def make_raw(
         all_candidates: list[tuple[int, int, int, int, str]] = []
         for canon in raw_catalog:
             dseq = display_seq[canon]
-            mlen = len(dseq)
-            res = edlib.align(fwd, dseq, mode="HW", task="locations")
+            target = rc(dseq) if ori == "-" else dseq
+            mlen = len(target)
+            res = edlib.align(seq, target, mode="HW", task="locations")
             dist = int(res["editDistance"])
             if dist < 0:
                 continue
             locs = res.get("locations") or []
-            fits_one = any((t_e - t_s + 1) <= mlen for t_s, t_e in locs)
             # Prefer motifs where a 5' boundary partial aligns to the 3' suffix (t_e == mlen - 1)
             # and a 3' boundary partial aligns to the 5' prefix (t_s == 0).
             if is_5p_bnd and not is_3p_bnd:
@@ -493,29 +495,33 @@ def make_raw(
             parent_pen = 0 if (pid is not None and pid in parent_ids_by_canon.get(canon, set())) else 1
             cand = (dist, anchor_pen, parent_pen, -complete_counts[canon], canon)
             all_candidates.append(cand)
-            if fits_one:
-                fit_candidates.append(cand)
+            fit_candidates.append(cand)
 
         pool_cands = fit_candidates if fit_candidates else all_candidates
         best_canon = min(pool_cands)[4]
         dseq = display_seq[best_canon]
-        mlen = len(dseq)
-        path_res = edlib.align(fwd, dseq, mode="HW", task="path")
+        target = rc(dseq) if ori == "-" else dseq
+        mlen = len(target)
+        loc_res = edlib.align(seq, target, mode="HW", task="locations")
+        locs = loc_res.get("locations") or [(0, max(0, mlen - 1))]
+        if is_5p_bnd and not is_3p_bnd:
+            t_s, t_e = next(((s, e) for s, e in locs if e == mlen - 1), locs[0])
+        elif is_3p_bnd and not is_5p_bnd:
+            t_s, t_e = next(((s, e) for s, e in locs if s == 0), locs[0])
+        else:
+            t_s, t_e = locs[0]
+        # Align `seq` against the exact chosen target sub-slice so `ops` matches `(t_s, t_e)`
+        # even when `edlib` HW returns multiple optimal locations with different span lengths.
+        path_res = edlib.align(seq, target[t_s : t_e + 1], mode="NW", task="path")
         ecig = path_res.get("cigar") or ""
         ops = _parse_edlib_cigar_ops(ecig)
         sim = (ops.count("=") / len(ops)) if ops else 0.0
 
         if sim + 1e-9 < min_partial_similarity:
-            own_canon = canonicalize_motif_str(fwd)
-            out = (own_canon, f"{len(fwd)}=/", len(fwd) * match_score, 1.0, True)
+            fwd_own = rc(seq) if ori == "-" else seq
+            own_canon = canonicalize_motif_str(fwd_own)
+            out = (own_canon, f"{len(seq)}=/", len(seq) * match_score, 1.0, True)
         else:
-            locs = path_res.get("locations") or [(0, max(0, mlen - 1))]
-            if is_5p_bnd and not is_3p_bnd:
-                t_s, t_e = next(((s, e) for s, e in locs if e == mlen - 1), locs[0])
-            elif is_3p_bnd and not is_5p_bnd:
-                t_s, t_e = next(((s, e) for s, e in locs if s == 0), locs[0])
-            else:
-                t_s, t_e = locs[0]
             lead_miss = t_s
             trail_miss = max(0, mlen - (t_e + 1))
             lead_h = lead_miss if is_5p_bnd else 0
@@ -523,10 +529,10 @@ def make_raw(
             trail_h = trail_miss if is_3p_bnd else 0
             trail_d = 0 if is_3p_bnd else trail_miss
             eff_ops = (["D"] * lead_d) + ops + (["D"] * trail_d)
+            body = ops_to_cigar(eff_ops, 0)
             if lead_h == 0 and trail_h == 0:
-                cig = ops_to_cigar(eff_ops, mlen)
+                cig = f"{body}/"
             else:
-                body = ops_to_cigar(eff_ops, 0)
                 prefix_h = f"{lead_h}H" if lead_h > 0 else ""
                 suffix_h = f"{trail_h}H" if trail_h > 0 else ""
                 cig = f"{prefix_h}{body}{suffix_h}|"
@@ -571,7 +577,9 @@ def make_raw(
         else:
             is_5p_bnd = int(row["start"]) <= 1
             is_3p_bnd = int(row["end"]) >= int(row["length"])
-            canon, cig, sc, cn, is_standalone = _match_partial(pid, fwd, is_5p_bnd, is_3p_bnd)
+            canon, cig, sc, cn, is_standalone = _match_partial(
+                pid, seq, ori or "+", is_5p_bnd, is_3p_bnd
+            )
             if is_standalone:
                 if canon not in display_seq:
                     display_seq[canon] = fwd

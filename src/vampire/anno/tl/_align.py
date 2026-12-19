@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import numpy as np
+    import pandas as pd
     import anndata as ad
     import polars as pl
 
@@ -1249,7 +1250,7 @@ def motif_msa(
                 "alignment": {},
                 "consensus": "",
                 "n_motifs": 0,
-                "variants": pl.DataFrame(),
+                "variants": pl.DataFrame().to_pandas(),
             }
             return adata
 
@@ -1284,9 +1285,10 @@ def motif_msa(
                 ci += 1
         alignment["reference"] = "".join(consensus_aln_list)
 
-        # Compute variants directly from MSA alignment (reflects squeeze)
+        # Compute variants directly from MSA alignment (reflects squeeze).
+        # Store as h5ad-serializable pandas.DataFrame so adata.write_h5ad() succeeds.
         variants_list = _msa_alignment_to_variants(alignment, consensus)
-        variants_df = pl.DataFrame(variants_list)
+        variants_df = _variants_to_h5ad_pandas(pl.DataFrame(variants_list))
 
         adata.uns[store_key] = {
             "mode": "msa",
@@ -1467,8 +1469,8 @@ def motif_msa(
         variants_df = pl.DataFrame(variants_list)
 
         # Step 5b: Reposition same-base insertions to most divergent positions
-        variants_df = _reposition_homopolymer_insertions_in_variants(
-            variants_df, ref_seq
+        variants_df = _variants_to_h5ad_pandas(
+            _reposition_homopolymer_insertions_in_variants(variants_df, ref_seq)
         )
 
         adata.uns[store_key] = {
@@ -1596,6 +1598,20 @@ def _pairwise_alignment_to_variants(
             continue
 
     return variants
+
+
+def _variants_to_h5ad_pandas(variants_df: pl.DataFrame) -> pd.DataFrame:
+    """Convert variants Polars DataFrame to h5ad-serializable pandas DataFrame.
+
+    ``anndata.write_h5ad`` / ``h5py`` rejects object columns mixing ``str`` and
+    ``None``, so nullable string columns are filled with ``""`` and cast to
+    ``str``.
+    """
+    pdf = variants_df.to_pandas()
+    for col in ("sample", "type", "ref", "alt", "seq"):
+        if col in pdf.columns:
+            pdf[col] = pdf[col].fillna("").astype(str)
+    return pdf
 
 
 def _msa_alignment_to_variants(

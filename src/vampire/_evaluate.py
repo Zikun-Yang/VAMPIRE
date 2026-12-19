@@ -96,14 +96,44 @@ def _label_sort_key(label: str) -> tuple[int, int, str]:
     return (10**9, 0, str(label))
 
 
+def _is_partial_cigar(cigar_series: pd.Series) -> pd.Series:
+    """Return boolean mask for partial copies (``|`` / ``H`` or non-empty CIGAR lacking ``/``)."""
+    s = cigar_series.fillna("").astype(str).str.strip()
+    return s.str.endswith("|") | s.str.contains("H", regex=False) | (s.ne("") & ~s.str.endswith("/"))
+
+
 def read_inputs(prefix: str) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Read annotation + motif tables once, dropping unannotated (".") rows."""
+    """Read annotation + motif tables once, dropping unannotated (".") and partial boundary rows."""
     annotation = pd.read_table(f"{prefix}.annotation.tsv", sep="\t", header=0, na_values=NAN_VALUES)
     motif = pd.read_table(f"{prefix}.motif.tsv", sep="\t", header=0, na_values=NAN_VALUES)
 
-    # drop rows without an assigned motif (unannotated segments) or sequence
-    annotation = annotation.dropna(subset=["motif", "sequence"]).reset_index(drop=True)
+    # drop rows without an assigned motif (unannotated segments), sequence, or valid strand
+    annotation = annotation.dropna(subset=["motif", "sequence", "orientation"]).reset_index(drop=True)
+    annotation = annotation.loc[annotation["orientation"].isin(["+", "-"])].reset_index(drop=True)
     motif = motif.dropna(subset=["motif"]).reset_index(drop=True)
+
+    # drop boundary-truncated partial copies (marked with trailing '|' or 'H' hard-clipping);
+    # their shorter length introduces artificial length-difference penalties in global cyclic distance
+    if "cigar" in annotation.columns and not annotation.empty:
+        partial_mask = _is_partial_cigar(annotation["cigar"])
+        n_partial = int(partial_mask.sum())
+        if n_partial > 0:
+            all_mids = set(annotation["motif"].astype(int).unique().tolist())
+            annotation = annotation.loc[~partial_mask].reset_index(drop=True)
+            kept_mids = (
+                set(annotation["motif"].astype(int).unique().tolist())
+                if not annotation.empty
+                else set()
+            )
+            dropped_mids = sorted(all_mids - kept_mids)
+            logger.info(
+                f"evaluate: excluded {n_partial} partial boundary copies (CIGAR with '|' or 'H')"
+            )
+            if dropped_mids:
+                logger.info(
+                    f"evaluate: omitted motif(s) with no full copies: {dropped_mids}"
+                )
+
     return annotation, motif
 
 

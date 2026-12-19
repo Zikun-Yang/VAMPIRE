@@ -20,6 +20,7 @@ def logo(
     feature: Literal["count", "probability", "information"] = "information",
     *,
     drop_gap: bool = False,
+    store_key: str = "motif_msa",
     colormap: dict | None = None,
     conserved_color: str | None = "#cccccc",
     title: str = "",
@@ -39,6 +40,9 @@ def logo(
     drop_gap: bool
         If True, exclude gap ("-") from counting and plotting. Only A/C/G/T
         are shown. Default is False (backward-compatible).
+    store_key: str
+        Key in ``adata.uns`` storing ``vp.anno.tl.motif_msa()`` results.
+        Default is ``"motif_msa"``.
     colormap: dict[str, str] | None. optional
         The colors of the bases. Default is None, using the default colormap.
     conserved_color: str | None
@@ -79,15 +83,19 @@ def logo(
     import plotly.graph_objects as go
 
     # Retrieve motif_msa alignment results (required)
-    msa_result = adata.uns.get("motif_msa")
+    msa_result = adata.uns.get(store_key)
     if msa_result is None:
         raise KeyError(
-            "Motif alignment not found at uns['motif_msa']. "
+            f"Motif alignment not found at uns['{store_key}']. "
             "Run vp.anno.tl.motif_msa() first."
         )
 
-    ref_seq = msa_result["reference"]
-    alignment = msa_result["alignment"]
+    ref_seq = msa_result.get("reference") or ""
+    alignment = msa_result.get("alignment") or {}
+    if not ref_seq or not alignment:
+        raise ValueError(
+            f"Empty motif alignment at uns['{store_key}']; cannot render sequence logo."
+        )
 
     # Include 'N' in the alphabet automatically if ambiguous bases are present
     has_n = ("N" in ref_seq) or any("N" in seq for seq in alignment.values())
@@ -118,7 +126,12 @@ def logo(
                     count[pos, LETTER_TO_IDX[base]] += cn
 
         variants = msa_result["variants"]
-        for row in variants.iter_rows(named=True):
+        variant_rows = (
+            variants.iter_rows(named=True)
+            if hasattr(variants, "iter_rows")
+            else variants.to_dict("records")
+        )
+        for row in variant_rows:
             motif_id = row["sample"]
             cn = id_to_cn.get(str(motif_id), 1)
             pos = row["pos"]

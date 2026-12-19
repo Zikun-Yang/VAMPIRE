@@ -99,7 +99,7 @@ def motif_msa(
 
     mode: str = result.get("mode", "pairwise")
     ref_seq: str = result["reference"]
-    variants_df: pl.DataFrame = result["variants"]
+    variants_df = result["variants"]
     logger.info(
         "You are using alignment data generated in %s mode.",
         mode
@@ -235,7 +235,12 @@ def motif_msa(
     if len(variants_df) > 0:
         variant_groups: dict[tuple[str, int], list[dict]] = {}
         occupied_cells: set[tuple[str, int]] = set()
-        for row in variants_df.iter_rows(named=True):
+        variant_rows = (
+            variants_df.iter_rows(named=True)
+            if hasattr(variants_df, "iter_rows")
+            else variants_df.to_dict("records")
+        )
+        for row in variant_rows:
             key = (row["sample"], row["pos"])
             rec = {k: v for k, v in row.items() if k not in ("sample", "pos")}
             variant_groups.setdefault(key, []).append(rec)

@@ -2,7 +2,7 @@
 
 Evaluate motif-level annotation quality for a `vampire anno` result set.
 
-This subcommand computes rotation-aware edit distances between every observed repeat copy (`sequence` in `<prefix>.annotation.tsv`) and every motif in `<prefix>.motif.tsv`. It outputs distance matrices and heatmaps across four views (`raw` vs. reference-distance-`normalized` distance × `merged` vs. `separate` strand), making it easy to spot over-split motifs, misassigned copies, or strand-specific divergence before running `vampire refine`.
+This subcommand computes rotation-aware global cyclic edit distances between every complete repeat copy (`sequence` in `<prefix>.annotation.tsv`, automatically excluding unannotated `.` gaps and boundary-truncated partial copies marked with `|` / `H` in CIGAR) and every motif in `<prefix>.motif.tsv`. It outputs distance matrices and heatmaps across four views (`raw` vs. reference-distance-`normalized` distance × `merged` vs. `separate` strand), making it easy to spot over-split motifs, misassigned copies, or strand-specific divergence before running `vampire refine`.
 
 ## Usage
 

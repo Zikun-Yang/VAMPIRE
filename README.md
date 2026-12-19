@@ -120,7 +120,7 @@ Verify your installation with `vampire --version` and `vampire --help`. See the 
 
 ### CLI Usage
 
-Want to try VAMPIRE right away on real human data (< 10 seconds)? Run the bundled [`examples/quickstart.sh`](examples/quickstart.sh) script:
+Want to try VAMPIRE right away on real human data (< 10 seconds)? Run the bundled [`examples/quickstart.sh`](https://github.com/Zikun-Yang/VAMPIRE/blob/main/examples/quickstart.sh) script:
 
 ```bash
 bash examples/quickstart.sh
@@ -211,4 +211,4 @@ By default, `vampire anno` also leverages the built-in `base` reference motif se
 
 - **Questions & Bug Reports:** Open an issue on the [GitHub Issues page](https://github.com/Zikun-Yang/VAMPIRE/issues).
 - **Contributions:** Pull requests are welcome—see the [Contributing Guide](https://vampire-tr.readthedocs.io/en/latest/contributing/index.html).
-- **License:** Distributed under the [MIT License](LICENSE).
+- **License:** Distributed under the [MIT License](https://github.com/Zikun-Yang/VAMPIRE/blob/main/LICENSE).

@@ -179,6 +179,58 @@ class TestEvaluateFirstPrinciples:
         assert norm_m.loc["0", "1"] == -6.0
         assert norm_m.loc["0", "0"] == 6.0
 
+    def test_evaluate_excludes_partial_boundary_copies(self, tmp_path):
+        # Full copies match their motif with 0 edit distance; boundary partial copies
+        # (marked with '|' / 'H' in CIGAR) must be excluded so length truncation does
+        # not inflate global cyclic distances or normalized residuals.
+        m0 = "GTTATGTCCCTTACAGGATTTCACATATCCCTATTCTCAGACAGGAATAGGGATATGTGAGCTATGATA"
+        m1 = "GTTATGTCCCTTATAGAATTTCACATATCCCTATTCTCAGACAGGAATAGGGATATGTGAACTATGATA"
+        m2 = "GTTATGTCCCTTATAGAATTTCACAAATCCCTATTCTCAGGCAGGAATAGGGATATGTGACTATGATA"
+        prefix = tmp_path / "partial_eval"
+        pd.DataFrame(
+            [
+                {"id": 0, "motif": m0, "copyNumber": 2.7, "label": "UNKNOWN"},
+                {"id": 1, "motif": m1, "copyNumber": 2.0, "label": "UNKNOWN"},
+                {"id": 2, "motif": m2, "copyNumber": 0.7, "label": "UNKNOWN"},
+            ]
+        ).to_csv(f"{prefix}.motif.tsv", sep="\t", index=False)
+        pd.DataFrame(
+            [
+                {"chrom": "s1", "length": 300, "start": 1, "end": 69, "motif": 0, "orientation": "+", "sequence": m0, "score": 138, "cigar": "69=/"},
+                {"chrom": "s1", "length": 300, "start": 70, "end": 115, "motif": 0, "orientation": "+", "sequence": m0[:46], "score": 92, "cigar": "46=23H|"},
+                {"chrom": "s1", "length": 300, "start": 116, "end": 184, "motif": 1, "orientation": "+", "sequence": m1, "score": 138, "cigar": "69=/"},
+                {"chrom": "s1", "length": 300, "start": 185, "end": 252, "motif": 1, "orientation": "+", "sequence": m1[1:], "score": 136, "cigar": "1H68=|"},
+                # Motif 2 has ONLY a partial boundary copy -> cleanly omitted from full-copy matrix
+                {"chrom": "s1", "length": 300, "start": 253, "end": 298, "motif": 2, "orientation": "+", "sequence": m2[:46], "score": 92, "cigar": "46=22H|"},
+            ]
+        ).to_csv(f"{prefix}.annotation.tsv", sep="\t", index=False)
+
+        out = tmp_path / "eval_partial"
+        run_evaluate({"prefix": str(prefix), "output": str(out), "threads": 1, "show_distance": True})
+
+        raw_m = pd.read_table(f"{out}_raw_merged_distance.tsv", index_col=0)
+        raw_m.index = raw_m.index.astype(str)
+        norm_m = pd.read_table(f"{out}_normalized_merged_distance.tsv", index_col=0)
+        assert list(raw_m.index) == ["0", "1"]
+        assert raw_m.loc["0", "0"] == 0.0
+        assert raw_m.loc["1", "1"] == 0.0
+        assert raw_m.loc["0", "1"] == raw_m.loc["1", "0"]
+        assert np.allclose(norm_m.to_numpy(dtype=float), 0.0)
+
+        # Degenerate case: if ALL rows are partial, run_evaluate skips gracefully
+        only_part = tmp_path / "only_partial"
+        pd.DataFrame([{"id": 0, "motif": m0, "copyNumber": 0.7, "label": "UNKNOWN"}]).to_csv(
+            f"{only_part}.motif.tsv", sep="\t", index=False
+        )
+        pd.DataFrame(
+            [
+                {"chrom": "s1", "length": 46, "start": 1, "end": 46, "motif": 0, "orientation": "+", "sequence": m0[:46], "score": 92, "cigar": "46=23H|"},
+            ]
+        ).to_csv(f"{only_part}.annotation.tsv", sep="\t", index=False)
+        out_empty = tmp_path / "eval_empty"
+        run_evaluate({"prefix": str(only_part), "output": str(out_empty), "threads": 1})
+        assert not (tmp_path / "eval_empty_raw_merged_distance.tsv").exists()
+
 
 # ---------------------------------------------------------------------------
 # 3. vampire refine

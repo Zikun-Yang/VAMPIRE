@@ -49,21 +49,25 @@ class TestComplexSequence:
     """Tests using the complex 003-5bp_snv_gap_rc.fa data."""
 
     def test_ngap_handling(self, tmp_anno_cfg):
-        """N-regions should be emitted as gap rows (motif=None, cigar contains N)."""
+        """N-regions should be emitted as gap rows (motif='.', cigar contains N)."""
         cfg = tmp_anno_cfg("003-5bp_snv_gap_rc.fa", ksize=5)
         run_anno(cfg)
 
-        gap_included_count = 0
         anno_df = pl.read_csv(f"{cfg['prefix']}.annotation.tsv", separator="\t")
-        gap_rows = anno_df.filter((pl.col("chrom") == "5bp_TR_1") & (pl.col("start") >= 46) & (pl.col("end") <= 80))
-        gap_included_count += gap_rows.shape[0]
-        gap_rows = anno_df.filter((pl.col("chrom") == "5bp_TR_1") & (pl.col("start") >= 118) & (pl.col("end") <= 123))
-        gap_included_count += gap_rows.shape[0]
-        gap_rows = anno_df.filter((pl.col("chrom") == "5bp_TR_2") & (pl.col("start") >= 43) & (pl.col("end") <= 77))
-        gap_included_count += gap_rows.shape[0]
-        gap_rows = anno_df.filter((pl.col("chrom") == "5bp_TR_2") & (pl.col("start") >= 115) & (pl.col("end") <= 120))
-        gap_included_count += gap_rows.shape[0]
-        assert gap_rows.shape[0] == 0
+        for chrom, s, e in [
+            ("5bp_TR_1", 46, 80),
+            ("5bp_TR_1", 119, 123),
+            ("5bp_TR_2", 43, 77),
+            ("5bp_TR_2", 116, 120),
+        ]:
+            overlap = anno_df.filter(
+                (pl.col("chrom") == chrom) & (pl.col("end") >= s) & (pl.col("start") <= e)
+            )
+            # N-regions must be preserved as exact unannotated gap rows (never annotated as motifs)
+            assert overlap.shape[0] == 1
+            assert overlap["start"][0] == s and overlap["end"][0] == e
+            assert overlap["motif"][0] == "."
+            assert overlap["cigar"][0] == f"{e - s + 1}N"
 
     def test_snv_detection(self, tmp_anno_cfg):
         """Mutated motifs should have distance > 0."""

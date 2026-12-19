@@ -12,7 +12,6 @@ keywords = ["tandem repeat", "vntr", "str", "satellite", "kmer", "de bruijn grap
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: POSIX :: Linux",
     "Operating System :: MacOS",
     "Programming Language :: Python :: 3",

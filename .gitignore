@@ -21,6 +21,8 @@ tests/*/.vampire/
 CLAUDE.md
 AGENTS.md
 agent.md
+agent_issues/
+agent_issues/**
 
 # PRD / planning documents
 prd*.md

@@ -114,10 +114,24 @@ def motif_abundance_pca(
         color_series = adata.obs[color_by]
         color_is_numeric = pd.api.types.is_numeric_dtype(color_series)
         if not color_is_numeric:
-            color_map = {
-                str(v): _RAINBOW_COLORMAP[i % len(_RAINBOW_COLORMAP)]
-                for i, v in enumerate(sorted(set(color_series.dropna().astype(str))))
-            }
+            # Preserve NaN/None samples as an explicit "NA" category instead of silently dropping them
+            color_series = color_series.astype(object).where(color_series.notna(), "NA").astype(str)
+            cats = sorted(set(color_series), key=lambda s: (1 if s == "NA" else 0, s))
+            if isinstance(colormap, dict):
+                color_map = {
+                    c: colormap.get(c, "#bdbdbd" if c == "NA" else _RAINBOW_COLORMAP[i % len(_RAINBOW_COLORMAP)])
+                    for i, c in enumerate(cats)
+                }
+            elif isinstance(colormap, (list, tuple)) and len(colormap) > 0:
+                color_map = {
+                    c: ("#bdbdbd" if c == "NA" else colormap[i % len(colormap)])
+                    for i, c in enumerate(cats)
+                }
+            else:
+                color_map = {
+                    c: ("#bdbdbd" if c == "NA" else _RAINBOW_COLORMAP[i % len(_RAINBOW_COLORMAP)])
+                    for i, c in enumerate(cats)
+                }
 
     # ---- shape mapping ----
     shape_series = None
@@ -178,7 +192,7 @@ def motif_abundance_pca(
                 showlegend=False,
             ))
         else:
-            for val in sorted(color_map.keys()):  # type: ignore[union-attr]
+            for val in color_map.keys():  # type: ignore[union-attr]
                 mask = color_series.astype(str) == val  # type: ignore[union-attr]
                 if mask.sum() == 0:
                     continue
@@ -238,7 +252,7 @@ def motif_abundance_pca(
                     name=str(sval), showlegend=True,
                 ))
         else:
-            for cval in sorted(color_map.keys()):  # type: ignore[union-attr]
+            for cval in color_map.keys():  # type: ignore[union-attr]
                 for sval in sorted(shape_map.keys()):  # type: ignore[union-attr]
                     mask = (
                         (color_series.astype(str) == cval)  # type: ignore[union-attr]

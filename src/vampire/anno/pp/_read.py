@@ -426,6 +426,7 @@ def read_anno(
             - orientation_array : dict[str, list[str]]
             - block_copy_number : dict[str, np.ndarray] (per-block copy numbers; fractional for partial boundary copies)
     """
+    import os
     import numpy as np
     import pandas as pd
     import anndata as ad
@@ -433,6 +434,9 @@ def read_anno(
     from vampire._report_utils import(
         get_copy_number
     )
+
+    # accept str or os.PathLike (e.g., pathlib.Path)
+    file = os.fspath(file)
 
     # check file existence
     if not file.endswith(".annotation.tsv"):
@@ -521,14 +525,16 @@ def read_anno(
             gap_extend_penalty = gap_extend_penalty,
         )
     
-    # filter
+    # Preserve full table (including unannotated '.' gap rows) for sample order
+    # and verbatim original sequences, then filter to annotated rows for X/motifs.
+    full_anno_df = anno_df
     anno_df = anno_df.filter(pl.col("motif").is_not_null())
 
-    chrom_order: list[str] = anno_df["chrom"].unique(maintain_order=True).to_list()
-    order_df: pl.DataFrame = pl.DataFrame({
-        "chrom": chrom_order,
-        "order": range(len(chrom_order))
-    })
+    chrom_order: list[str] = full_anno_df["chrom"].unique(maintain_order=True).to_list()
+    order_df: pl.DataFrame = pl.DataFrame(
+        {"chrom": chrom_order, "order": list(range(len(chrom_order)))},
+        schema={"chrom": pl.Utf8, "order": pl.Int64},
+    )
 
     # make obs and meta information
     obs: pd.DataFrame = (
@@ -582,27 +588,33 @@ def read_anno(
         )
         .alias("copy_number")
     )
-    X_df: pl.DataFrame = (
-        anno_df
-        .pivot(
+    if anno_df.height > 0:
+        pivoted_df: pl.DataFrame = anno_df.pivot(
             values="copy_number",
             index="chrom",
             on="motif",
-            aggregate_function="sum"
+            aggregate_function="sum",
         )
-        .fill_null(0)
-        .join(order_df, on="chrom", how="left")
-        .sort("order")
-        .drop("order")
-    )
-    # _use_raw may produce a motif catalog where a motif has no referencing
-    # blocks (e.g., after filtering empty/ambiguous motifs). Ensure the X
-    # matrix has exactly the columns declared in var.
+        X_df: pl.DataFrame = (
+            order_df
+            .join(pivoted_df, on="chrom", how="left")
+            .sort("order")
+            .drop("order")
+            .fill_null(0.0)
+        )
+    else:
+        X_df = order_df.drop("order")
+    # _use_raw or unannotated-only inputs may have motifs with no referencing
+    # blocks. Ensure the X matrix has exactly the columns declared in var.
     for col in motif_order:
         if col not in X_df.columns:
             X_df = X_df.with_columns(pl.lit(0.0).alias(col))
     X_df = X_df.select(["chrom"] + list(motif_order))
-    X: np.ndarray = X_df.drop("chrom").to_numpy()
+    X: np.ndarray = (
+        X_df.drop("chrom").to_numpy().astype(np.float64, copy=False)
+        if len(motif_order) > 0
+        else np.zeros((len(chrom_order), 0), dtype=np.float64)
+    )
     del chrom_order, order_df
     logger.debug("X matrix is created")
 
@@ -610,31 +622,38 @@ def read_anno(
     adata = ad.AnnData(X = X, obs = obs, var = var)
     logger.debug("anndata object is created")
 
-    # make uns metadata - sequence
+    # make uns metadata - sequence (verbatim, preserving any unannotated '.' gap bases)
     seq_df: pl.DataFrame = (
-        anno_df
-        .group_by("chrom")
+        full_anno_df
+        .with_columns(pl.col("sequence").fill_null(""))
+        .group_by("chrom", maintain_order=True)
         .agg(
             pl.col("sequence").str.join("")
         )
     )
     seq_dict: dict[str, str] = dict(zip(seq_df["chrom"], seq_df["sequence"]))
-    adata.uns["sequence"] = seq_dict
+    adata.uns["sequence"] = {c: seq_dict.get(c, "") for c in adata.obs.index}
     del seq_dict
     logger.debug("added .uns['sequence']")
 
     # make uns metadata - motif_array
-    motif_array_dict: dict[str, str] = dict(zip(concise_df["chrom"], concise_df["motif"])) # {"sample1" : "0,1,0,3,4"}
-    motif_array_dict: dict[str, list[str]] = {c: motif_array_dict[c].split(",") for c in adata.obs.index} # {"sample1" : ["0", "1", "0", "3" ,"4"]}
-    adata.uns["motif_array"] = motif_array_dict
-    del motif_array_dict
+    raw_motif_map: dict[str, str | None] = dict(zip(concise_df["chrom"], concise_df["motif"]))
+    adata.uns["motif_array"] = {
+        c: [tok for tok in raw_motif_map[c].split(",") if tok and tok != "."]
+        if raw_motif_map.get(c)
+        else []
+        for c in adata.obs.index
+    }
     logger.debug("added .uns['motif_array']")
 
     # make uns metadata - orientation_array
-    orientation_array_dict: dict[str, str] = dict(zip(concise_df["chrom"], concise_df["orientation"])) # {"sample1" : "+,+,-,-,+"}
-    orientation_array_dict: dict[str, list[str]] = {c: orientation_array_dict[c].split(",") for c in adata.obs.index} # {"sample1" : ["+", "+", "-", "-" ,"+"]}
-    adata.uns["orientation_array"] = orientation_array_dict
-    del orientation_array_dict
+    raw_orient_map: dict[str, str | None] = dict(zip(concise_df["chrom"], concise_df["orientation"]))
+    adata.uns["orientation_array"] = {
+        c: [tok for tok in raw_orient_map[c].split(",") if tok and tok != "."]
+        if raw_orient_map.get(c)
+        else []
+        for c in adata.obs.index
+    }
     logger.debug("added .uns['orientation_array']")
 
     # make uns metadata - per-block copy numbers for accurate plotting of partial copies
@@ -643,11 +662,11 @@ def read_anno(
         .group_by("chrom")
         .agg(pl.col("copy_number"))
     )
-    block_cn_dict: dict[str, list[float]] = {
+    raw_bcn_map: dict[str, list[float]] = {
         chrom: [float(cn) if cn is not None else float("nan") for cn in cns]
         for chrom, cns in zip(block_cn_df["chrom"].to_list(), block_cn_df["copy_number"].to_list())
     }
-    adata.uns["block_copy_number"] = block_cn_dict
+    adata.uns["block_copy_number"] = {c: raw_bcn_map.get(c, []) for c in adata.obs.index}
     logger.debug("added .uns['block_copy_number']")
 
     # make varp (pairwise) - motif distance
