@@ -63,7 +63,7 @@ impl Default for AnnoConfig {
             annotation_min_similarity: 0.6,
             finding_min_similarity: 0.5,
             scoring: ScoringParams::anno_default(),
-            threads: 1,
+            threads: 4,
             gpu: false,
             gpu_strict: false,
         }
@@ -294,10 +294,11 @@ pub fn compute_motif_distances_rs_with_gpu(
     motifs: &[AnnoMotif],
     threads: usize,
     gpu_backend: Option<&crate::cuda::CudaBackend>,
-) -> Vec<AnnoDist> {
+    gpu_strict: bool,
+) -> Result<Vec<AnnoDist>, String> {
     let n = motifs.len();
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut pairs: Vec<(usize, usize, bool)> = Vec::with_capacity(n * n);
     for i in 0..n {
@@ -400,39 +401,47 @@ pub fn compute_motif_distances_rs_with_gpu(
                     });
                 }
             }
-            if let Ok(gpu_dists) =
-                backend.cyclic_edit_dist_batch(&raw_buf, &cands, gpu_pair_indices.len(), max_lb)
-            {
-                let mut map_dist = vec![usize::MAX; pairs.len()];
-                for (gi, &pidx) in gpu_pair_indices.iter().enumerate() {
-                    map_dist[pidx] = gpu_dists[gi];
-                }
-                let built = run_in_pool(&|| {
-                    let build_one = |(pidx, &(i, j, is_rc)): (usize, &(usize, usize, bool))| {
-                        let d = if map_dist[pidx] != usize::MAX {
-                            map_dist[pidx]
-                        } else {
-                            let q = if is_rc {
-                                rc_motifs[j].as_str()
-                            } else {
-                                motifs[j].motif.as_str()
-                            };
-                            cyclic_edit_distance(&motifs[i].motif, q).0
-                        };
-                        AnnoDist {
-                            target: i,
-                            query: j,
-                            distance: d,
-                            is_rc,
-                        }
-                    };
-                    if eff_threads <= 1 {
-                        pairs.iter().enumerate().map(build_one).collect()
-                    } else {
-                        pairs.par_iter().enumerate().map(build_one).collect()
+            match backend.cyclic_edit_dist_batch(&raw_buf, &cands, gpu_pair_indices.len(), max_lb) {
+                Ok(gpu_dists) => {
+                    let mut map_dist = vec![usize::MAX; pairs.len()];
+                    for (gi, &pidx) in gpu_pair_indices.iter().enumerate() {
+                        map_dist[pidx] = gpu_dists[gi];
                     }
-                });
-                out_opt = Some(built);
+                    let built = run_in_pool(&|| {
+                        let build_one = |(pidx, &(i, j, is_rc)): (usize, &(usize, usize, bool))| {
+                            let d = if map_dist[pidx] != usize::MAX {
+                                map_dist[pidx]
+                            } else {
+                                let q = if is_rc {
+                                    rc_motifs[j].as_str()
+                                } else {
+                                    motifs[j].motif.as_str()
+                                };
+                                cyclic_edit_distance(&motifs[i].motif, q).0
+                            };
+                            AnnoDist {
+                                target: i,
+                                query: j,
+                                distance: d,
+                                is_rc,
+                            }
+                        };
+                        if eff_threads <= 1 {
+                            pairs.iter().enumerate().map(build_one).collect()
+                        } else {
+                            pairs.par_iter().enumerate().map(build_one).collect()
+                        }
+                    });
+                    out_opt = Some(built);
+                }
+                Err(e) => {
+                    if gpu_strict {
+                        return Err(e);
+                    }
+                    eprintln!(
+                        "[vampire-gpu] warning: GPU motif distance failed ({e}), falling back to CPU"
+                    );
+                }
             }
         }
     }
@@ -472,7 +481,7 @@ pub fn compute_motif_distances_rs_with_gpu(
             .then_with(|| a.query.cmp(&b.query))
             .then_with(|| a.is_rc.cmp(&b.is_rc))
     });
-    out
+    Ok(out)
 }
 
 #[derive(Clone, Debug)]
@@ -480,6 +489,7 @@ struct CandidatePoolEntry {
     seq: String, // Canonical ACGT uppercase
     label: String,
     support: usize,
+    is_ref: bool,
 }
 
 /// Double-strand symmetric motif polishing:
@@ -493,7 +503,7 @@ fn polish_candidate_motifs(
     ref_motifs: &[(String, String)],
     cfg: &AnnoConfig,
 ) -> Vec<CandidatePoolEntry> {
-    let mut prepped_refs: Vec<(String, String)> = Vec::new(); // (label, fwd_canon)
+    let mut prepped_refs: Vec<(String, String, String)> = Vec::new(); // (label, orig_clean, fwd_canon)
     for (lbl, seq) in ref_motifs {
         let clean: String = seq
             .bytes()
@@ -506,30 +516,39 @@ fn polish_candidate_motifs(
             continue;
         }
         let fwd_c = booth_canonicalize(&clean);
-        prepped_refs.push((lbl.clone(), fwd_c));
+        prepped_refs.push((lbl.clone(), clean, fwd_c));
     }
 
     if cfg.no_denovo {
-        // Pure reference mode: filter optional lmin/lmax and deduplicate canonically/RC
+        // Pure reference mode: filter optional lmin/lmax unless --force, preserve exact ref phase under --force
         let mut seen: FastSet<String> = FastSet::default();
         let mut out = Vec::new();
-        for (lbl, fwd_c) in prepped_refs {
-            if let Some(mn) = cfg.lmin {
-                if fwd_c.len() < mn {
-                    continue;
+        for (lbl, orig_clean, fwd_c) in prepped_refs {
+            if !cfg.force {
+                if let Some(mn) = cfg.lmin {
+                    if fwd_c.len() < mn {
+                        continue;
+                    }
                 }
-            }
-            if let Some(mx) = cfg.lmax {
-                if fwd_c.len() > mx {
-                    continue;
+                if let Some(mx) = cfg.lmax {
+                    if fwd_c.len() > mx {
+                        continue;
+                    }
                 }
             }
             let key = strand_canonical_key(&fwd_c, cfg.reverse);
             if seen.insert(key.clone()) {
                 out.push(CandidatePoolEntry {
-                    seq: if cfg.reverse { key } else { fwd_c },
+                    seq: if cfg.force {
+                        orig_clean
+                    } else if cfg.reverse {
+                        key
+                    } else {
+                        fwd_c
+                    },
                     label: lbl,
                     support: 1,
+                    is_ref: true,
                 });
             }
         }
@@ -543,12 +562,23 @@ fn polish_candidate_motifs(
         if seq.is_empty() {
             continue;
         }
+        if let Some(mn) = cfg.lmin {
+            if seq.len() < mn {
+                continue;
+            }
+        }
+        if let Some(mx) = cfg.lmax {
+            if seq.len() > mx {
+                continue;
+            }
+        }
         let mut label = "UNKNOWN".to_string();
+        let mut is_ref = false;
 
         if !prepped_refs.is_empty() {
             let mut best_sim = -1.0_f64;
             let mut best_ref_lbl = "";
-            let mut best_ref_seq = "";
+            let mut best_ref_orig = "";
             let mut best_is_rc = false;
 
             let rc_seq = if cfg.reverse {
@@ -557,7 +587,7 @@ fn polish_candidate_motifs(
                 None
             };
 
-            for (rlbl, rfwd) in &prepped_refs {
+            for (rlbl, rorig, rfwd) in &prepped_refs {
                 let max_l = seq.len().max(rfwd.len());
                 if max_l == 0 {
                     continue;
@@ -572,7 +602,7 @@ fn polish_candidate_motifs(
                 if sim_fwd > best_sim {
                     best_sim = sim_fwd;
                     best_ref_lbl = rlbl.as_str();
-                    best_ref_seq = rfwd.as_str();
+                    best_ref_orig = rorig.as_str();
                     best_is_rc = false;
                 }
                 if let Some(ref rc_s) = rc_seq {
@@ -581,7 +611,7 @@ fn polish_candidate_motifs(
                     if sim_rev > best_sim {
                         best_sim = sim_rev;
                         best_ref_lbl = rlbl.as_str();
-                        best_ref_seq = rfwd.as_str();
+                        best_ref_orig = rorig.as_str();
                         best_is_rc = true;
                     }
                 }
@@ -589,8 +619,9 @@ fn polish_candidate_motifs(
 
             if best_sim >= cfg.finding_min_similarity {
                 label = best_ref_lbl.to_string();
+                is_ref = true;
                 if cfg.force {
-                    seq = best_ref_seq.to_string();
+                    seq = best_ref_orig.to_string();
                 } else if best_is_rc && cfg.reverse {
                     // Canonicalize onto matched ref strand first before RC-equivalence folding
                     seq = booth_canonicalize(&reverse_complement(&seq));
@@ -602,6 +633,7 @@ fn polish_candidate_motifs(
             seq,
             label,
             support: dm.support,
+            is_ref,
         });
     }
 
@@ -613,12 +645,13 @@ fn polish_candidate_motifs(
         let key = if cfg.reverse {
             strand_canonical_key(&entry.seq, true)
         } else {
-            entry.seq.clone()
+            booth_canonicalize(&entry.seq)
         };
         if let Some(prev) = merged.get_mut(&key) {
             prev.support = prev.support.saturating_add(entry.support);
-            if prev.label == "UNKNOWN" && entry.label != "UNKNOWN" {
+            if !prev.is_ref && entry.is_ref {
                 prev.label = entry.label;
+                prev.is_ref = true;
                 if cfg.force {
                     prev.seq = entry.seq;
                 }
@@ -631,8 +664,33 @@ fn polish_candidate_motifs(
                     seq: if cfg.force { entry.seq } else { key },
                     label: entry.label,
                     support: entry.support,
+                    is_ref: entry.is_ref,
                 },
             );
+        }
+    }
+
+    // Under `--force`, ensure ALL reference motifs from `-m/--motif` are added to the annotation
+    // pool (preserving their exact reference phase and without lmin/lmax filtering).
+    if cfg.force {
+        for (rlbl, rorig, rfwd) in prepped_refs {
+            let key = if cfg.reverse {
+                strand_canonical_key(&rfwd, true)
+            } else {
+                rfwd
+            };
+            if !merged.contains_key(&key) {
+                order.push(key.clone());
+                merged.insert(
+                    key,
+                    CandidatePoolEntry {
+                        seq: rorig,
+                        label: rlbl,
+                        support: 1,
+                        is_ref: true,
+                    },
+                );
+            }
         }
     }
 
@@ -653,23 +711,252 @@ fn polish_candidate_motifs(
         .collect();
 
     let mut final_list = Vec::with_capacity(order.len());
+    let mut denovo_kept = 0usize;
     for k in order {
         let e = merged.remove(&k).unwrap();
         if e.seq.len() >= 8
-            && e.label == "UNKNOWN"
+            && !e.is_ref
             && ((cfg.reverse && is_single_motif_rc_concatemer(&e.seq, &short_set))
                 || ((e.support == 1 || e.support.saturating_mul(3) < max_sup)
                     && is_exact_concatemer(&e.seq, &short_set, cfg.reverse)))
         {
             continue;
         }
-        final_list.push(e);
+        if cfg.force && e.is_ref {
+            final_list.push(e);
+        } else if denovo_kept < cfg.motifnum {
+            denovo_kept += 1;
+            final_list.push(e);
+        }
     }
 
-    if final_list.len() > cfg.motifnum {
+    if !cfg.force && final_list.len() > cfg.motifnum {
         final_list.truncate(cfg.motifnum);
     }
     final_list
+}
+
+/// Cyclically rotate an ASCII motif string left by `shift % s.len()`.
+#[inline]
+fn rotate_motif_str(s: &str, shift: usize) -> String {
+    let m = s.len();
+    if m == 0 {
+        return String::new();
+    }
+    let k = shift % m;
+    if k == 0 {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(m);
+    out.push_str(&s[k..]);
+    out.push_str(&s[..k]);
+    out
+}
+
+/// Lock a repeat family leader motif onto the majority forward strand and the consensus
+/// 5' starting phase of the input sequences so copy 1 begins cleanly at the biological locus
+/// boundary instead of an arbitrary Booth lexicographical minimum.
+fn lock_leader_5p_phase(seq: &str, prepared: &[PreparedSeq], cfg: &AnnoConfig) -> String {
+    let m = seq.len();
+    if m <= 1 || prepared.is_empty() {
+        return seq.to_string();
+    }
+
+    let non_empty: Vec<usize> = prepared
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| (!p.valid_enc.is_empty()).then_some(i))
+        .collect();
+    if non_empty.is_empty() {
+        return seq.to_string();
+    }
+
+    // Deterministically sample up to 256 evenly-spaced sequences for fast cohort consensus.
+    let max_samples = 256usize;
+    let sample_indices: Vec<usize> = if non_empty.len() <= max_samples {
+        non_empty
+    } else {
+        (0..max_samples)
+            .map(|k| non_empty[(k * non_empty.len()) / max_samples])
+            .collect()
+    };
+
+    let m_fwd = encode_seq_bytes(seq.as_bytes());
+    let rc_str = reverse_complement(seq);
+    let m_rev = encode_seq_bytes(rc_str.as_bytes());
+    let check_rev = cfg.reverse && m_rev != m_fwd;
+    let min_seg_ops = (m / 2).max(2);
+    let probe_cap = (m.saturating_mul(4)).clamp(1024, 2400);
+
+    let per_sample: Vec<(usize, usize, Option<(bool, usize)>)> = sample_indices
+        .par_iter()
+        .map(|&si| {
+            let enc = &prepared[si].valid_enc;
+            let probe_len = enc.len().min(probe_cap);
+            let slice = &enc[..probe_len];
+            let (go, ge) = compute_scaled_gaps(slice, &cfg.scoring);
+
+            let segs_fwd = align_motif_with_bg(slice, &go, &ge, &m_fwd, &cfg.scoring);
+            let fwd_bases: usize = segs_fwd
+                .iter()
+                .filter(|s| s.ops.len() >= min_seg_ops)
+                .map(|s| s.ops.len())
+                .sum();
+
+            let (rev_bases, segs_rev) = if check_rev {
+                let sr = align_motif_with_bg(slice, &go, &ge, &m_rev, &cfg.scoring);
+                let rb: usize = sr
+                    .iter()
+                    .filter(|s| s.ops.len() >= min_seg_ops)
+                    .map(|s| s.ops.len())
+                    .sum();
+                (rb, sr)
+            } else {
+                (0usize, Vec::new())
+            };
+
+            if fwd_bases == 0 && rev_bases == 0 {
+                return (0, 0, None);
+            }
+            let is_rev = check_rev && rev_bases > fwd_bases;
+            let chosen_segs = if is_rev { &segs_rev } else { &segs_fwd };
+            let first_seg = chosen_segs
+                .iter()
+                .filter(|s| s.ops.len() >= min_seg_ops)
+                .min_by(|a, b| a.start.cmp(&b.start).then_with(|| b.ops.len().cmp(&a.ops.len())));
+            let vote = first_seg.map(|s| (is_rev, s.start_j % m));
+            (fwd_bases, rev_bases, vote)
+        })
+        .collect();
+
+    let mut total_fwd = 0usize;
+    let mut total_rev = 0usize;
+    for &(fb, rb, _) in &per_sample {
+        total_fwd = total_fwd.saturating_add(fb);
+        total_rev = total_rev.saturating_add(rb);
+    }
+    let use_rev = check_rev && total_rev > total_fwd;
+    let base_seq = if use_rev { rc_str } else { seq.to_string() };
+
+    let mut phase_counts = vec![0usize; m];
+    let mut total_votes = 0usize;
+    for &(_, _, vote) in &per_sample {
+        if let Some((is_rev, j)) = vote {
+            if is_rev == use_rev {
+                phase_counts[j] += 1;
+                total_votes += 1;
+            }
+        }
+    }
+    if total_votes == 0 {
+        return base_seq;
+    }
+
+    // Mode 5' starting phase across sampled sequences (smallest index on exact ties).
+    let mut mode_j = 0usize;
+    let mut mode_cnt = 0usize;
+    for (j, &cnt) in phase_counts.iter().enumerate() {
+        if cnt > mode_cnt {
+            mode_cnt = cnt;
+            mode_j = j;
+        }
+    }
+
+    // Handle small upstream 5' boundary jitter (1..=4 bp on longer motifs, e.g. 0-2 bp locus
+    // extraction variation across population haplotypes) by anchoring to the earliest phase in
+    // the tight upstream cluster (>= 2 sequences and >= 2% of cohort) so haplotypes do not get
+    // a spurious 1-2 bp leading sliver that shifts their waterfall column 0.
+    let mut chosen_j = mode_j;
+    let max_jitter = (m / 15).min(4);
+    if max_jitter > 0 && total_votes >= 4 {
+        for d in (1..=max_jitter).rev() {
+            let cand = (mode_j + m - d) % m;
+            let cnt = phase_counts[cand];
+            if cnt >= 2 && cnt.saturating_mul(50) >= total_votes {
+                chosen_j = cand;
+                break;
+            }
+        }
+    }
+
+    rotate_motif_str(&base_seq, chosen_j)
+}
+
+/// Align candidate motifs into shared repeat-family phases before DP copy splitting:
+/// 1. Family leaders lock onto the majority forward strand and consensus 5' repeat start phase
+///    (unless `--force` preserves explicit reference motif phase/strand).
+/// 2. Homologous variant motifs (`cyclic_edit_distance <= 45%`, length ratio `>= 55%`) align
+///    to their family leader's exact strand and phase so DP can switch freely between variants
+///    at every copy boundary without Booth-phase clashes.
+fn align_pool_phases(pool: &mut [CandidatePoolEntry], prepared: &[PreparedSeq], cfg: &AnnoConfig) {
+    if pool.is_empty() {
+        return;
+    }
+
+    let mut leaders: Vec<String> = Vec::new();
+    if cfg.force {
+        for entry in pool.iter() {
+            if entry.is_ref {
+                leaders.push(entry.seq.clone());
+            }
+        }
+    }
+
+    for entry in pool.iter_mut() {
+        if cfg.force && entry.is_ref {
+            continue;
+        }
+        let m = entry.seq.len();
+        if m <= 1 {
+            leaders.push(entry.seq.clone());
+            continue;
+        }
+
+        // Check if homologous to an already phase-locked family leader.
+        let rc_seq = if cfg.reverse {
+            Some(reverse_complement(&entry.seq))
+        } else {
+            None
+        };
+        let mut best_match: Option<(f64, usize, bool)> = None; // (norm_dist, shift, is_rev)
+        for leader in &leaders {
+            let lm = leader.len();
+            if lm <= 1 {
+                continue;
+            }
+            let min_l = m.min(lm);
+            let max_l = m.max(lm);
+            if (min_l as f64) / (max_l as f64) < 0.55 {
+                continue;
+            }
+            let max_norm = if min_l <= 3 { 0.50 + 1e-9 } else { 0.45 };
+            let (d_fwd, shift_fwd) = cyclic_edit_distance(&entry.seq, leader);
+            let norm_fwd = (d_fwd as f64) / (max_l as f64);
+            if norm_fwd <= max_norm && best_match.is_none_or(|b| norm_fwd < b.0) {
+                best_match = Some((norm_fwd, shift_fwd, false));
+            }
+            if let Some(ref rc_s) = rc_seq {
+                let (d_rev, shift_rev) = cyclic_edit_distance(rc_s, leader);
+                let norm_rev = (d_rev as f64) / (max_l as f64);
+                if norm_rev <= max_norm && best_match.is_none_or(|b| norm_rev < b.0) {
+                    best_match = Some((norm_rev, shift_rev, true));
+                }
+            }
+        }
+
+        if let Some((_, shift, is_rev)) = best_match {
+            let base = if is_rev {
+                rc_seq.as_deref().unwrap_or(&entry.seq)
+            } else {
+                entry.seq.as_str()
+            };
+            entry.seq = rotate_motif_str(base, shift);
+        } else {
+            let locked = lock_leader_5p_phase(&entry.seq, prepared, cfg);
+            entry.seq = locked.clone();
+            leaders.push(locked);
+        }
+    }
 }
 
 /// Check if `seq` (under any cyclic rotation) is an exact tiling of a single shorter motif `p`
@@ -780,7 +1067,9 @@ pub(crate) fn segment_open_cost(m: usize, params: &ScoringParams) -> i32 {
     } else {
         44
     };
-    base.max(params.match_score * 5)
+    let scaled = ((base as i64) * (params.match_score as i64) / 2) as i32;
+    scaled
+        .max(params.match_score * 5)
         .max(params.mismatch_penalty + params.match_score * 2 + 2)
 }
 
@@ -1055,6 +1344,50 @@ pub(crate) fn align_motif_with_bg(
 
 const DS_BSTATE_MAX_MOTIF_LEN: usize = 20;
 
+/// Strand-switch penalty inside double-strand Viterbi DP (`align_motif_with_bg_ds` &
+/// `try_align_short_double_strand_gap`). Set so a round-trip `+ -> - -> +` (`2 * switch_pen`)
+/// strictly exceeds the score gain of escaping 1–2 SNPs on the opposite strand
+/// (`2 * (match_score + mismatch_penalty)`), while allowing real 1-copy inversions and
+/// alternating short-STR mosaics (`m >= 5`) to score strictly higher than staying on the wrong strand.
+#[inline]
+fn strand_switch_penalty(m: usize, params: &ScoringParams) -> i32 {
+    let snp_gain = params.match_score + params.mismatch_penalty; // 6 at default (2, 4)
+    if m <= 6 {
+        (params.match_score * 2 + 1).max(5) // 5 at default (round-trip 10 > 1-SNP 6, keeps 1-SNP 5bp mosaics)
+    } else if m <= 12 {
+        (snp_gain + params.match_score * 2).max(10) // 10 at default (round-trip 20)
+    } else {
+        (snp_gain * 2 + params.match_score).max(14) // 14 at default (round-trip 28)
+    }
+}
+
+/// Strand-switch penalty for 2-state `(+, -)` interval selection in `run_dp_window`.
+/// - 1–2 bp micro-fragments (`non_i_ops <= 2`) always pay a steep barrier (`3 * match_score`,
+///   round-trip `12 > 4`) so 1–2 bp opposite-strand SNP cherries can never flip strand.
+/// - Complete copies (`non_i_ops >= m`) pay a modest barrier so genuine 1-copy inversions
+///   (even 5 bp copies carrying 1 SNP) survive round-trip transitions cleanly.
+/// - Other sub-motif partial fragments pay `match_score` for short motifs (`m <= 6`, preserving
+///   3–4 bp boundary partials) and up to `5 * match_score` for long motifs (blocking 1–9 bp cherries).
+#[inline]
+fn window_strand_switch_penalty(m: usize, non_i_ops: usize, params: &ScoringParams) -> i32 {
+    // Always block isolated 1-bp opposite-strand fragments (`1=`) on any motif length > 1.
+    if non_i_ops <= 1 && m > 1 {
+        return params.match_score * 3;
+    }
+    if m <= 6 {
+        // Short motifs (`m <= 20`) already pay `strand_switch_penalty` inside `align_motif_with_bg_ds`;
+        // avoid double-charging legitimate 2–5 bp boundary partials of 5–6 bp alternating mosaics.
+        (params.match_score / 2).max(1)
+    } else if non_i_ops >= m {
+        params.match_score * 2
+    } else {
+        let copy_score = (m as i32) * params.match_score;
+        ((copy_score - 1) / 2)
+            .min(params.match_score * 5)
+            .max(params.match_score * 2)
+    }
+}
+
 #[inline]
 fn pack_trace_ds(m_src: u8, i_src: u8, d_src: u8) -> u8 {
     (m_src & 7) | ((i_src & 1) << 3) | ((d_src & 1) << 4)
@@ -1079,13 +1412,7 @@ pub(crate) fn align_motif_with_bg_ds(
     }
 
     let seg_open = segment_open_cost(m, params);
-    let switch_pen = if m <= 6 {
-        (params.match_score * 2 + 1).max(4)
-    } else if m <= 12 {
-        (params.match_score * 3 + 1).max(6)
-    } else {
-        (params.match_score * 4 + 1).max(8)
-    };
+    let switch_pen = strand_switch_penalty(m, params);
 
     let cols = 2 * m;
     let mut prev_m = vec![NEG_INF; cols];
@@ -1398,8 +1725,91 @@ fn score_copy_ops(ops: &[u8], start_seq: usize, go: &[i32], ge: &[i32], params: 
     score
 }
 
+/// Capped affine deletion penalty for interior unaligned motif bases (`D`).
+/// - Small interior deletions (`h = 1..3`) pay exact affine deletion cost
+///   `gap_open + gap_extend * (h - 1)` so small deletions are natively absorbed as `D`.
+/// - Larger interior structural truncations saturate at
+///   `P_struct(m) = min(gap_open + 2 * gap_extend, max(0, (m - 4) * match_score))`:
+///   scales smoothly with motif length (`15` for `m >= 12`, `12` for `m = 10`, `2` for `m = 5`),
+///   blocking micro-fragments while preserving genuine half-monomer deletions and 5 bp STR mosaics.
+#[inline]
+fn internal_del_penalty(h: usize, m: usize, params: &ScoringParams) -> i32 {
+    if h == 0 || m <= 4 {
+        return 0;
+    }
+    let linear = params
+        .gap_open_penalty
+        .saturating_add(params.gap_extend_penalty.saturating_mul((h - 1) as i32));
+    let base_cap = params
+        .gap_open_penalty
+        .saturating_add(params.gap_extend_penalty.saturating_mul(2));
+    let len_cap = ((m.saturating_sub(4)) as i32).saturating_mul(params.match_score);
+    linear.min(base_cap.min(len_cap))
+}
+
+/// Format a single copy's atomic `ops` into VAMPIRE CIGAR with strict boundary vs interior rules:
+/// - Sequence-boundary unaligned motif bases (`lead_is_boundary` at seq 5' start / `trail_is_boundary`
+///   at seq 3' end) use hard-clip `H` with `0` penalty and terminate the copy with `|`.
+/// - Interior unaligned motif bases NEVER use `H`: they are real biological deletions (`D`),
+///   coalesced with adjacent `D` ops, charged `internal_del_penalty`, and terminate with `/`
+///   (unless the opposite end is a sequence boundary `H`).
+/// Returns `(cigar, effective_non_i_ops, interior_deletion_penalty)`.
+fn format_copy_cigar_with_bounds(
+    ops: &[u8],
+    m: usize,
+    start_j: usize,
+    non_i: usize,
+    lead_is_boundary: bool,
+    trail_is_boundary: bool,
+    params: &ScoringParams,
+) -> (String, usize, i32) {
+    use std::fmt::Write;
+    let lead_miss = start_j.min(m);
+    let trail_miss = m.saturating_sub(lead_miss + non_i);
+    if m > 0 && lead_miss == 0 && trail_miss == 0 {
+        return (ops_to_cigar(ops, m), non_i, 0);
+    }
+
+    let lead_h = if lead_is_boundary { lead_miss } else { 0 };
+    let lead_d = if lead_is_boundary { 0 } else { lead_miss };
+    let trail_h = if trail_is_boundary { trail_miss } else { 0 };
+    let trail_d = if trail_is_boundary { 0 } else { trail_miss };
+
+    let pen = internal_del_penalty(lead_d, m, params)
+        .saturating_add(internal_del_penalty(trail_d, m, params));
+    let eff_non_i = non_i + lead_d + trail_d;
+
+    let mut eff_ops: Vec<u8> = Vec::with_capacity(lead_d + ops.len() + trail_d);
+    if lead_d > 0 {
+        eff_ops.resize(lead_d, b'D');
+    }
+    eff_ops.extend_from_slice(ops);
+    if trail_d > 0 {
+        eff_ops.resize(eff_ops.len() + trail_d, b'D');
+    }
+
+    if lead_h == 0 && trail_h == 0 {
+        // Pure interior copy: `= + X + D == m`, complete evolutionary unit ending with `/`.
+        return (ops_to_cigar(&eff_ops, m), eff_non_i, pen);
+    }
+
+    // Sequence-boundary partial copy: `H + (= + X + D) == m`, ending with `|`.
+    let body = ops_to_cigar(&eff_ops, 0);
+    let mut out = String::with_capacity(body.len() + 12);
+    if lead_h > 0 {
+        let _ = write!(out, "{lead_h}H");
+    }
+    out.push_str(&body);
+    if trail_h > 0 {
+        let _ = write!(out, "{trail_h}H");
+    }
+    out.push('|');
+    (out, eff_non_i, pen)
+}
+
 /// Split a `LocalSegment` cleanly at motif wrap boundaries (`cur_pos == m`), preserving exact `start_j`
-/// on the first copy and NEVER applying fake MIN_PARTIAL deletion refunds.
+/// on the first copy. Hard-clip `H` + `|` is allowed ONLY at sequence 5'/3' boundaries; interior
+/// unaligned motif bases are emitted as `D` with capped affine deletion penalty.
 #[allow(clippy::too_many_arguments)]
 fn split_segment_to_copy_spans(
     seg: &LocalSegment,
@@ -1410,12 +1820,16 @@ fn split_segment_to_copy_spans(
     ge: &[i32],
     params: &ScoringParams,
     min_similarity: f64,
+    win_len: usize,
+    is_seq_start: bool,
+    is_seq_end: bool,
 ) -> Vec<CopySpan> {
     if seg.ops.is_empty() || m == 0 {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let mut cur_motif_pos = seg.start_j % m;
+    let mut copy_start_j = seg.start_j % m;
+    let mut cur_motif_pos = copy_start_j;
     let mut copy_ops: Vec<u8> = Vec::with_capacity(m + 4);
     let mut copy_start_seq = seg.start;
     let mut cur_seq = seg.start;
@@ -1432,17 +1846,27 @@ fn split_segment_to_copy_spans(
         }
         if cur_motif_pos == m {
             if cur_seq > copy_start_seq {
+                let lead_bnd = is_seq_start && copy_start_seq == 0;
+                let trail_bnd = is_seq_end && cur_seq == win_len;
                 if copy_meets_min_similarity(&copy_ops, min_similarity) {
-                    let sc = score_copy_ops(&copy_ops, copy_start_seq, go, ge, params);
-                    let cig = ops_to_cigar(&copy_ops, m);
+                    let raw_sc = score_copy_ops(&copy_ops, copy_start_seq, go, ge, params);
+                    let (cig, eff_non_i, pen) = format_copy_cigar_with_bounds(
+                        &copy_ops,
+                        m,
+                        copy_start_j,
+                        non_i_in_copy,
+                        lead_bnd,
+                        trail_bnd,
+                        params,
+                    );
                     out.push(CopySpan {
                         start: copy_start_seq,
                         end: cur_seq,
                         motif_id,
                         is_rev,
-                        score: sc,
+                        score: raw_sc - pen,
                         cigar: cig,
-                        non_i_ops: non_i_in_copy,
+                        non_i_ops: eff_non_i,
                         require_abut: false,
                     });
                 }
@@ -1455,43 +1879,62 @@ fn split_segment_to_copy_spans(
                     let t_ops = &copy_ops[leading_i..];
                     if copy_meets_min_similarity(t_ops, min_similarity) {
                         let t_start = copy_start_seq + leading_i;
-                        let t_sc = score_copy_ops(t_ops, t_start, go, ge, params);
-                        let t_cig = ops_to_cigar(t_ops, m);
+                        let t_raw_sc = score_copy_ops(t_ops, t_start, go, ge, params);
+                        let (t_cig, t_eff_non_i, t_pen) = format_copy_cigar_with_bounds(
+                            t_ops,
+                            m,
+                            copy_start_j,
+                            non_i_in_copy,
+                            false,
+                            trail_bnd,
+                            params,
+                        );
                         out.push(CopySpan {
                             start: t_start,
                             end: cur_seq,
                             motif_id,
                             is_rev,
-                            score: t_sc,
+                            score: t_raw_sc - t_pen,
                             cigar: t_cig,
-                            non_i_ops: non_i_in_copy,
+                            non_i_ops: t_eff_non_i,
                             require_abut: true,
                         });
                     }
                 }
             }
             copy_ops.clear();
+            copy_start_j = 0;
             cur_motif_pos = 0;
             copy_start_seq = cur_seq;
             non_i_in_copy = 0;
         }
     }
 
-    // Trailing partial copy (e.g., end of TR array)
+    // Trailing partial copy (boundary H if at sequence 3' end, interior D with penalty otherwise)
     if !copy_ops.is_empty()
         && cur_seq > copy_start_seq
         && copy_meets_min_similarity(&copy_ops, min_similarity)
     {
-        let sc = score_copy_ops(&copy_ops, copy_start_seq, go, ge, params);
-        let cig = ops_to_cigar(&copy_ops, m);
+        let lead_bnd = is_seq_start && copy_start_seq == 0;
+        let trail_bnd = is_seq_end && cur_seq == win_len;
+        let raw_sc = score_copy_ops(&copy_ops, copy_start_seq, go, ge, params);
+        let (cig, eff_non_i, pen) = format_copy_cigar_with_bounds(
+            &copy_ops,
+            m,
+            copy_start_j,
+            non_i_in_copy,
+            lead_bnd,
+            trail_bnd,
+            params,
+        );
         out.push(CopySpan {
             start: copy_start_seq,
             end: cur_seq,
             motif_id,
             is_rev,
-            score: sc,
+            score: raw_sc - pen,
             cigar: cig,
-            non_i_ops: non_i_in_copy,
+            non_i_ops: eff_non_i,
             require_abut: false,
         });
     }
@@ -1500,8 +1943,16 @@ fn split_segment_to_copy_spans(
 
 /// 0-background weighted interval scheduling `run_dp` across candidate `CopySpan`s on `seq[0..win_len]`.
 /// Only accepts `span.score > 0`, breaks ties favoring `+` orientation then lower `motif_id`,
-/// and enforces `require_abut` so trimmed spans can only follow an abutting upstream span.
-fn run_dp_window(win_len: usize, mut spans: Vec<CopySpan>) -> Vec<CopySpan> {
+/// enforces `require_abut` so trimmed spans can only follow an abutting upstream span,
+/// and when `reverse == true` tracks 2 strand states `(+, -)` with `window_strand_switch_penalty`
+/// so short opposite-strand SNP fragments cannot ping-pong inside a single-strand array.
+fn run_dp_window(
+    win_len: usize,
+    mut spans: Vec<CopySpan>,
+    reverse: bool,
+    motif_lens: &[usize],
+    params: &ScoringParams,
+) -> Vec<CopySpan> {
     spans.retain(|s| s.score > 0 && s.start < s.end && s.end <= win_len);
     if spans.is_empty() {
         return Vec::new();
@@ -1539,73 +1990,169 @@ fn run_dp_window(win_len: usize, mut spans: Vec<CopySpan>) -> Vec<CopySpan> {
     }
 
     const NEG_INF_I64: i64 = i64::MIN / 4;
-    let mut dp = vec![0i64; win_len + 1];
-    let mut dp_span = vec![NEG_INF_I64; win_len + 1];
-    // choice_take_span[i] = true -> dp[i] came from dp_span[i]; false -> came from dp[i-1] (0-background)
-    let mut choice_take_span = vec![false; win_len + 1];
-    // span_choice[i] = Some((span_idx, prev_used_dp_span))
-    let mut span_choice: Vec<Option<(usize, bool)>> = vec![None; win_len + 1];
+    if !reverse {
+        let mut dp = vec![0i64; win_len + 1];
+        let mut dp_span = vec![NEG_INF_I64; win_len + 1];
+        let mut choice_take_span = vec![false; win_len + 1];
+        let mut span_choice: Vec<Option<(usize, bool)>> = vec![None; win_len + 1];
+
+        for i in 1..=win_len {
+            let mut best_sp_val = NEG_INF_I64;
+            let mut best_sp_choice: Option<(usize, bool)> = None;
+
+            for &sp_idx in &by_end[i] {
+                let sp = &spans[sp_idx];
+                let (base_score, from_span_table) = if sp.require_abut {
+                    if dp_span[sp.start] <= NEG_INF_I64 / 2 {
+                        continue;
+                    }
+                    (dp_span[sp.start], true)
+                } else {
+                    (dp[sp.start], false)
+                };
+                let cand = base_score + (sp.score as i64);
+                let better = match best_sp_choice {
+                    None => true,
+                    Some((prev_idx, _)) => {
+                        if cand != best_sp_val {
+                            cand > best_sp_val
+                        } else {
+                            let prev = &spans[prev_idx];
+                            let wsp = mid_weight.get(&(sp.motif_id, sp.is_rev)).copied().unwrap_or(0);
+                            let wprev = mid_weight.get(&(prev.motif_id, prev.is_rev)).copied().unwrap_or(0);
+                            (sp.is_rev, std::cmp::Reverse(wsp), sp.motif_id, sp.start)
+                                < (prev.is_rev, std::cmp::Reverse(wprev), prev.motif_id, prev.start)
+                        }
+                    }
+                };
+                if better {
+                    best_sp_val = cand;
+                    best_sp_choice = Some((sp_idx, from_span_table));
+                }
+            }
+            dp_span[i] = best_sp_val;
+            span_choice[i] = best_sp_choice;
+
+            if best_sp_choice.is_some() && best_sp_val > dp[i - 1] {
+                dp[i] = best_sp_val;
+                choice_take_span[i] = true;
+            } else {
+                dp[i] = dp[i - 1];
+                choice_take_span[i] = false;
+            }
+        }
+
+        let mut chosen = Vec::new();
+        let mut cur = win_len;
+        let mut in_span_table = false;
+        while cur > 0 {
+            if in_span_table {
+                if let Some((sp_idx, prev_in_span)) = span_choice[cur] {
+                    let sp = spans[sp_idx].clone();
+                    cur = sp.start;
+                    in_span_table = prev_in_span;
+                    chosen.push(sp);
+                } else {
+                    in_span_table = false;
+                }
+            } else if choice_take_span[cur] {
+                in_span_table = true;
+            } else {
+                cur -= 1;
+            }
+        }
+        chosen.reverse();
+        return chosen;
+    }
+
+    // 2-state `(+, -)` weighted interval scheduling with strand-switch penalty
+    let mut dp_free = vec![[0i64; 2]; win_len + 1];
+    let mut dp_span = vec![[NEG_INF_I64; 2]; win_len + 1];
+    let mut free_take_span = vec![[false; 2]; win_len + 1];
+    // (sp_idx, prev_strand, prev_in_span_table)
+    let mut span_choice: Vec<[Option<(usize, usize, bool)>; 2]> = vec![[None; 2]; win_len + 1];
 
     for i in 1..=win_len {
-        let mut best_sp_val = NEG_INF_I64;
-        let mut best_sp_choice: Option<(usize, bool)> = None;
+        let mut best_sp_val = [NEG_INF_I64; 2];
+        let mut best_sp_choice: [Option<(usize, usize, bool)>; 2] = [None; 2];
 
         for &sp_idx in &by_end[i] {
             let sp = &spans[sp_idx];
-            let (base_score, from_span_table) = if sp.require_abut {
-                if dp_span[sp.start] <= NEG_INF_I64 / 2 {
-                    continue;
-                }
-                (dp_span[sp.start], true)
+            let s = usize::from(sp.is_rev);
+            let other = 1 - s;
+            let m = motif_lens.get(sp.motif_id).copied().unwrap_or(1).max(1);
+            let sw = window_strand_switch_penalty(m, sp.non_i_ops, params) as i64;
+
+            let (same_base, other_raw, from_span_table) = if sp.require_abut {
+                (dp_span[sp.start][s], dp_span[sp.start][other], true)
             } else {
-                (dp[sp.start], false)
+                (dp_free[sp.start][s], dp_free[sp.start][other], false)
             };
+            let other_base = if other_raw > NEG_INF_I64 / 2 {
+                other_raw - sw
+            } else {
+                NEG_INF_I64
+            };
+            let (base_score, prev_s) = if other_base > same_base {
+                (other_base, other)
+            } else {
+                (same_base, s)
+            };
+            if base_score <= NEG_INF_I64 / 2 {
+                continue;
+            }
+
             let cand = base_score + (sp.score as i64);
-            let better = match best_sp_choice {
+            let better = match best_sp_choice[s] {
                 None => true,
-                Some((prev_idx, _)) => {
-                    if cand != best_sp_val {
-                        cand > best_sp_val
+                Some((prev_idx, _, _)) => {
+                    if cand != best_sp_val[s] {
+                        cand > best_sp_val[s]
                     } else {
                         let prev = &spans[prev_idx];
                         let wsp = mid_weight.get(&(sp.motif_id, sp.is_rev)).copied().unwrap_or(0);
                         let wprev = mid_weight.get(&(prev.motif_id, prev.is_rev)).copied().unwrap_or(0);
-                        (sp.is_rev, std::cmp::Reverse(wsp), sp.motif_id, sp.start)
-                            < (prev.is_rev, std::cmp::Reverse(wprev), prev.motif_id, prev.start)
+                        (std::cmp::Reverse(wsp), sp.motif_id, sp.start)
+                            < (std::cmp::Reverse(wprev), prev.motif_id, prev.start)
                     }
                 }
             };
             if better {
-                best_sp_val = cand;
-                best_sp_choice = Some((sp_idx, from_span_table));
+                best_sp_val[s] = cand;
+                best_sp_choice[s] = Some((sp_idx, prev_s, from_span_table));
             }
         }
+
         dp_span[i] = best_sp_val;
         span_choice[i] = best_sp_choice;
 
-        if best_sp_choice.is_some() && best_sp_val > dp[i - 1] {
-            dp[i] = best_sp_val;
-            choice_take_span[i] = true;
-        } else {
-            dp[i] = dp[i - 1];
-            choice_take_span[i] = false;
+        for s in 0..2 {
+            if best_sp_choice[s].is_some() && best_sp_val[s] > dp_free[i - 1][s] {
+                dp_free[i][s] = best_sp_val[s];
+                free_take_span[i][s] = true;
+            } else {
+                dp_free[i][s] = dp_free[i - 1][s];
+                free_take_span[i][s] = false;
+            }
         }
     }
 
     let mut chosen = Vec::new();
     let mut cur = win_len;
+    let mut cur_s = usize::from(dp_free[win_len][1] > dp_free[win_len][0]);
     let mut in_span_table = false;
     while cur > 0 {
         if in_span_table {
-            if let Some((sp_idx, prev_in_span)) = span_choice[cur] {
+            if let Some((sp_idx, prev_s, prev_in_span)) = span_choice[cur][cur_s] {
                 let sp = spans[sp_idx].clone();
                 cur = sp.start;
+                cur_s = prev_s;
                 in_span_table = prev_in_span;
                 chosen.push(sp);
             } else {
                 in_span_table = false;
             }
-        } else if choice_take_span[cur] {
+        } else if free_take_span[cur][cur_s] {
             in_span_table = true;
         } else {
             cur -= 1;
@@ -1616,18 +2163,23 @@ fn run_dp_window(win_len: usize, mut spans: Vec<CopySpan>) -> Vec<CopySpan> {
 }
 
 /// Semiglobal alignment of a short internal gap `gap_seq` against an arbitrary substring of cyclic `motif`.
+/// Strictly requires positive alignment score (`best_s > 0`), `>= 70%` match fraction, and
+/// `min_similarity`, returning 1 (or 2 if wrapping across motif boundary `m`) `CopySpan`s
+/// formatted with exact `H` + `|` CIGARs.
 #[allow(clippy::too_many_arguments)]
 fn try_align_short_internal_gap(
     gap_seq: &[i8],
+    gap_start: usize,
     motif_oriented: &[i8],
-    m: usize,
+    mid: usize,
+    is_rev: bool,
     go_gap: &[i32],
     ge_gap: &[i32],
     params: &ScoringParams,
-    same_bounding_motif: bool,
     min_similarity: f64,
-) -> Option<(i32, String, usize)> {
+) -> Option<(i32, Vec<CopySpan>)> {
     let gl = gap_seq.len();
+    let m = motif_oriented.len();
     if gl < 2 || m == 0 || gl >= m {
         return None;
     }
@@ -1697,13 +2249,8 @@ fn try_align_short_internal_gap(
             best_j = j;
         }
     }
-    let allow_micro_snv = same_bounding_motif && m >= 10 && gl <= 5;
-    let min_allowed_score = if allow_micro_snv {
-        -(params.mismatch_penalty.max(params.gap_open_penalty))
-    } else {
-        1
-    };
-    if best_s < min_allowed_score {
+    // Never emit zero- or negative-score annotations (Bug B first-principles invariant)
+    if best_s <= 0 {
         return None;
     }
 
@@ -1747,20 +2294,73 @@ fn try_align_short_internal_gap(
         }
     }
 
-    // Require at least 70% matches over gap_len (or at most 1 edit for <=5bp internal fragments between same-motif copies)
-    if allow_micro_snv {
-        if matches + 1 < gl {
-            return None;
-        }
-    } else if matches * 10 < gl * 7 {
+    if matches * 10 < gl * 7 {
         return None;
     }
     ops_rev.reverse();
-    if min_similarity > 0.67 && !copy_meets_min_similarity(&ops_rev, min_similarity) {
+    if !copy_meets_min_similarity(&ops_rev, min_similarity) {
         return None;
     }
-    let cig = ops_to_cigar(&ops_rev, m);
-    Some((best_s, cig, non_i))
+
+    let start_j = c % m;
+    if non_i <= m && start_j + non_i <= m {
+        // Strictly internal gap: represent missing motif bases as `D` + `/` (never interior `H`).
+        let (cig, eff_non_i, _pen) = format_copy_cigar_with_bounds(
+            &ops_rev,
+            m,
+            start_j,
+            non_i,
+            false,
+            false,
+            params,
+        );
+        return Some((
+            best_s,
+            vec![CopySpan {
+                start: gap_start,
+                end: gap_start + gl,
+                motif_id: mid,
+                is_rev,
+                score: best_s,
+                cigar: cig,
+                non_i_ops: eff_non_i,
+                require_abut: false,
+            }],
+        ));
+    }
+
+    // Fragment wrapped across motif boundary `m`: split cleanly at `m` so every span
+    // strictly satisfies `= + X + D == m` and `score > 0`.
+    let seg = LocalSegment {
+        start: 0,
+        start_j,
+        ops: ops_rev,
+    };
+    let mut spans: Vec<CopySpan> = split_segment_to_copy_spans(
+        &seg,
+        m,
+        mid,
+        is_rev,
+        go_gap,
+        ge_gap,
+        params,
+        min_similarity,
+        gl,
+        false,
+        false,
+    )
+    .into_iter()
+    .filter(|sp| !sp.require_abut)
+    .collect();
+    if spans.is_empty() || spans.iter().any(|sp| sp.score <= 0) {
+        return None;
+    }
+    let total_score: i32 = spans.iter().map(|sp| sp.score).sum();
+    for sp in &mut spans {
+        sp.start += gap_start;
+        sp.end += gap_start;
+    }
+    Some((total_score, spans))
 }
 
 /// Exact cyclic Viterbi alignment without `B`-state opening penalty for a short, strictly internal
@@ -1946,11 +2546,22 @@ fn try_align_short_cyclic_gap(
         start_j,
         ops: ops_rev,
     };
-    let mut spans: Vec<CopySpan> =
-        split_segment_to_copy_spans(&seg, m, mid, is_rev, gap_go, gap_ge, params, min_similarity)
-            .into_iter()
-            .filter(|sp| !sp.require_abut)
-            .collect();
+    let mut spans: Vec<CopySpan> = split_segment_to_copy_spans(
+        &seg,
+        m,
+        mid,
+        is_rev,
+        gap_go,
+        gap_ge,
+        params,
+        min_similarity,
+        gl,
+        false,
+        false,
+    )
+    .into_iter()
+    .filter(|sp| !sp.require_abut)
+    .collect();
     if spans.is_empty() || spans.iter().any(|sp| sp.score <= 0) {
         return None;
     }
@@ -1985,7 +2596,7 @@ fn try_align_short_double_strand_gap(
     }
 
     let cols = 2 * m;
-    let switch_pen = params.match_score * 2 + 1;
+    let switch_pen = strand_switch_penalty(m, params);
 
     let mut prev_m = vec![NEG_INF; cols];
     let mut prev_i = vec![NEG_INF; cols];
@@ -2244,6 +2855,9 @@ fn try_align_short_double_strand_gap(
             gap_ge,
             params,
             min_similarity,
+            gl,
+            false,
+            false,
         )
         .into_iter()
         .filter(|sp| !sp.require_abut)
@@ -2264,10 +2878,176 @@ fn try_align_short_double_strand_gap(
     Some((best_val, out_spans))
 }
 
+/// Exact complete-copy tiling DP over a short strictly internal gap `gap_seq` using in-pool
+/// motifs (`m >= 2`). Returns 100%-exact complete copies (`{m}=/`, score `m * match_score`)
+/// when the entire gap is covered base-for-base, recovering 1–3 copy compound-TR interruptions
+/// (e.g. `GT` inside `(AT)n`) that `segment_open_cost` suppresses on individual motifs.
+fn try_exact_tile_gap(
+    gap_seq: &[i8],
+    gap_start: usize,
+    motif_fwd: &[Vec<i8>],
+    motif_rev: &[Vec<i8>],
+    preferred_strand: bool,
+    allow_rev: bool,
+    params: &ScoringParams,
+) -> Option<Vec<CopySpan>> {
+    let gl = gap_seq.len();
+    if gl < 2 || gl > 64 {
+        return None;
+    }
+    // Build candidate (motif_id, is_rev, slice) preferring `preferred_strand` and lower motif_id
+    let mut cands: Vec<(usize, bool, &[i8])> = Vec::new();
+    for (mid, mf) in motif_fwd.iter().enumerate() {
+        let m = mf.len();
+        if m < 2 || m > gl {
+            continue;
+        }
+        let pref_vec = if preferred_strand { &motif_rev[mid] } else { mf };
+        cands.push((mid, preferred_strand, pref_vec.as_slice()));
+        if allow_rev && m >= 5 {
+            let opp_vec = if preferred_strand { mf } else { &motif_rev[mid] };
+            if opp_vec != pref_vec {
+                cands.push((mid, !preferred_strand, opp_vec.as_slice()));
+            }
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+
+    // DP: dp[i] = Some((prev_pos, cand_idx, num_copies)) minimizing copy count (preferring longer exact motifs)
+    let mut dp: Vec<Option<(usize, usize, usize)>> = vec![None; gl + 1];
+    dp[0] = Some((0, 0, 0));
+    for i in 0..gl {
+        let Some((_, _, cur_cnt)) = dp[i] else {
+            continue;
+        };
+        for (cidx, &(_, _, mvec)) in cands.iter().enumerate() {
+            let m = mvec.len();
+            if i + m <= gl && &gap_seq[i..i + m] == mvec {
+                let next_cnt = cur_cnt + 1;
+                if dp[i + m].is_none_or(|(_, _, prev_cnt)| next_cnt < prev_cnt) {
+                    dp[i + m] = Some((i, cidx, next_cnt));
+                }
+            }
+        }
+    }
+    dp[gl]?;
+
+    let mut out = Vec::new();
+    let mut cur = gl;
+    while cur > 0 {
+        let (prev, cidx, _) = dp[cur]?;
+        let (mid, is_rev, mvec) = cands[cidx];
+        let m = mvec.len();
+        out.push(CopySpan {
+            start: gap_start + prev,
+            end: gap_start + cur,
+            motif_id: mid,
+            is_rev,
+            score: (m as i32) * params.match_score,
+            cigar: format!("{m}=/"),
+            non_i_ops: m,
+            require_abut: false,
+        });
+        cur = prev;
+    }
+    out.reverse();
+    Some(out)
+}
+
+/// Minimum gap length required to rescue an unannotated sub-motif interior truncation
+/// (preventing random 2–3 bp fragments on long motifs while preserving real >=1/3-monomer deletions).
+#[inline]
+fn min_internal_truncation_bases(m: usize) -> usize {
+    if m <= 5 {
+        2
+    } else if m <= 9 {
+        3
+    } else if m <= 19 {
+        5
+    } else {
+        (m / 5).clamp(5, 10)
+    }
+}
+
+/// Insert a 1-bp homopolymer insertion (`1I`) into the trailing `=` run of `cigar`,
+/// returning `(new_cigar, new_similarity)` if valid. Preserves `H + '=' + 'X' + 'D' == m`
+/// and increases `'=' + 'X' + 'I'` by 1.
+fn insert_1bp_trailing_homopolymer_i(cigar: &str) -> Option<(String, f64)> {
+    let term = cigar.chars().last()?;
+    if term != '/' && term != '|' {
+        return None;
+    }
+    let body = &cigar[..cigar.len() - 1];
+    // Parse tokens `(count, op)`
+    let mut toks: Vec<(usize, char)> = Vec::new();
+    let mut num = 0usize;
+    let mut has_num = false;
+    for ch in body.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            num = num * 10 + (d as usize);
+            has_num = true;
+        } else if has_num {
+            toks.push((num, ch));
+            num = 0;
+            has_num = false;
+        } else {
+            return None;
+        }
+    }
+    if toks.is_empty() {
+        return None;
+    }
+    // Must end with `=` (or `=` followed only by `H` on a boundary partial)
+    let eq_idx = if toks.last().unwrap().1 == '=' {
+        toks.len() - 1
+    } else if toks.len() >= 2 && toks.last().unwrap().1 == 'H' && toks[toks.len() - 2].1 == '=' {
+        toks.len() - 2
+    } else {
+        return None;
+    };
+    let eq_n = toks[eq_idx].0;
+    if eq_n == 0 {
+        return None;
+    }
+    let mut new_toks = Vec::with_capacity(toks.len() + 2);
+    new_toks.extend_from_slice(&toks[..eq_idx]);
+    if eq_n > 1 {
+        new_toks.push((eq_n - 1, '='));
+    }
+    new_toks.push((1, 'I'));
+    new_toks.push((1, '='));
+    new_toks.extend_from_slice(&toks[eq_idx + 1..]);
+
+    let mut matches = 0usize;
+    let mut align_len = 0usize;
+    let mut out = String::with_capacity(cigar.len() + 6);
+    use std::fmt::Write;
+    for (n, op) in new_toks {
+        let _ = write!(out, "{n}{op}");
+        if op == '=' {
+            matches += n;
+            align_len += n;
+        } else if matches!(op, 'X' | 'I' | 'D') {
+            align_len += n;
+        }
+    }
+    out.push(term);
+    let sim = if align_len == 0 {
+        0.0
+    } else {
+        (matches as f64) / (align_len as f64)
+    };
+    Some((out, sim))
+}
+
 /// Rescue short internal gaps strictly bounded between two annotated spans:
-/// - sub-motif partial fragments (`2 <= gap_len < max_m`, e.g. `005-18bp_partial.fa`)
-/// - short internal inversions, alternating strand runs, or mutated blocks suppressed by
-///   `segment_open_cost` (`<= 120 bp` for short motifs under `--reverse`, otherwise `<= 48..64 bp`).
+/// - 1-bp homopolymer extensions at copy boundaries absorbed cleanly as `1I` into the preceding copy
+/// - exact complete-copy tiling across in-pool motifs (compound TR interruptions like `GT` in `(AT)n`)
+/// - genuine interior structural deletions (`gap_len >= min_internal_truncation_bases(m)`, e.g. `005-18bp_partial.fa`),
+///   emitted with interior `D` + `/` (never interior `H`)
+/// - short internal inversions, alternating strand runs, or mutated blocks suppressed by `segment_open_cost`.
 #[allow(clippy::too_many_arguments)]
 fn rescue_internal_partial_gaps(
     valid_enc: &[i8],
@@ -2284,8 +3064,13 @@ fn rescue_internal_partial_gaps(
         return chosen;
     }
     let mut out = Vec::with_capacity(chosen.len() + 4);
+    let mut skip_cur = false;
     for idx in 0..chosen.len() {
-        out.push(chosen[idx].clone());
+        if skip_cur {
+            skip_cur = false;
+        } else {
+            out.push(chosen[idx].clone());
+        }
         if idx + 1 >= chosen.len() {
             continue;
         }
@@ -2299,12 +3084,59 @@ fn rescue_internal_partial_gaps(
         let right_m = motif_fwd[right.motif_id].len();
         let max_m = left_m.max(right_m);
         let min_m = left_m.min(right_m).max(1);
-        if gap_len < 2 || max_m < 3 {
+
+        // Absorb a 1-bp interior gap that continues a >=2-bp homopolymer run at the 3' end of
+        // `left` (e.g. `...CCCC` + `C` -> `...CCCCC` as `1I`), preventing motif-switch boundaries
+        // from leaving spurious 1N homopolymer cracks.
+        if gap_len == 1 {
+            if let Some(prev_out) = out.last_mut() {
+                if prev_out.end == left.end
+                    && left.end >= 2
+                    && left.end - prev_out.start >= 2
+                    && valid_enc[left.end] >= 0
+                    && valid_enc[left.end] == valid_enc[left.end - 1]
+                    && valid_enc[left.end] == valid_enc[left.end - 2]
+                {
+                    let new_sc = prev_out.score - go[left.end];
+                    if new_sc > 0 {
+                        if let Some((new_cig, new_sim)) =
+                            insert_1bp_trailing_homopolymer_i(&prev_out.cigar)
+                        {
+                            if new_sim + 1e-9 >= min_similarity {
+                                prev_out.end += 1;
+                                prev_out.score = new_sc;
+                                prev_out.cigar = new_cig;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if gap_len < 2 || max_m < 2 {
             continue;
         }
         let gap_seq = &valid_enc[left.end..right.start];
         let gap_go = &go[left.end..right.start];
         let gap_ge = &ge[left.end..right.start];
+
+        // First check 100%-exact complete-copy tiling over all in-pool motifs (handles 1–3 copy
+        // compound TR interruptions across different pool motifs, e.g. `GT` between `(AT)n` blocks).
+        if gap_len <= (max_m * 4).clamp(16, 64) {
+            if let Some(exact_spans) = try_exact_tile_gap(
+                gap_seq,
+                left.end,
+                motif_fwd,
+                motif_rev,
+                left.is_rev,
+                reverse,
+                params,
+            ) {
+                out.extend(exact_spans);
+                continue;
+            }
+        }
 
         if gap_len < max_m {
             let mut cand_models: Vec<(usize, bool)> = Vec::with_capacity(4);
@@ -2312,7 +3144,8 @@ fn rescue_internal_partial_gaps(
             if (right.motif_id, right.is_rev) != (left.motif_id, left.is_rev) {
                 cand_models.push((right.motif_id, right.is_rev));
             }
-            if reverse {
+            // Never rescue tiny sub-motif gaps onto the opposite strand (prevents SNP cherries)
+            if reverse && gap_len >= (max_m / 2).clamp(3, 5) {
                 if !cand_models.contains(&(left.motif_id, !left.is_rev)) {
                     cand_models.push((left.motif_id, !left.is_rev));
                 }
@@ -2320,41 +3153,90 @@ fn rescue_internal_partial_gaps(
                     cand_models.push((right.motif_id, !right.is_rev));
                 }
             }
-            let same_strand_family = left.is_rev == right.is_rev;
-            let mut best_rescue: Option<CopySpan> = None;
+            let mut best_rescue: Option<(i32, Vec<CopySpan>)> = None;
             for (mid, is_rev) in cand_models {
                 let mvec = if is_rev { &motif_rev[mid] } else { &motif_fwd[mid] };
                 let m = mvec.len();
-                if gap_len >= m {
+                if gap_len >= m || gap_len < min_internal_truncation_bases(m) {
                     continue;
                 }
-                if let Some((sc, cig, non_i)) = try_align_short_internal_gap(
+                if let Some((sc, spans)) = try_align_short_internal_gap(
                     gap_seq,
+                    left.end,
                     mvec,
-                    m,
+                    mid,
+                    is_rev,
                     gap_go,
                     gap_ge,
                     params,
-                    same_strand_family && is_rev == left.is_rev,
                     min_similarity,
                 ) {
-                    let replace = best_rescue.as_ref().is_none_or(|prev| sc > prev.score);
+                    let replace = best_rescue.as_ref().is_none_or(|(prev_sc, _)| sc > *prev_sc);
                     if replace {
-                        best_rescue = Some(CopySpan {
-                            start: left.end,
-                            end: right.start,
-                            motif_id: mid,
-                            is_rev,
-                            score: sc,
-                            cigar: cig,
-                            non_i_ops: non_i,
-                            require_abut: false,
-                        });
+                        best_rescue = Some((sc, spans));
                     }
                 }
             }
-            if let Some(rescued) = best_rescue {
-                out.push(rescued);
+            if let Some((_, rescued)) = best_rescue {
+                out.extend(rescued);
+            } else {
+                // If an internal gap directly abuts a truncated copy of the same motif
+                // (e.g. mutated 5' prefix `AGA` before `AGT` = `AGAAGT`), absorb gap + truncated
+                // copy into one cohesive positive-scoring deletion copy (`12D2=1X3=/`).
+                let mut absorbed = false;
+                let comb_r_len = right.end - left.end;
+                if !cigar_starts_at_phase0(&right.cigar)
+                    && comb_r_len < right_m
+                    && comb_r_len >= min_internal_truncation_bases(right_m)
+                {
+                    let mvec = if right.is_rev {
+                        &motif_rev[right.motif_id]
+                    } else {
+                        &motif_fwd[right.motif_id]
+                    };
+                    if let Some((_, spans)) = try_align_short_internal_gap(
+                        &valid_enc[left.end..right.end],
+                        left.end,
+                        mvec,
+                        right.motif_id,
+                        right.is_rev,
+                        &go[left.end..right.end],
+                        &ge[left.end..right.end],
+                        params,
+                        min_similarity,
+                    ) {
+                        out.extend(spans);
+                        skip_cur = true;
+                        absorbed = true;
+                    }
+                }
+                let comb_l_len = right.start - left.start;
+                if !absorbed
+                    && out.last().is_some_and(|l| l.start == left.start && l.end == left.end)
+                    && !cigar_ends_at_phase_m(&left.cigar)
+                    && comb_l_len < left_m
+                    && comb_l_len >= min_internal_truncation_bases(left_m)
+                {
+                    let mvec = if left.is_rev {
+                        &motif_rev[left.motif_id]
+                    } else {
+                        &motif_fwd[left.motif_id]
+                    };
+                    if let Some((_, spans)) = try_align_short_internal_gap(
+                        &valid_enc[left.start..right.start],
+                        left.start,
+                        mvec,
+                        left.motif_id,
+                        left.is_rev,
+                        &go[left.start..right.start],
+                        &ge[left.start..right.start],
+                        params,
+                        min_similarity,
+                    ) {
+                        out.pop();
+                        out.extend(spans);
+                    }
+                }
             }
         } else {
             let seg_open = segment_open_cost(min_m, params).max(0) as usize;
@@ -2369,6 +3251,13 @@ fn rescue_internal_partial_gaps(
                     let mut cand_mids = vec![left.motif_id];
                     if right.motif_id != left.motif_id {
                         cand_mids.push(right.motif_id);
+                    }
+                    if gap_len <= max_m * 4 && motif_fwd.len() <= 32 {
+                        for mid in 0..motif_fwd.len() {
+                            if !cand_mids.contains(&mid) && motif_fwd[mid].len() == min_m {
+                                cand_mids.push(mid);
+                            }
+                        }
                     }
                     let mut best_ds: Option<(i32, Vec<CopySpan>)> = None;
                     for mid in cand_mids {
@@ -2417,6 +3306,13 @@ fn rescue_internal_partial_gaps(
                     if (right.motif_id, right.is_rev) != (left.motif_id, left.is_rev) {
                         cand_models.push((right.motif_id, right.is_rev));
                     }
+                    if gap_len <= max_m * 4 && motif_fwd.len() <= 32 {
+                        for mid in 0..motif_fwd.len() {
+                            if !cand_models.contains(&(mid, left.is_rev)) && motif_fwd[mid].len() == min_m {
+                                cand_models.push((mid, left.is_rev));
+                            }
+                        }
+                    }
                     let mut best_cyclic: Option<(i32, Vec<CopySpan>)> = None;
                     for (mid, is_rev) in cand_models {
                         let mvec = if is_rev { &motif_rev[mid] } else { &motif_fwd[mid] };
@@ -2448,6 +3344,198 @@ fn rescue_internal_partial_gaps(
         }
     }
     out
+}
+
+/// Returns true iff a copy CIGAR begins at motif phase `0` (no leading `{k}H` or `{k}D`).
+#[inline]
+fn cigar_starts_at_phase0(cigar: &str) -> bool {
+    let b = cigar.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    !(i > 0 && i < b.len() && (b[i] == b'H' || b[i] == b'D'))
+}
+
+/// Returns true iff a copy CIGAR ends at motif phase `m` (no trailing `{k}H|` or `{k}D/`).
+#[inline]
+fn cigar_ends_at_phase_m(cigar: &str) -> bool {
+    (cigar.ends_with('/') && !cigar.ends_with("D/"))
+        || (cigar.ends_with('|') && !cigar.ends_with("H|"))
+}
+
+/// Strictly-abutting terminal exact complete-copy extension for compound TRs:
+/// When an annotated array starts at `first.start > 0` (at phase `0`) or ends at `last.end < vl`
+/// (at phase `m`), greedily absorb directly abutting 100%-exact complete copies of any in-pool
+/// motif with the same period `m >= 2` and same strand (preferring the abutting motif itself).
+/// Recovers 1–4 copy terminal blocks of a secondary compound motif (e.g. `ACAC` before `(AT)12`
+/// or `AC`/`ATAC` after `(AT)10` on `chr20_19236303`) that `segment_open_cost` alone cannot open.
+fn extend_abutting_terminal_exact_copies(
+    valid_enc: &[i8],
+    mut spans: Vec<CopySpan>,
+    motif_fwd: &[Vec<i8>],
+    motif_rev: &[Vec<i8>],
+    params: &ScoringParams,
+) -> Vec<CopySpan> {
+    if spans.is_empty() {
+        return spans;
+    }
+
+    // Upgrade a 5'-partial first copy (e.g. `1H1=|` sharing its suffix with another same-period
+    // pool motif like `GT` before `(AT)n`) into a full exact copy if it strictly improves score.
+    let first_m = motif_fwd[spans[0].motif_id].len();
+    if first_m >= 2
+        && spans[0].end >= first_m
+        && !cigar_starts_at_phase0(&spans[0].cigar)
+        && cigar_ends_at_phase_m(&spans[0].cigar)
+    {
+        let full_start = spans[0].end - first_m;
+        let slice = &valid_enc[full_start..spans[0].end];
+        let full_sc = (first_m as i32) * params.match_score;
+        if full_sc > spans[0].score {
+            let is_rev = spans[0].is_rev;
+            if let Some(mid) = (0..motif_fwd.len()).find(|&mid| {
+                let v = if is_rev { &motif_rev[mid] } else { &motif_fwd[mid] };
+                v.len() == first_m && v.as_slice() == slice
+            }) {
+                spans[0] = CopySpan {
+                    start: full_start,
+                    end: spans[0].end,
+                    motif_id: mid,
+                    is_rev,
+                    score: full_sc,
+                    cigar: format!("{first_m}=/"),
+                    non_i_ops: first_m,
+                    require_abut: false,
+                };
+            }
+        }
+    }
+
+    // Upgrade a 3'-partial last copy (e.g. `1=1H|` `A` of terminal `AC` after `(AT)n`) into a
+    // full exact copy of a same-period pool motif if it strictly improves score.
+    let last_idx = spans.len() - 1;
+    let last_m = motif_fwd[spans[last_idx].motif_id].len();
+    if last_m >= 2
+        && spans[last_idx].start + last_m <= valid_enc.len()
+        && cigar_starts_at_phase0(&spans[last_idx].cigar)
+        && !cigar_ends_at_phase_m(&spans[last_idx].cigar)
+    {
+        let full_end = spans[last_idx].start + last_m;
+        let slice = &valid_enc[spans[last_idx].start..full_end];
+        let full_sc = (last_m as i32) * params.match_score;
+        if full_sc > spans[last_idx].score {
+            let is_rev = spans[last_idx].is_rev;
+            if let Some(mid) = (0..motif_fwd.len()).find(|&mid| {
+                let v = if is_rev { &motif_rev[mid] } else { &motif_fwd[mid] };
+                v.len() == last_m && v.as_slice() == slice
+            }) {
+                spans[last_idx] = CopySpan {
+                    start: spans[last_idx].start,
+                    end: full_end,
+                    motif_id: mid,
+                    is_rev,
+                    score: full_sc,
+                    cigar: format!("{last_m}=/"),
+                    non_i_ops: last_m,
+                    require_abut: false,
+                };
+            }
+        }
+    }
+
+    // 5' leftward exact complete-copy extension
+    let first = &spans[0];
+    let first_m = motif_fwd[first.motif_id].len();
+    let mut prefix_spans: Vec<CopySpan> = Vec::new();
+    if first_m >= 2 && first.start >= first_m && cigar_starts_at_phase0(&first.cigar) {
+        let mut cands: Vec<(usize, &[i8])> = Vec::new();
+        let first_vec = if first.is_rev {
+            &motif_rev[first.motif_id]
+        } else {
+            &motif_fwd[first.motif_id]
+        };
+        cands.push((first.motif_id, first_vec.as_slice()));
+        for mid in 0..motif_fwd.len() {
+            if mid != first.motif_id && motif_fwd[mid].len() == first_m {
+                let v = if first.is_rev { &motif_rev[mid] } else { &motif_fwd[mid] };
+                cands.push((mid, v.as_slice()));
+            }
+        }
+        let mut pos = first.start;
+        let is_rev = first.is_rev;
+        while pos >= first_m {
+            let slice = &valid_enc[pos - first_m..pos];
+            if let Some(&(mid, _)) = cands.iter().find(|&&(_, mv)| mv == slice) {
+                prefix_spans.push(CopySpan {
+                    start: pos - first_m,
+                    end: pos,
+                    motif_id: mid,
+                    is_rev,
+                    score: (first_m as i32) * params.match_score,
+                    cigar: format!("{first_m}=/"),
+                    non_i_ops: first_m,
+                    require_abut: false,
+                });
+                pos -= first_m;
+            } else {
+                break;
+            }
+        }
+        prefix_spans.reverse();
+    }
+
+    // 3' rightward exact complete-copy extension
+    let last = spans.last().unwrap();
+    let last_m = motif_fwd[last.motif_id].len();
+    let mut suffix_spans: Vec<CopySpan> = Vec::new();
+    if last_m >= 2
+        && last.end + last_m <= valid_enc.len()
+        && cigar_ends_at_phase_m(&last.cigar)
+    {
+        let mut cands: Vec<(usize, &[i8])> = Vec::new();
+        let last_vec = if last.is_rev {
+            &motif_rev[last.motif_id]
+        } else {
+            &motif_fwd[last.motif_id]
+        };
+        cands.push((last.motif_id, last_vec.as_slice()));
+        for mid in 0..motif_fwd.len() {
+            if mid != last.motif_id && motif_fwd[mid].len() == last_m {
+                let v = if last.is_rev { &motif_rev[mid] } else { &motif_fwd[mid] };
+                cands.push((mid, v.as_slice()));
+            }
+        }
+        let mut pos = last.end;
+        let is_rev = last.is_rev;
+        while pos + last_m <= valid_enc.len() {
+            let slice = &valid_enc[pos..pos + last_m];
+            if let Some(&(mid, _)) = cands.iter().find(|&&(_, mv)| mv == slice) {
+                suffix_spans.push(CopySpan {
+                    start: pos,
+                    end: pos + last_m,
+                    motif_id: mid,
+                    is_rev,
+                    score: (last_m as i32) * params.match_score,
+                    cigar: format!("{last_m}=/"),
+                    non_i_ops: last_m,
+                    require_abut: false,
+                });
+                pos += last_m;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if prefix_spans.is_empty() && suffix_spans.is_empty() {
+        return spans;
+    }
+    let mut merged = Vec::with_capacity(prefix_spans.len() + spans.len() + suffix_spans.len());
+    merged.extend(prefix_spans);
+    merged.append(&mut spans);
+    merged.extend(suffix_spans);
+    merged
 }
 
 /// Remove isolated short (<40bp, <1.8 copies) micro-islands separated by >=50bp gaps when the sequence
@@ -2504,10 +3592,13 @@ fn annotate_one_window(
     reverse: bool,
     params: &ScoringParams,
     min_similarity: f64,
+    is_seq_start: bool,
+    is_seq_end: bool,
 ) -> Vec<CopySpan> {
     if win_enc.is_empty() || motif_fwd.is_empty() {
         return Vec::new();
     }
+    let win_len = win_enc.len();
     let (go, ge) = compute_scaled_gaps(win_enc, params);
     let n_motifs = motif_fwd.len();
     let use_screen = n_motifs >= 4;
@@ -2531,6 +3622,9 @@ fn annotate_one_window(
                     &ge,
                     params,
                     min_similarity,
+                    win_len,
+                    is_seq_start,
+                    is_seq_end,
                 ));
             }
             continue;
@@ -2547,6 +3641,9 @@ fn annotate_one_window(
                     &ge,
                     params,
                     min_similarity,
+                    win_len,
+                    is_seq_start,
+                    is_seq_end,
                 ));
             }
         }
@@ -2564,13 +3661,17 @@ fn annotate_one_window(
                         &ge,
                         params,
                         min_similarity,
+                        win_len,
+                        is_seq_start,
+                        is_seq_end,
                     ));
                 }
             }
         }
     }
 
-    run_dp_window(win_enc.len(), all_spans)
+    let motif_lens: Vec<usize> = motif_fwd.iter().map(|v| v.len()).collect();
+    run_dp_window(win_len, all_spans, reverse, &motif_lens, params)
 }
 
 /// Merge overlapping per-window `CopySpan` lists for a single sequence at shared copy boundaries
@@ -2796,7 +3897,13 @@ fn anno_sequences_inner(
             track_b_motifs = tb;
             dom_period = dp;
         }
-        effective_k = auto_select_ksize(cfg.ksize, dom_period, min_valid_len);
+        effective_k = if cfg.auto {
+            auto_select_ksize(cfg.ksize, dom_period, min_valid_len)
+        } else if max_valid_len > 0 && cfg.ksize > max_valid_len {
+            max_valid_len.max(1)
+        } else {
+            cfg.ksize.max(1)
+        };
 
         // When Track B already locked a clean consensus (`dom_period >= 12`), skip noisy Track A
         // bubble enumeration so high-divergence medium arrays (e.g. 14–30bp, mr=15-20%) aren't shredded into
@@ -2829,8 +3936,8 @@ fn anno_sequences_inner(
             find_motifs_dbg(&padded_refs, &dbg_cfg)
         };
 
-        // Fallback Track B if Track A returned 0 motifs (e.g. highly diverged TR or noisy consensus)
-        if track_a_motifs.is_empty() && track_b_motifs.is_empty() {
+        // Fallback Track B if auto mode is enabled and Track A returned 0 motifs
+        if cfg.auto && track_a_motifs.is_empty() && track_b_motifs.is_empty() {
             let valid_pairs: Vec<(String, String)> = prepared
                 .iter()
                 .filter(|p| !p.valid_str.is_empty())
@@ -2867,11 +3974,12 @@ fn anno_sequences_inner(
         });
     }
 
-    let pool = polish_candidate_motifs(discovered, ref_motifs, cfg);
+    let mut pool = polish_candidate_motifs(discovered, ref_motifs, cfg);
     if pool.is_empty() {
         // Still emit unannotated `.` rows if no motifs exist
         return Ok(build_empty_motif_result(&prepared, effective_k));
     }
+    align_pool_phases(&mut pool, &prepared, cfg);
 
     let motif_fwd: Vec<Vec<i8>> = pool
         .iter()
@@ -3036,7 +4144,11 @@ fn anno_sequences_inner(
                     let spans_by_win: Vec<Vec<CopySpan>> = (0..win_jobs.len())
                         .into_par_iter()
                         .map(|widx| {
+                            let (si, _wi, ws, we) = win_jobs[widx];
+                            let is_seq_start = ws == 0;
+                            let is_seq_end = we == prepared[si].valid_enc.len();
                             let win_enc = win_slices[widx];
+                            let win_len = win_enc.len();
                             let (go, ge) = compute_scaled_gaps(win_enc, &cfg.scoring);
                             let mut all_spans = Vec::new();
                             for &mid in &ds_cpu_mids {
@@ -3053,6 +4165,9 @@ fn anno_sequences_inner(
                                         &ge,
                                         &cfg.scoring,
                                         cfg.annotation_min_similarity,
+                                        win_len,
+                                        is_seq_start,
+                                        is_seq_end,
                                     ));
                                 }
                             }
@@ -3068,10 +4183,14 @@ fn anno_sequences_inner(
                                         &ge,
                                         &cfg.scoring,
                                         cfg.annotation_min_similarity,
+                                        win_len,
+                                        is_seq_start,
+                                        is_seq_end,
                                     ));
                                 }
                             }
-                            run_dp_window(win_enc.len(), all_spans)
+                            let gpu_motif_lens: Vec<usize> = motif_fwd.iter().map(|v| v.len()).collect();
+                            run_dp_window(win_len, all_spans, cfg.reverse, &gpu_motif_lens, &cfg.scoring)
                         })
                         .collect();
 
@@ -3098,6 +4217,8 @@ fn anno_sequences_inner(
             .par_iter()
             .map(|&(si, wi, ws, we)| {
                 let enc_slice = &prepared[si].valid_enc[ws..we];
+                let is_seq_start = ws == 0;
+                let is_seq_end = we == prepared[si].valid_enc.len();
                 let spans = annotate_one_window(
                     enc_slice,
                     &motif_fwd,
@@ -3105,6 +4226,8 @@ fn anno_sequences_inner(
                     cfg.reverse,
                     &cfg.scoring,
                     cfg.annotation_min_similarity,
+                    is_seq_start,
+                    is_seq_end,
                 );
                 (si, wi, ws, we, spans)
             })
@@ -3139,10 +4262,17 @@ fn anno_sequences_inner(
                 cfg.reverse,
                 cfg.annotation_min_similarity,
             );
+            let extended = extend_abutting_terminal_exact_copies(
+                &prepared[si].valid_enc,
+                rescued,
+                &motif_fwd,
+                &motif_rev,
+                &cfg.scoring,
+            );
             if !cfg.no_denovo && prepared[si].valid_enc.len() >= 1000 {
-                filter_isolated_micro_islands(rescued, &motif_lens)
+                filter_isolated_micro_islands(extended, &motif_lens)
             } else {
-                rescued
+                extended
             }
         })
         .collect();
@@ -3198,7 +4328,7 @@ fn anno_sequences_inner(
         old_to_new_id[old_id] = Some(new_id);
         let cn_rounded = (raw_cn_by_mid[old_id] * 10.0).round() / 10.0;
         let motif_seq = if flip_strand_by_mid[old_id] {
-            booth_canonicalize(&reverse_complement(&pool[old_id].seq))
+            reverse_complement(&pool[old_id].seq)
         } else {
             pool[old_id].seq.clone()
         };
@@ -3210,8 +4340,12 @@ fn anno_sequences_inner(
         });
     }
 
-    let distances =
-        compute_motif_distances_rs_with_gpu(&final_motifs, cfg.threads, gpu_backend.as_deref());
+    let distances = compute_motif_distances_rs_with_gpu(
+        &final_motifs,
+        cfg.threads,
+        gpu_backend.as_deref(),
+        cfg.gpu_strict,
+    )?;
 
     // Emit final `annotation` and `concise` rows with full leading/internal/trailing `.` gaps
     let mut annotations: Vec<AnnoRow> = Vec::new();
@@ -3253,7 +4387,6 @@ fn anno_sequences_inner(
         let mut orient_strs: Vec<String> = Vec::new();
         let mut total_cn = 0.0_f64;
         let mut total_score = 0i32;
-        let mut full_cigar = String::new();
 
         for sp in spans {
             let Some(new_mid) = old_to_new_id[sp.motif_id] else {
@@ -3273,9 +4406,8 @@ fn anno_sequences_inner(
                     orientation: ".".to_string(),
                     sequence: p.valid_str[cursor..sp.start].to_string(),
                     score: 0,
-                    cigar: g_cig.clone(),
+                    cigar: g_cig,
                 });
-                full_cigar.push_str(&g_cig);
             }
 
             let mid_str = new_mid.to_string();
@@ -3301,7 +4433,6 @@ fn anno_sequences_inner(
                 total_cn += (sp.non_i_ops as f64) / (mlen as f64);
             }
             total_score = total_score.saturating_add(sp.score);
-            full_cigar.push_str(&sp.cigar);
             cursor = sp.end;
         }
 
@@ -3319,9 +4450,15 @@ fn anno_sequences_inner(
                 orientation: ".".to_string(),
                 sequence: p.valid_str[cursor..vl].to_string(),
                 score: 0,
-                cigar: g_cig.clone(),
+                cigar: g_cig,
             });
-            full_cigar.push_str(&g_cig);
+        }
+
+        // Every block CIGAR is self-delimited (`/` complete, `|` partial, `N` unannotated gap),
+        // so the sequence-level concise CIGAR is their direct concatenation.
+        let mut full_cigar = String::new();
+        for row in &seq_rows {
+            full_cigar.push_str(&row.cigar);
         }
 
         let c_start = seq_rows.first().map(|r| r.start).unwrap_or(1);
@@ -3826,5 +4963,205 @@ mod tests {
             core_str.len()
         );
         assert!(plus_cov >= 30 && minus_cov >= 30, "Expected both strands annotated: +={plus_cov}, -={minus_cov}");
+    }
+
+    #[test]
+    fn test_5p_phase_lock_and_inter_motif_phase_alignment() {
+        // 1) Pure 8x TGGAT (40 bp) must lock onto TGGAT and emit 8 exact complete copies (zero 5' sliver).
+        let cfg = AnnoConfig {
+            ksize: 5,
+            reverse: true,
+            auto: false,
+            ..AnnoConfig::default()
+        };
+        let res = anno_sequences_rs(&[("s1".to_string(), "TGGAT".repeat(8))], &[], &cfg);
+        assert_eq!(res.motifs.len(), 1);
+        assert_eq!(res.motifs[0].motif, "TGGAT");
+        assert_eq!(res.annotations.len(), 8);
+        assert!(res.annotations.iter().all(|r| r.cigar == "5=/"));
+
+        // 2) Two homologous 24-bp variants whose Booth canonical starts differ by 12 bp
+        //    (GCT vs AAC creates a different lexicographical minimum) must align to the same
+        //    5' phase so an alternating array switches freely with zero mismatches.
+        let v1 = "TATGTCCTAATAGGGCTATGCTAG"; // Booth min at AATAG (offset 8)
+        let v2 = "TATGTCCTAATAGGAACTAGCTAG"; // Booth min at AACTA (offset 14, +6 bp shift!)
+        let mut alt = String::new();
+        for _ in 0..8 {
+            alt.push_str(v1);
+            alt.push_str(v2);
+        }
+        let cfg2 = AnnoConfig {
+            ksize: 9,
+            auto: false,
+            ..AnnoConfig::default()
+        };
+        let res2 = anno_sequences_rs(&[("alt".to_string(), alt.clone())], &[], &cfg2);
+        assert_eq!(res2.motifs.len(), 2, "Expected 2 aligned variant motifs, got {:?}", res2.motifs);
+        for m in &res2.motifs {
+            assert!(
+                m.motif.starts_with("TATGTC"),
+                "Expected motif locked to 5' phase TATGTC..., got {}",
+                m.motif
+            );
+        }
+        assert_eq!(res2.annotations.len(), 16);
+        assert!(
+            res2.annotations.iter().all(|r| r.cigar == "24=/"),
+            "Expected 16 exact 24=/ copies with zero phase-clash mismatches, got {:?}",
+            res2.annotations
+        );
+    }
+
+    #[test]
+    fn test_track_b_motifnum_ranks_minority_consensus_and_force_unknown_label() {
+        // 1) Minority consensus: vA (45x) + vB (35x) + vC (20x) where column-wise consensus == vC.
+        //    --motifnum 1 must keep the most abundant real variant (vA), NOT minority vC!
+        let body = "TGCATGACGTTCAGGCTAGTCAGA"; // non-periodic 24 bp
+        let va30 = format!("AGCATC{body}"); // pos0=A, pos5=C (45x)
+        let vb30 = format!("GGCATT{body}"); // pos0=G, pos5=T (35x)
+        let vc30 = format!("AGCATT{body}"); // pos0=A (65%), pos5=T (55%) == consensus (20x)
+        let seq = format!("{}{}{}", va30.repeat(45), vb30.repeat(35), vc30.repeat(20));
+        let cfg1 = AnnoConfig {
+            motifnum: 1,
+            auto: true,
+            ..AnnoConfig::default()
+        };
+        let res1 = anno_sequences_rs(&[("s1".to_string(), seq.clone())], &[], &cfg1);
+        assert_eq!(res1.motifs.len(), 1);
+        assert_eq!(res1.motifs[0].motif, va30, "Expected top-1 motif to be 45x vA, got {:?}", res1.motifs);
+
+        // Strict --kmin 500 on conserved array must not silently emit a 0-occurrence consensus.
+        let cfg_kmin = AnnoConfig {
+            kmin: 500,
+            auto: true,
+            ..AnnoConfig::default()
+        };
+        let res_kmin = anno_sequences_rs(&[("s1".to_string(), seq)], &[], &cfg_kmin);
+        assert!(res_kmin.motifs.is_empty(), "Expected empty motifs under --kmin 500, got {:?}", res_kmin.motifs);
+
+        // 2) Forced reference motif whose FASTA header is literally `UNKNOWN` must keep its 5' phase.
+        let ref_unit = "TGCGACTAGGCA";
+        let rot_unit = "ACTAGGCATGCG";
+        let cfg_f = AnnoConfig {
+            force: true,
+            auto: true,
+            ..AnnoConfig::default()
+        };
+        let res_f = anno_sequences_rs(
+            &[("s2".to_string(), rot_unit.repeat(15))],
+            &[("UNKNOWN".to_string(), ref_unit.to_string())],
+            &cfg_f,
+        );
+        assert_eq!(res_f.motifs.len(), 1);
+        assert_eq!(res_f.motifs[0].motif, ref_unit);
+    }
+
+    #[test]
+    fn test_partial_copy_h_pipe_cigar_and_no_nonpositive_rescue() {
+        // 1) 5' partial (1H + 9=), 4 complete (10=/), 3' partial (6= + 4H)
+        let unit = "ACGTAGTCGA";
+        let seq = format!("{}{}{}", &unit[1..], unit.repeat(4), &unit[..6]);
+        let cfg = AnnoConfig {
+            force: true,
+            no_denovo: true,
+            auto: false,
+            ..AnnoConfig::default()
+        };
+        let res = anno_sequences_rs(
+            &[("s1".to_string(), seq)],
+            &[("M0".to_string(), unit.to_string())],
+            &cfg,
+        );
+        assert_eq!(res.annotations.len(), 6);
+        assert_eq!(res.annotations[0].cigar, "1H9=|");
+        assert!(res.annotations[1..5].iter().all(|r| r.cigar == "10=/"));
+        assert_eq!(res.annotations[5].cigar, "6=4H|");
+        assert_eq!(res.concise[0].cigar, "1H9=|10=/10=/10=/10=/6=4H|");
+
+        // 2) Bug B: 2bp mutated internal gap ("TG" inside 23bp CT VNTR) must never emit score <= 0.
+        let ct23 = "CCCTCCTCTCTCCCTCTCCCCCT";
+        let seq_b = format!("{}TG{}", ct23.repeat(6), ct23.repeat(6));
+        let res_b = anno_sequences_rs(
+            &[("ct".to_string(), seq_b)],
+            &[("CT23".to_string(), ct23.to_string())],
+            &cfg,
+        );
+        for row in &res_b.annotations {
+            if row.motif != "." {
+                assert!(
+                    row.score > 0,
+                    "Annotated row must have strictly positive score, got {:?}",
+                    row
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_compound_dinucleotide_phase_alignment_and_exact_rescue() {
+        // Compound (AT)2(GT)1(AT)3(GT)6(AT)11(GT)1(AT)1 (50 bp) -> 100% coverage with AT + GT in exact phase
+        let seq1 = "ATATGTATATATGTGTGTGTGTGTATATATATATATATATATATATGTAT".to_string();
+        let cfg = AnnoConfig {
+            auto: true,
+            ..AnnoConfig::default()
+        };
+        let res1 = anno_sequences_rs(&[("d1".to_string(), seq1)], &[], &cfg);
+        let motifs1: Vec<&str> = res1.motifs.iter().map(|m| m.motif.as_str()).collect();
+        assert!(
+            motifs1.contains(&"AT") && motifs1.contains(&"GT"),
+            "Expected phase-aligned AT and GT motifs, got {:?}",
+            motifs1
+        );
+        assert!(
+            res1.annotations.iter().all(|r| r.motif != "."),
+            "Expected 0 unannotated gaps on compound AT+GT repeat, got {:?}",
+            res1.annotations
+        );
+        assert_eq!(res1.concise[0].copy_number, 25.0);
+
+        // Cohort with 1–2 copy terminal AC/AT blocks abutting main (AT)12 array
+        let cohort = vec![
+            ("h1".to_string(), format!("{}{}", "AT".repeat(12), "AC".repeat(10))),
+            ("h2".to_string(), format!("ACAC{}", "AT".repeat(12))),
+            ("h3".to_string(), format!("{}AC", "AT".repeat(12))),
+        ];
+        let res2 = anno_sequences_rs(&cohort, &[], &cfg);
+        assert!(
+            res2.annotations.iter().all(|r| r.motif != "."),
+            "Expected 100% exact terminal AC/AT rescue across all haplotypes, got {:?}",
+            res2.annotations
+        );
+    }
+
+    #[test]
+    fn test_reverse_no_spurious_micro_minus_cherries() {
+        // CT-rich 23bp VNTR with isolated 1–2 bp A/G mutations under --reverse must not emit 1–2 bp `-` cherries
+        let ct23 = "CCCTCCTCTCTCCCTCTCCCCCT";
+        let mut s = String::new();
+        for i in 0..16 {
+            if i == 4 {
+                s.push_str("CCCTCCTCTGAACCTCTCCCCCT"); // 2-bp GA mutation
+            } else if i == 10 {
+                s.push_str("CCCTCCTCTGACCCTCTCCCCCT"); // 2-bp GA mutation
+            } else {
+                s.push_str(ct23);
+            }
+        }
+        let cfg = AnnoConfig {
+            reverse: true,
+            auto: true,
+            ..AnnoConfig::default()
+        };
+        let res = anno_sequences_rs(&[("ct_rev".to_string(), s)], &[], &cfg);
+        let micro_rev: Vec<_> = res
+            .annotations
+            .iter()
+            .filter(|r| r.orientation == "-" && r.sequence.len() <= 4)
+            .collect();
+        assert!(
+            micro_rev.is_empty(),
+            "Expected zero 1–4 bp spurious `-` strand cherries, got {:?}",
+            micro_rev
+        );
     }
 }

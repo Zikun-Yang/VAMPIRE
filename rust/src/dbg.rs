@@ -1255,6 +1255,33 @@ pub(crate) fn detect_short_str_mosaic(
             rc_codes.dedup();
         }
 
+        #[inline]
+        fn base_diffs(a: u32, b: u32) -> usize {
+            let x = a ^ b;
+            (((x | (x >> 1)) & 0x5555_5555).count_ones()) as usize
+        }
+
+        // Self-complementary 2-letter motifs ({A,T}-only or {C,G}-only) have dense Hamming-1 balls
+        // covering nearly all 2-letter p-mers; disable fuzzy 1-mismatch chaining on them.
+        let is_two_letter_wc = top_m.bytes().all(|b| b == b'A' || b == b'T')
+            || top_m.bytes().all(|b| b == b'C' || b == b'G');
+        let max_mm = if p <= 4 || is_two_letter_wc { 0usize } else { 1usize };
+
+        // Under --reverse, require `+` and `-` rotations to stay genuinely distinct so
+        // near-palindromic / low-complexity motifs (e.g. 5bp AT-only with min_hd == 1) are
+        // never misclassified as inverted-strand mosaics.
+        if reverse {
+            let min_rc_hd = fwd_codes
+                .iter()
+                .flat_map(|&f| rc_codes.iter().map(move |&r| base_diffs(f, r)))
+                .min()
+                .unwrap_or(0);
+            let min_req = if p >= 5 { 2 } else { 1 };
+            if min_rc_hd < min_req {
+                continue;
+            }
+        }
+
         // Precompute encoded p-mer per position for O(1) lookup and Hamming <= 1 matching
         let mut pos_codes: Vec<Option<u32>> = vec![None; sn - p + 1];
         let mut c2: u32 = 0;
@@ -1278,12 +1305,6 @@ pub(crate) fn detect_short_str_mosaic(
             }
         }
 
-        let max_mm = if p <= 4 { 0usize } else { 1usize };
-        #[inline]
-        fn base_diffs(a: u32, b: u32) -> usize {
-            let x = a ^ b;
-            (((x | (x >> 1)) & 0x5555_5555).count_ones()) as usize
-        }
         let strand_mask_and_dist = |v: u32, max_d: usize| -> (usize, u8) {
             let in_fwd = fwd_codes.binary_search(&v).is_ok();
             let in_rc = rc_codes.binary_search(&v).is_ok();
@@ -1368,8 +1389,11 @@ pub(crate) fn detect_short_str_mosaic(
         let same_fe = (cov_same_strand_exact as f64) / (sn as f64);
         let fa = (cov_tandem_approx as f64) / (sn as f64);
         let ok = match p {
-            3 => fe >= 0.65 && same_fe >= 0.15,
-            4 => fe >= 0.45 && same_fe >= 0.15,
+            // 2-letter self-complementary 3-mers (ATT/AAT, CCG/CGG) cover 75% of all 2-letter
+            // 3-mers and match `(AT)n` / `(CG)n` as fake alternating `TAT+ATA`; require strong
+            // same-strand tandem repeats (`AAT+AAT` / `ATT+ATT`) to accept them.
+            3 => fe >= 0.65 && same_fe >= if is_two_letter_wc { 0.40 } else { 0.15 },
+            4 => fe >= 0.45 && same_fe >= if is_two_letter_wc { 0.35 } else { 0.15 },
             5 => fe >= 0.15 && fa >= 0.60,
             _ => (fe >= 0.12 && fa >= 0.55) || (fe >= 0.06 && fa >= 0.70),
         };
@@ -1538,7 +1562,13 @@ fn fold_approximate_harmonic(cons: &str, min_period: usize, reverse: bool) -> St
             }
 
             let first = chunks[0];
-            let rc_first: Option<Vec<u8>> = if reverse {
+            // Never allow RC folding on short (p <= 5) 2-letter self-complementary units
+            // ({A,T}-only or {C,G}-only): e.g. `TAT` and `rc(TAT)=ATA` are shifted phases of
+            // `(AT)n`, which would falsely collapse a 9–15 bp AT-rich monomer into 3 bp `ATT`.
+            let is_short_2letter_wc = p <= 5
+                && (first.iter().all(|&b| b == b'A' || b == b'T')
+                    || first.iter().all(|&b| b == b'C' || b == b'G'));
+            let rc_first: Option<Vec<u8>> = if reverse && !is_short_2letter_wc {
                 std::str::from_utf8(first)
                     .ok()
                     .map(|s| reverse_complement(s).into_bytes())
@@ -1702,7 +1732,7 @@ pub fn discover_motifs_track_b(
         return (Vec::new(), None);
     }
 
-    let max_period = cfg.lmax.unwrap_or_else(|| max_len.min(2000)).min(2000).max(20);
+    let max_period = cfg.lmax.unwrap_or_else(|| max_len.min(2000)).min(2000).max(1);
     let min_period = cfg.lmin.unwrap_or(1).max(1);
 
     // Fast O(n) pre-screen for rapidly alternating (+/-) short STR mosaics under --reverse:
@@ -1996,15 +2026,19 @@ pub fn discover_motifs_track_b(
             let bw = adaptive_band_width(m);
             let mut variant_counts: FastMap<String, usize> = FastMap::default();
 
-            // Pick top non-overlapping hit sequences (using hit.chrom + [start..end] dedup on sampled chunks)
+            // Deterministically collect non-overlapping hit slices across chunks (up to 256 slices).
             let mut hit_by_chunk: FastMap<&str, Vec<&crate::scan::ScanHit>> = FastMap::default();
             for (_, _, hit) in &prepped_hits {
                 hit_by_chunk.entry(hit.chrom.as_str()).or_default().push(hit);
             }
-            let mut sample_slices: Vec<&str> = Vec::new();
-            for (_chunk_id, chits) in hit_by_chunk {
-                let mut sorted_hits = chits;
-                sorted_hits.sort_unstable_by(|a, b| b.score.cmp(&a.score));
+            let mut chunk_keys: Vec<&str> = hit_by_chunk.keys().copied().collect();
+            chunk_keys.sort_unstable();
+            let mut all_slices: Vec<&str> = Vec::new();
+            for chunk_id in chunk_keys {
+                let mut sorted_hits = hit_by_chunk.remove(chunk_id).unwrap_or_default();
+                sorted_hits.sort_unstable_by(|a, b| {
+                    b.score.cmp(&a.score).then_with(|| a.start.cmp(&b.start))
+                });
                 let mut taken: Vec<(usize, usize)> = Vec::new();
                 for h in sorted_hits {
                     if h.sequence.len() <= m {
@@ -2013,16 +2047,18 @@ pub fn discover_motifs_track_b(
                     let overlaps = taken.iter().any(|&(ts, te)| h.start <= te && h.end >= ts);
                     if !overlaps {
                         taken.push((h.start, h.end));
-                        sample_slices.push(h.sequence.as_str());
-                        if sample_slices.len() >= 48 {
-                            break;
-                        }
+                        all_slices.push(h.sequence.as_str());
                     }
                 }
-                if sample_slices.len() >= 48 {
-                    break;
-                }
             }
+            let max_slices = 256usize;
+            let sample_slices: Vec<&str> = if all_slices.len() <= max_slices {
+                all_slices
+            } else {
+                (0..max_slices)
+                    .map(|k| all_slices[(k * all_slices.len()) / max_slices])
+                    .collect()
+            };
 
             let per_seq_variants: Vec<Vec<String>> = sample_slices
                 .par_iter()
@@ -2082,22 +2118,59 @@ pub fn discover_motifs_track_b(
                 })
                 .collect();
 
+            let mut total_sliced: usize = 0;
             for vars in per_seq_variants {
                 for v in vars {
                     let key = strand_canonical_key(&v, cfg.reverse);
                     if length_allowed(key.len(), cfg.lmin, cfg.lmax) {
                         *variant_counts.entry(key).or_insert(0) += 1;
+                        total_sliced += 1;
                     }
                 }
             }
 
+            let min_var_cnt = cfg.kmin.max(2);
+            let min_ratio_cnt = if cfg.kratio > 0.0 {
+                ((total_sliced as f64) * cfg.kratio).ceil() as usize
+            } else {
+                0
+            };
+            let min_cnt = min_var_cnt.max(min_ratio_cnt);
+
             let mut repeated_vars: Vec<(String, usize)> = variant_counts
-                .into_iter()
-                .filter(|(k, c)| *c >= 2 && !seen.contains(k))
+                .iter()
+                .filter(|(_, c)| **c >= min_cnt)
+                .map(|(k, c)| (k.clone(), *c))
                 .collect();
             repeated_vars.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-            for (var_seq, cnt) in repeated_vars.into_iter().take(3) {
+            let raw_repeated_total: usize = variant_counts
+                .values()
+                .filter(|&&c| c >= 2)
+                .sum();
+            let repeated_total: usize = repeated_vars.iter().map(|(_, c)| *c).sum();
+            let cap = cfg.motifnum.max(1);
+            let dom_key = dom_m.seq.clone();
+
+            // Prefer real observed repeated monomers over a synthetic majority-vote consensus
+            // whenever real repeated monomers (`count >= 2`) explain >= 25% of sliced full copies.
+            // Unconditionally remove `dom_key` from `out` before ranking `repeated_vars` so a
+            // minority real variant matching the column-wise consensus never displaces more
+            // abundant variants under small `--motifnum`, and strict `--kmin`/`--kratio` filters
+            // do not silently fall back to a synthetic 0-occurrence consensus. Keep the consensus
+            // fallback only for high-divergence arrays where few or no copies repeat identically.
+            if total_sliced > 0 && raw_repeated_total.saturating_mul(4) >= total_sliced {
+                out.retain(|m| m.seq != dom_key);
+                seen.remove(&dom_key);
+            } else if !repeated_vars.is_empty() && repeated_total.saturating_mul(4) >= total_sliced {
+                out.retain(|m| m.seq != dom_key);
+                seen.remove(&dom_key);
+            }
+
+            for (var_seq, cnt) in repeated_vars {
+                if out.len() >= cap {
+                    break;
+                }
                 if seen.insert(var_seq.clone()) {
                     out.push(DiscoveredMotif {
                         seq: var_seq,

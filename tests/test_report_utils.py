@@ -145,7 +145,6 @@ class TestSkipH5adReport:
             "lmax": -1,
             "seq_win_size": 5000,
             "seq_ovlp_size": 1000,
-            "resource": 50,
             "auto": False,
             "no_denovo": False,
             "force": False,

@@ -165,7 +165,6 @@ def main():
     general_group.add_argument("--seq-win-size", type=int, default=5000, help="Parallel window size (bp) [5000]")
     general_group.add_argument("--seq-ovlp-size", type=int, default=1000, help="Overlap between consecutive windows (bp) [1000]")
     general_group.add_argument("-j", "--job", type=str, default=None, help="Job directory for temporary files [None]")
-    general_group.add_argument("-r", "--resource", type=int, default=50, help="Memory limit (GB) [50]")
 
     _add_gpu_options(parser_anno)
 

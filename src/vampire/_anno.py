@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import gzip
 import logging
-import resource
+import re
 import shutil
 import sys
 import time
@@ -11,15 +11,17 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+import edlib
 import numpy as np
 import polars as pl
 
 from vampire._core import (
     anno_sequences as _core_anno_sequences,
+    compute_motif_distances as _core_compute_motif_distances,
     cyclic_edit_distance as _core_cyclic_edit_distance,
     phase_difference as _core_phase_difference,
 )
-from vampire._report_utils import ops_to_cigar
+from vampire._report_utils import get_copy_number, ops_to_cigar
 from vampire._utils import (
     canonicalize_motif_str,
     decode_array_to_seq,
@@ -220,6 +222,40 @@ def _fold_to_fundamental_period(lengths: list[int], tolerance: float = 0.1) -> l
     return normalized
 
 
+_EDLIB_CIGAR_RE = re.compile(r"(\d+)([=XID])")
+
+
+def _parse_edlib_cigar_ops(ecigar: str) -> list[str]:
+    """Expand an edlib extended CIGAR string into atomic VAMPIRE ops (`=`, `X`, `I`, `D`)."""
+    ops: list[str] = []
+    for num_str, op in _EDLIB_CIGAR_RE.findall(ecigar):
+        ops.extend([op] * int(num_str))
+    return ops
+
+
+def _score_ops(
+    ops: list[str],
+    match_score: int,
+    mismatch_penalty: int,
+    gap_open_penalty: int,
+    gap_extend_penalty: int,
+) -> int:
+    """Compute affine-gap alignment score for atomic ops (`=`, `X`, `I`, `D`)."""
+    score = 0
+    prev_op = ""
+    for op in ops:
+        if op == "=":
+            score += match_score
+        elif op == "X":
+            score -= mismatch_penalty
+        elif op == "I":
+            score -= gap_extend_penalty if prev_op == "I" else gap_open_penalty
+        elif op == "D":
+            score -= gap_extend_penalty if prev_op == "D" else gap_open_penalty
+        prev_op = op
+    return score
+
+
 def make_raw(
     anno_df: pl.DataFrame,
     concise_df: pl.DataFrame,
@@ -229,164 +265,434 @@ def make_raw(
     mismatch_penalty: int,
     gap_open_penalty: int,
     gap_extend_penalty: int,
+    min_partial_similarity: float = 0.6,
+    threads: int = 1,
+    gpu: bool = False,
+    gpu_strict: bool = False,
 ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, pl.DataFrame]:
     """
-    Recalculate annotation results using the observed aligned sequences as motifs.
+    Recalculate annotation results using observed complete copies as raw motifs.
+
+    - Unannotated gap rows (``motif`` null / ``"."`` or ``N`` CIGAR) are preserved as gaps
+      (``motif = None``, ``cigar = "{len}N"``, ``copyNumber = 0.0``).
+    - Complete copies (``"/" in cigar``) build the deduplicated raw motif catalog, preserving
+      each motif's dominant observed forward phase.
+    - Partial copies (``"/" not in cigar``) are assigned to the best matching complete raw
+      motif via cyclic semi-global alignment (``edlib HW`` against ``r + r``), retaining exact
+      alignment CIGAR, affine score, and fractional ``copyNumber``. Isolated partial copies
+      whose best similarity falls below ``min_partial_similarity`` remain standalone raw motifs.
     """
-    def _forward_sequence(x: dict) -> str | None:
-        seq = x["sequence"]
-        if seq is None:
-            return None
-        return rc(seq) if x["orientation"] == "-" else seq
-
-    def _align_phase(ref: str, query: str) -> str:
-        phase = calculate_phase_difference(ref, query)
-        adj_query = query[phase:] + query[:phase]
-        return adj_query
-
     global MATCH_SCORE, MISMATCH_PENALTY, GAP_OPEN_PENALTY, GAP_EXTEND_PENALTY
     MATCH_SCORE = match_score
     MISMATCH_PENALTY = mismatch_penalty
     GAP_OPEN_PENALTY = gap_open_penalty
     GAP_EXTEND_PENALTY = gap_extend_penalty
 
-    id2label: dict[int, str] = {
-        int(motif_id): label
-        for motif_id, label in zip(motif_df["id"], motif_df["label"])
-        if label is not None
-    }
-    max_id: int = max(id2label.keys(), default=-1)
-    id2label[max_id + 1] = "skipped"
-    anno_df = anno_df.with_columns(
-        pl.when(pl.col("motif").is_null())
-        .then(pl.lit(max_id) + 1)
-        .otherwise(pl.col("motif").cast(pl.Int32))
-        .alias("motif")
-    )
+    def _align_phase(ref: str, query: str) -> str:
+        max_l = max(len(ref), len(query))
+        min_l = min(len(ref), len(query))
+        if max_l == 0 or (min_l / max_l) < 0.55:
+            return query
+        max_norm = 0.50 + 1e-9 if min_l <= 3 else 0.45
+        dist, phase = _core_cyclic_edit_distance(query, ref)
+        if (dist / max_l) > max_norm:
+            return query
+        return query[phase:] + query[:phase]
 
-    anno_df = anno_df.with_columns(
-        pl.col("motif")
-        .map_elements(
-            lambda x: id2label.get(x),
-            return_dtype=pl.Utf8,
+    def _parse_parent_id(val: Any) -> int | None:
+        if val is None:
+            return None
+        s = str(val)
+        if s in ("", "."):
+            return None
+        return int(s)
+
+    id2label: dict[int, str] = {}
+    if motif_df.height > 0 and "id" in motif_df.columns and "label" in motif_df.columns:
+        for motif_id, label in zip(motif_df["id"], motif_df["label"]):
+            if motif_id is not None and label is not None:
+                id2label[int(motif_id)] = str(label)
+
+    # First pass: classify every row into gap / complete / partial.
+    raw_rows = anno_df.to_dicts()
+    classified: list[tuple[str, int | None, str | None, str, str, str | None]] = []
+    has_complete = False
+    for row in raw_rows:
+        parent_id = _parse_parent_id(row.get("motif"))
+        seq = row.get("sequence") or ""
+        cigar = row.get("cigar")
+        cigar_str = "" if cigar is None else str(cigar)
+        ori_raw = row.get("orientation")
+        ori = str(ori_raw) if ori_raw in ("+", "-") else "+"
+
+        if parent_id is None or not seq or "N" in cigar_str:
+            classified.append(("gap", None, None, seq, "", cigar_str or f"{len(seq)}N"))
+            continue
+
+        fwd = rc(seq) if ori == "-" else seq
+        if "/" in cigar_str:
+            has_complete = True
+            classified.append(("complete", parent_id, ori, seq, fwd, cigar_str))
+        else:
+            classified.append(("partial", parent_id, ori, seq, fwd, cigar_str))
+
+    # Fallback when the dataset contains zero complete copies (e.g. tiny synthetic fragments):
+    # promote annotated partial rows to complete so we still produce a valid motif table.
+    if not has_complete:
+        classified = [
+            ("complete", pid, ori, seq, fwd, cig) if kind == "partial" else (kind, pid, ori, seq, fwd, cig)
+            for kind, pid, ori, seq, fwd, cig in classified
+        ]
+
+    # Build complete raw motif catalog (keyed by Booth-canonical string for deduplication,
+    # while remembering the dominant observed forward rotation to preserve 5' phase).
+    complete_counts: Counter[str] = Counter()
+    observed_rots: dict[str, Counter[str]] = {}
+    parent_ids_by_canon: dict[str, set[int]] = {}
+    label_by_canon: dict[str, str | None] = {}
+
+    def _register_label(canon: str, pid: int | None) -> None:
+        lbl = id2label.get(pid) if pid is not None else None
+        if canon not in label_by_canon:
+            label_by_canon[canon] = lbl
+        elif label_by_canon[canon] is None and lbl is not None:
+            label_by_canon[canon] = lbl
+
+    for kind, pid, _ori, _seq, fwd, _cig in classified:
+        if kind != "complete":
+            continue
+        canon = canonicalize_motif_str(fwd)
+        complete_counts[canon] += 1
+        observed_rots.setdefault(canon, Counter())[fwd] += 1
+        if pid is not None:
+            parent_ids_by_canon.setdefault(canon, set()).add(pid)
+        _register_label(canon, pid)
+
+    # Empty annotated input (all gaps or 0 rows)
+    if not complete_counts:
+        empty_anno = pl.DataFrame(
+            [
+                {
+                    "chrom": row["chrom"],
+                    "length": row["length"],
+                    "start": row["start"],
+                    "end": row["end"],
+                    "motif": None,
+                    "orientation": None,
+                    "sequence": row.get("sequence") or "",
+                    "copyNumber": 0.0,
+                    "score": 0,
+                    "cigar": f"{len(row.get('sequence') or '')}N",
+                }
+                for row in raw_rows
+            ],
+            schema={
+                "chrom": pl.Utf8,
+                "length": pl.Int64,
+                "start": pl.Int64,
+                "end": pl.Int64,
+                "motif": pl.Utf8,
+                "orientation": pl.Utf8,
+                "sequence": pl.Utf8,
+                "copyNumber": pl.Float64,
+                "score": pl.Int64,
+                "cigar": pl.Utf8,
+            },
         )
-        .alias("label")
+        empty_motif = pl.DataFrame(
+            schema={"id": pl.Int64, "motif": pl.Utf8, "copyNumber": pl.Float64, "label": pl.Utf8}
+        )
+        empty_dist = pl.DataFrame(
+            schema={"target": pl.Int64, "query": pl.Int64, "distance": pl.Int64, "is_rc": pl.Boolean}
+        )
+        if empty_anno.height > 0:
+            empty_concise = (
+                empty_anno.group_by("chrom", maintain_order=True)
+                .agg(
+                    pl.col("length").first().alias("length"),
+                    pl.col("start").min().alias("start"),
+                    pl.col("end").max().alias("end"),
+                    pl.lit(None, dtype=pl.Utf8).alias("motif"),
+                    pl.lit(None, dtype=pl.Utf8).alias("orientation"),
+                    pl.lit(0.0, dtype=pl.Float64).alias("copyNumber"),
+                    pl.lit(0, dtype=pl.Int64).alias("score"),
+                    pl.col("cigar").str.join("").alias("cigar"),
+                )
+            )
+        else:
+            empty_concise = pl.DataFrame(
+                schema={
+                    "chrom": pl.Utf8,
+                    "length": pl.Int64,
+                    "start": pl.Int64,
+                    "end": pl.Int64,
+                    "motif": pl.Utf8,
+                    "orientation": pl.Utf8,
+                    "copyNumber": pl.Float64,
+                    "score": pl.Int64,
+                    "cigar": pl.Utf8,
+                }
+            )
+        return empty_anno, empty_concise, empty_motif, empty_dist
+
+    raw_catalog: list[str] = sorted(complete_counts.keys(), key=lambda c: (-complete_counts[c], c))
+    display_seq: dict[str, str] = {}
+    for canon in raw_catalog:
+        # Dominant observed forward rotation; tie-break prefers canonical string then lex order.
+        best_rot = min(
+            observed_rots[canon].items(),
+            key=lambda kv: (-kv[1], kv[0] != canon, kv[0]),
+        )[0]
+        display_seq[canon] = best_rot
+
+    # Phase-align homologous complete raw motifs to the most abundant modal-length motif BEFORE
+    # aligning partial copies so every partial copy's `H` hard-clip coordinates match `motif.tsv`.
+    pre_len_counts: Counter[int] = Counter()
+    for canon in raw_catalog:
+        pre_len_counts[len(display_seq[canon])] += complete_counts[canon]
+    mode_length = min(pre_len_counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+    ref_canon = next(
+        (c for c in raw_catalog if len(display_seq[c]) == mode_length),
+        raw_catalog[0],
+    )
+    ref_motif = display_seq[ref_canon]
+    for canon in raw_catalog:
+        if canon != ref_canon:
+            display_seq[canon] = _align_phase(ref_motif, display_seq[canon])
+
+    # Assign each unique (parent_id, fwd, is_5p_bnd, is_3p_bnd) partial copy to its best complete raw motif.
+    partial_cache: dict[tuple[int | None, str, bool, bool], tuple[str, str, int, float, bool]] = {}
+
+    def _match_partial(
+        pid: int | None, fwd: str, is_5p_bnd: bool, is_3p_bnd: bool
+    ) -> tuple[str, str, int, float, bool]:
+        key = (pid, fwd, is_5p_bnd, is_3p_bnd)
+        cached = partial_cache.get(key)
+        if cached is not None:
+            return cached
+
+        fit_candidates: list[tuple[int, int, int, int, str]] = []
+        all_candidates: list[tuple[int, int, int, int, str]] = []
+        for canon in raw_catalog:
+            dseq = display_seq[canon]
+            mlen = len(dseq)
+            res = edlib.align(fwd, dseq, mode="HW", task="locations")
+            dist = int(res["editDistance"])
+            if dist < 0:
+                continue
+            locs = res.get("locations") or []
+            fits_one = any((t_e - t_s + 1) <= mlen for t_s, t_e in locs)
+            # Prefer motifs where a 5' boundary partial aligns to the 3' suffix (t_e == mlen - 1)
+            # and a 3' boundary partial aligns to the 5' prefix (t_s == 0).
+            if is_5p_bnd and not is_3p_bnd:
+                anchor_pen = 0 if any(t_e == mlen - 1 for _, t_e in locs) else 1
+            elif is_3p_bnd and not is_5p_bnd:
+                anchor_pen = 0 if any(t_s == 0 for t_s, _ in locs) else 1
+            else:
+                anchor_pen = 0
+            parent_pen = 0 if (pid is not None and pid in parent_ids_by_canon.get(canon, set())) else 1
+            cand = (dist, anchor_pen, parent_pen, -complete_counts[canon], canon)
+            all_candidates.append(cand)
+            if fits_one:
+                fit_candidates.append(cand)
+
+        pool_cands = fit_candidates if fit_candidates else all_candidates
+        best_canon = min(pool_cands)[4]
+        dseq = display_seq[best_canon]
+        mlen = len(dseq)
+        path_res = edlib.align(fwd, dseq, mode="HW", task="path")
+        ecig = path_res.get("cigar") or ""
+        ops = _parse_edlib_cigar_ops(ecig)
+        sim = (ops.count("=") / len(ops)) if ops else 0.0
+
+        if sim + 1e-9 < min_partial_similarity:
+            own_canon = canonicalize_motif_str(fwd)
+            out = (own_canon, f"{len(fwd)}=/", len(fwd) * match_score, 1.0, True)
+        else:
+            locs = path_res.get("locations") or [(0, max(0, mlen - 1))]
+            if is_5p_bnd and not is_3p_bnd:
+                t_s, t_e = next(((s, e) for s, e in locs if e == mlen - 1), locs[0])
+            elif is_3p_bnd and not is_5p_bnd:
+                t_s, t_e = next(((s, e) for s, e in locs if s == 0), locs[0])
+            else:
+                t_s, t_e = locs[0]
+            lead_miss = t_s
+            trail_miss = max(0, mlen - (t_e + 1))
+            lead_h = lead_miss if is_5p_bnd else 0
+            lead_d = 0 if is_5p_bnd else lead_miss
+            trail_h = trail_miss if is_3p_bnd else 0
+            trail_d = 0 if is_3p_bnd else trail_miss
+            eff_ops = (["D"] * lead_d) + ops + (["D"] * trail_d)
+            if lead_h == 0 and trail_h == 0:
+                cig = ops_to_cigar(eff_ops, mlen)
+            else:
+                body = ops_to_cigar(eff_ops, 0)
+                prefix_h = f"{lead_h}H" if lead_h > 0 else ""
+                suffix_h = f"{trail_h}H" if trail_h > 0 else ""
+                cig = f"{prefix_h}{body}{suffix_h}|"
+            sc = _score_ops(ops, match_score, mismatch_penalty, gap_open_penalty, gap_extend_penalty)
+            cn = float(get_copy_number(cig, mlen, digits=None) or 0.0)
+            out = (best_canon, cig, sc, cn, False)
+
+        partial_cache[key] = out
+        return out
+
+    # Second pass: resolve every row and accumulate total copyNumber per raw motif.
+    resolved_rows: list[dict[str, Any]] = []
+    total_cn_by_canon: dict[str, float] = {}
+    complete_len_counts: Counter[int] = Counter()
+
+    for row, (kind, pid, ori, seq, fwd, orig_cig) in zip(raw_rows, classified):
+        if kind == "gap":
+            gap_cig = orig_cig if (orig_cig and "N" in orig_cig) else f"{len(seq)}N"
+            resolved_rows.append(
+                {
+                    "chrom": row["chrom"],
+                    "length": row["length"],
+                    "start": row["start"],
+                    "end": row["end"],
+                    "motif_canon": None,
+                    "orientation": None,
+                    "sequence": seq,
+                    "copyNumber": 0.0,
+                    "score": 0,
+                    "cigar": gap_cig,
+                }
+            )
+            continue
+
+        if kind == "complete":
+            canon = canonicalize_motif_str(fwd)
+            mlen = len(fwd)
+            cig = f"{mlen}=/"
+            sc = mlen * match_score
+            cn = 1.0
+            complete_len_counts[mlen] += 1
+        else:
+            is_5p_bnd = int(row["start"]) <= 1
+            is_3p_bnd = int(row["end"]) >= int(row["length"])
+            canon, cig, sc, cn, is_standalone = _match_partial(pid, fwd, is_5p_bnd, is_3p_bnd)
+            if is_standalone:
+                if canon not in display_seq:
+                    display_seq[canon] = fwd
+                _register_label(canon, pid)
+
+        total_cn_by_canon[canon] = total_cn_by_canon.get(canon, 0.0) + cn
+        resolved_rows.append(
+            {
+                "chrom": row["chrom"],
+                "length": row["length"],
+                "start": row["start"],
+                "end": row["end"],
+                "motif_canon": canon,
+                "orientation": ori,
+                "sequence": seq,
+                "copyNumber": cn,
+                "score": sc,
+                "cigar": cig,
+            }
+        )
+
+    # Order final raw motifs by descending total copyNumber (deterministic tie-break).
+    ranked_canons = sorted(
+        total_cn_by_canon.keys(),
+        key=lambda c: (-round(total_cn_by_canon[c], 6), c),
+    )
+    canon2id: dict[str, int] = {c: i for i, c in enumerate(ranked_canons)}
+
+    # Standalone divergent partials (not in raw_catalog) still align phase to ref_motif.
+    logger.debug(f"Use motif {canon2id[ref_canon]} {ref_motif} ({mode_length} bp) to align phase")
+
+    motif_rows: list[dict[str, Any]] = []
+    for idx, canon in enumerate(ranked_canons):
+        mseq = display_seq[canon] if canon in raw_catalog else _align_phase(ref_motif, display_seq[canon])
+        motif_rows.append(
+            {
+                "id": idx,
+                "motif": mseq,
+                "copyNumber": round(total_cn_by_canon[canon], 1),
+                "label": label_by_canon.get(canon),
+            }
+        )
+    motif_df = pl.DataFrame(
+        motif_rows,
+        schema={"id": pl.Int64, "motif": pl.Utf8, "copyNumber": pl.Float64, "label": pl.Utf8},
     )
 
-    anno_df = anno_df.with_columns(
-        pl.col("orientation").fill_null("+").alias("orientation"),
-        pl.col("sequence").str.len_chars().alias("motif_length"),
-    )
-    anno_df = anno_df.with_columns(
-        pl.struct(["sequence", "orientation"])
-        .map_elements(_forward_sequence, return_dtype=pl.Utf8)
-        .alias("forward_sequence")
-    )
-    anno_df = anno_df.with_columns(
-        pl.col("forward_sequence")
-        .map_elements(canonicalize_motif_str, return_dtype=pl.Utf8)
-        .alias("motif")
-    )
-    anno_df = anno_df.with_columns(
-        pl.col("motif_length").map_elements(lambda x: f"{x}=/", return_dtype=pl.Utf8).alias("cigar"),
-        (pl.col("motif_length") * MATCH_SCORE).alias("score"),
+    # Map motif_canon -> string ID (preserving None for gap rows).
+    for r in resolved_rows:
+        mc = r.pop("motif_canon")
+        r["motif"] = str(canon2id[mc]) if mc is not None else None
+
+    anno_df = pl.DataFrame(
+        resolved_rows,
+        schema={
+            "chrom": pl.Utf8,
+            "length": pl.Int64,
+            "start": pl.Int64,
+            "end": pl.Int64,
+            "motif": pl.Utf8,
+            "orientation": pl.Utf8,
+            "sequence": pl.Utf8,
+            "copyNumber": pl.Float64,
+            "score": pl.Int64,
+            "cigar": pl.Utf8,
+        },
     )
 
-    anno_df = anno_df.with_columns(pl.lit(1.0).alias("copyNumber"))
-
-    motif_df = (
-        anno_df.group_by("motif")
-        .agg([
-            pl.col("copyNumber").sum().round(1).alias("copyNumber"),
-            pl.coalesce([
-                pl.col("label").filter(
-                    pl.col("label").is_not_null() & (pl.col("label") != "skipped")
-                ).first(),
-                pl.col("label").drop_nulls().first(),
-            ]).alias("label"),
-        ])
-        .sort("copyNumber", descending=True)
-        .with_row_index("id")
-        .select(["id", "motif", "copyNumber", "label"])
+    # Recompute pairwise cyclic motif distances via Rust engine (canonical target <= query).
+    motif_pairs = [
+        (row["motif"], float(row["copyNumber"]))
+        for row in motif_rows
+    ]
+    rust_dists = _core_compute_motif_distances(
+        motif_pairs,
+        threads=max(1, int(threads)),
+        gpu=bool(gpu),
+        gpu_strict=bool(gpu_strict),
     )
-    if "id" in anno_df.columns:
-        anno_df = anno_df.drop("id")
-    anno_df = anno_df.join(
-        motif_df.select(["motif", "id"]),
-        on="motif",
-        how="left",
-    ).with_columns(
-        pl.col("id").cast(pl.Utf8).alias("motif")
-    ).drop("id")
-
-    mode_length: int = int(anno_df["motif_length"].mode()[0])
-    ref_id: int = int(
-        anno_df
-        .filter(pl.col("motif_length") == mode_length)
-        .group_by("motif")
-        .agg(pl.col("copyNumber").sum().alias("copyNumber"))
-        .sort("copyNumber", descending=True)
-        .limit(1)
-        .select("motif")
-        .item()
-    )
-    ref_motif: str = motif_df.filter(pl.col("id") == ref_id).select("motif").item()
-    logger.debug(f"Use motif {ref_id} {ref_motif} ({mode_length} bp) to align phase")
-    motif_df = motif_df.with_columns(
-        pl.col("motif").map_elements(lambda x: _align_phase(ref_motif, x), return_dtype=pl.Utf8).alias("motif")
-    )
-
-    encoded_motifs: dict[int, np.ndarray] = {
-        row["id"]: encode_seq_to_array(row["motif"])
-        for row in motif_df.iter_rows(named=True)
-    }
-    encoded_motifs_rc: dict[int, np.ndarray] = {
-        row["id"]: encode_seq_to_array(rc(row["motif"]))
-        for row in motif_df.iter_rows(named=True)
-    }
-    motif_num: int = len(encoded_motifs)
-    rows: list[dict] = [{
-        "target": i,
-        "query": j,
-        "distance": calculate_edit_distance_between_motifs(encoded_motifs[i], encoded_motifs[j]),
-        "sum_copyNumber": motif_df["copyNumber"][i] + motif_df["copyNumber"][j],
-        "is_rc": False,
-    } for i in range(motif_num) for j in range(i + 1, motif_num)]
-    rows_rc: list[dict] = [{
-        "target": i,
-        "query": j,
-        "distance": calculate_edit_distance_between_motifs(encoded_motifs[i], encoded_motifs_rc[j]),
-        "sum_copyNumber": motif_df["copyNumber"][i] + motif_df["copyNumber"][j],
-        "is_rc": True,
-    } for i in range(motif_num) for j in range(i, motif_num)]
-    dist_df = pl.DataFrame(rows + rows_rc)
-    dist_df = dist_df.sort(["distance", "sum_copyNumber", "target", "query"]).select(
-        ["target", "query", "distance", "is_rc"]
-    )
+    if rust_dists:
+        dist_df = pl.DataFrame(
+            [
+                {
+                    "target": int(d.target),
+                    "query": int(d.query),
+                    "distance": int(d.distance),
+                    "is_rc": bool(d.is_rc),
+                }
+                for d in rust_dists
+            ],
+            schema={"target": pl.Int64, "query": pl.Int64, "distance": pl.Int64, "is_rc": pl.Boolean},
+        )
+    else:
+        dist_df = pl.DataFrame(
+            schema={"target": pl.Int64, "query": pl.Int64, "distance": pl.Int64, "is_rc": pl.Boolean}
+        )
 
     concise_df = (
-        anno_df
-        .group_by("chrom")
+        anno_df.group_by("chrom", maintain_order=True)
         .agg(
             pl.col("length").first().alias("length"),
             pl.col("start").min().alias("start"),
             pl.col("end").max().alias("end"),
-            pl.col("motif").drop_nulls().str.join(",").alias("motif"),
-            pl.col("orientation").drop_nulls().str.join(",").alias("orientation"),
+            pl.when(pl.col("motif").drop_nulls().len() > 0)
+            .then(pl.col("motif").drop_nulls().str.join(","))
+            .otherwise(pl.lit(None, dtype=pl.Utf8))
+            .alias("motif"),
+            pl.when(pl.col("orientation").drop_nulls().len() > 0)
+            .then(pl.col("orientation").drop_nulls().str.join(","))
+            .otherwise(pl.lit(None, dtype=pl.Utf8))
+            .alias("orientation"),
+            pl.col("copyNumber").sum().round(1).alias("copyNumber"),
             pl.col("score").sum().alias("score"),
             pl.col("cigar").str.join("").alias("cigar"),
-            pl.col("copyNumber").sum().round(1).alias("copyNumber"),
         )
+        .select([
+            "chrom", "length", "start", "end", "motif", "orientation",
+            "copyNumber", "score", "cigar",
+        ])
     )
-    anno_df = anno_df.select([
-        "chrom", "length", "start", "end", "motif", "orientation",
-        "sequence", "copyNumber", "score", "cigar",
-    ])
-    concise_df = concise_df.select([
-        "chrom", "length", "start", "end", "motif", "orientation",
-        "copyNumber", "score", "cigar",
-    ])
-    motif_df = motif_df.select(["id", "motif", "copyNumber", "label"])
+    anno_df = anno_df.with_columns(pl.col("copyNumber").round(1).alias("copyNumber"))
 
     return anno_df, concise_df, motif_df, dist_df
 
@@ -424,12 +730,11 @@ def _stream_fasta_records(path: Path | str) -> list[tuple[str, str]]:
 
 def _validate_anno_cfg(cfg: dict[str, Any]) -> None:
     """Validate CLI/library parameters for `vampire anno` early with clear errors."""
-    threads = int(cfg.get("threads", 1))
+    threads = int(cfg.get("threads", 4))
     ksize = int(cfg.get("ksize", 9))
     motifnum = int(cfg.get("motifnum", 100))
     kmin = int(cfg.get("kmin", 1))
     kratio = float(cfg.get("kratio", 0.0))
-    res_gb = int(cfg.get("resource", 50))
     lmin = int(cfg.get("lmin", -1))
     lmax = int(cfg.get("lmax", -1))
     win = int(cfg.get("seq_win_size", 5000))
@@ -451,8 +756,6 @@ def _validate_anno_cfg(cfg: dict[str, Any]) -> None:
         raise ValueError(f"--kmin must be >= 1, got {kmin}")
     if not (0.0 <= kratio <= 1.0):
         raise ValueError(f"--kratio must be in [0.0, 1.0], got {kratio}")
-    if res_gb < 1:
-        raise ValueError(f"--resource must be >= 1 GB, got {res_gb}")
     if lmin != -1 and lmin < 1:
         raise ValueError(f"--lmin must be -1 (auto) or >= 1, got {lmin}")
     if lmax != -1 and lmax < 1:
@@ -518,13 +821,7 @@ def run_anno(cfg: dict[str, Any]) -> None:
         GAP_EXTEND_PENALTY = int(cfg.get("gap_extend_penalty", 4))
         seq_win_size = int(cfg.get("seq_win_size", 5000))
         seq_ovlp_size = int(cfg.get("seq_ovlp_size", 1000))
-        threads = int(cfg.get("threads", 1))
-
-        try:
-            max_limit: int = min(int(cfg.get("resource", 50)) * (1024 ** 3), sys.maxsize)
-            resource.setrlimit(resource.RLIMIT_AS, (max_limit, resource.RLIM_INFINITY))
-        except (ValueError, OSError):
-            pass
+        threads = int(cfg.get("threads", 4))
 
         START_TIME: float = time.time()
 
@@ -567,10 +864,12 @@ def run_anno(cfg: dict[str, Any]) -> None:
         lmin = None if raw_lmin < 0 else raw_lmin
         lmax = None if raw_lmax < 0 else raw_lmax
 
+        req_ksize = int(cfg.get("ksize", 9))
+        auto_mode = not bool(cfg.get("no_auto", False))
         res = _core_anno_sequences(
             sequences=sequences,
             ref_motifs=ref_motifs,
-            ksize=int(cfg.get("ksize", 9)),
+            ksize=req_ksize,
             motifnum=int(cfg.get("motifnum", 100)),
             kratio=float(cfg.get("kratio", 0.0)),
             kmin=int(cfg.get("kmin", 1)),
@@ -578,7 +877,7 @@ def run_anno(cfg: dict[str, Any]) -> None:
             lmax=lmax,
             seq_win_size=seq_win_size,
             seq_ovlp_size=seq_ovlp_size,
-            auto=not bool(cfg.get("no_auto", False)),
+            auto=auto_mode,
             no_denovo=bool(cfg.get("no_denovo", False)),
             force=bool(cfg.get("force", False)),
             reverse=bool(cfg.get("reverse", False)),
@@ -592,6 +891,11 @@ def run_anno(cfg: dict[str, Any]) -> None:
             gpu=bool(cfg.get("gpu", False)),
             gpu_strict=bool(cfg.get("gpu_strict", False)),
         )
+        if auto_mode and req_ksize != 9 and res.auto_ksize != req_ksize:
+            logger.info(
+                f"Auto mode selected ksize={res.auto_ksize} (requested -k {req_ksize}; "
+                "pass --no-auto to force the specified ksize)"
+            )
         logger.info(f"Effective ksize: {res.auto_ksize}")
 
         motif_df = pl.DataFrame(
@@ -717,6 +1021,10 @@ def run_anno(cfg: dict[str, Any]) -> None:
                     mismatch_penalty=MISMATCH_PENALTY,
                     gap_open_penalty=GAP_OPEN_PENALTY,
                     gap_extend_penalty=GAP_EXTEND_PENALTY,
+                    min_partial_similarity=float(cfg.get("annotation_min_similarity", 0.6)),
+                    threads=threads,
+                    gpu=bool(cfg.get("gpu", False)),
+                    gpu_strict=bool(cfg.get("gpu_strict", False)),
                 )
                 raw_anno_df.write_csv(f"{cfg['prefix']}_raw.annotation.tsv", separator="\t", null_value=".")
                 raw_concise_df.write_csv(f"{cfg['prefix']}_raw.concise.tsv", separator="\t", null_value=".")

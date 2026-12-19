@@ -86,7 +86,7 @@ The motif is stored in its canonical rotation; the observed copies in the input 
 | ... | ... | ... | ... | ... | ... | ... | ... | ... |
 
 
-`copyNumber` is the estimated total copy number of the motif across the locus, and `cigar` joins the per-block motif CIGARs (`/` separates blocks).
+`copyNumber` is the estimated total copy number of the motif across the locus, and `cigar` joins the per-block motif CIGARs (`/` terminates a complete copy wrap; `|` separates a non-trailing partial copy from the following block).
 
 ### Segment-level annotation `IVL_anno.annotation.tsv`:
 
@@ -180,7 +180,6 @@ adata = vp.anno.pp.read_anno("IVL_anno.annotation.tsv", use_raw = True)
 | `--seq-win-size` | `5000` | Parallel window size for annotation (bp) |
 | `--seq-ovlp-size` | `1000` | Overlap between consecutive windows (bp) |
 | `-j, --job` | `None` | Custom temporary job directory (default: auto-cleaned workspace in `$TMPDIR`; refuses existing non-empty directories) |
-| `-r, --resource` | `50` | Memory limit (GB) |
 
 ### GPU Options
 
@@ -243,3 +242,13 @@ If `--use-raw` is set, the following additional files are generated:
 - `<prefix>_raw.distance.tsv`
 - `<prefix>_raw.h5ad` (unless `--skip-h5ad` is set)
 - `<prefix>_raw.web_summary.html` (unless `--skip-report` is set)
+
+### CIGAR Convention
+
+Every row in `annotation.tsv` and `concise.tsv` uses extended CIGAR operators (`=`, `X`, `I`, `D`, `N`, `H`) with explicit copy boundary delimiters:
+
+- `/` — terminates a **complete** or **interior** motif copy (`= + X + D == motif_length`, e.g. `69=/`, `15=1X53=/`, or interior deletions like `12D2=1X3=/`). Interior missing motif bases are always modeled as biological deletions (`D`), never hard-clipped (`H`).
+- `|` — terminates a **sequence-boundary partial** motif copy (5' start or 3' end of a sequence cut by the locus/read boundary), paired with `H` hard-clipped counts for the unaligned boundary motif bases (e.g. `1H68=|`, `46=23H|`), incurring zero clip penalty.
+- `N` — unannotated gap bases (`motif = "."`, `orientation = "."`, e.g. `4N`).
+
+For every annotated copy, `H + '=' + 'X' + 'D' == motif_length` and `'=' + 'X' + 'I' == len(sequence)`. Because every block is self-delimited (`/` / `|` / `N`), the `concise.tsv` CIGAR is the direct concatenation of per-row CIGARs.

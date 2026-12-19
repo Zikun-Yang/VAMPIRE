@@ -143,17 +143,33 @@ def compute_edit_distance(str1: str, str2: str) -> int:
     return best_rotation_distance(str1, str2)[0]
 
 
+def _format_hw_partial_cigar(target: str, motif_oriented: str) -> tuple[int, str]:
+    """Align a partial copy against ``motif_oriented`` with ``H`` hard-clips and trailing ``'|'``."""
+    mlen = len(motif_oriented)
+    single = edlib.align(target, motif_oriented, mode="HW", task="path")
+    doubled = edlib.align(target, motif_oriented + motif_oriented, mode="HW", task="path")
+    if int(single["editDistance"]) <= int(doubled["editDistance"]):
+        t_s, t_e = single["locations"][0]
+        non_i = t_e - t_s + 1
+        if t_s == 0 and non_i == mlen:
+            return int(single["editDistance"]), single["cigar"] + "/"
+        lead_h = t_s
+        trail_h = max(0, mlen - (t_e + 1))
+        prefix_h = f"{lead_h}H" if lead_h > 0 else ""
+        suffix_h = f"{trail_h}H" if trail_h > 0 else ""
+        return int(single["editDistance"]), f"{prefix_h}{single['cigar']}{suffix_h}|"
+    return int(doubled["editDistance"]), f"{doubled['cigar']}|"
+
+
 def cigar_on_rotation(target: str, rotation: str, *, is_partial: bool = False) -> str:
     """Align ``target`` against ``rotation`` in anno CIGAR convention.
 
     Full copies use global NW alignment with a trailing ``'/'``. Partial copies
     (boundary copies whose original CIGAR lacked ``'/'``) use infix HW alignment
-    against the doubled motif ``rotation + rotation`` without a trailing ``'/'``
-    so ``get_copy_number`` computes their true fractional copy number.
+    with explicit ``H`` hard-clipped unaligned motif bases and a trailing ``'|'``.
     """
     if is_partial and len(target) < len(rotation):
-        alignment = edlib.align(target, rotation + rotation, mode="HW", task="path")
-        return alignment["cigar"]
+        return _format_hw_partial_cigar(target, rotation)[1]
     alignment = edlib.align(target, rotation, mode="NW", task="path")
     return alignment["cigar"] + "/"
 
@@ -172,7 +188,7 @@ def _cigar_counts(cigar: str) -> tuple[int, int, int, int]:
         if ch.isdigit():
             num += ch
             continue
-        if ch == "/":
+        if ch in ("/", "|"):
             continue
         n = int(num) if num else 0
         num = ""
@@ -184,7 +200,7 @@ def _cigar_counts(cigar: str) -> tuple[int, int, int, int]:
             ins += n
         elif ch == "D":
             dels += n
-        elif ch == "N":
+        elif ch in ("N", "H"):
             pass
         else:
             raise ValueError(f"unrecognized cigar op: {ch!r}")
@@ -213,7 +229,7 @@ def score_from_cigar(cigar: str) -> int:
         if ch.isdigit():
             num += ch
             continue
-        if ch == "/":
+        if ch in ("/", "|"):
             continue
         n = int(num)
         num = ""
@@ -223,7 +239,7 @@ def score_from_cigar(cigar: str) -> int:
             score -= MISMATCH_PENALTY * n
         elif ch in ("I", "D"):
             score -= GAP_OPEN_PENALTY + GAP_EXTEND_PENALTY * (n - 1)
-        elif ch == "N":
+        elif ch in ("N", "H"):
             pass
         else:
             raise ValueError(f"unrecognized cigar op: {ch!r}")
@@ -233,8 +249,7 @@ def score_from_cigar(cigar: str) -> int:
 def _align_one_strand(target: str, motif_oriented: str, is_partial: bool) -> tuple[int, str]:
     """Align ``target`` to one oriented motif; return ``(edit_distance, cigar)``."""
     if is_partial and len(target) < len(motif_oriented):
-        alignment = edlib.align(target, motif_oriented + motif_oriented, mode="HW", task="path")
-        return int(alignment["editDistance"]), alignment["cigar"]
+        return _format_hw_partial_cigar(target, motif_oriented)
     distance, rotation = best_rotation_distance(target, motif_oriented)
     cigar = cigar_on_rotation(target, rotation, is_partial=False)
     return distance, cigar
@@ -635,6 +650,18 @@ def _write_outputs(
             if not ann_grp.empty
             else "."
         )
+        cigars = grp["cigar"].astype(str).tolist()
+        joined_cigar_parts: list[str] = []
+        for c_idx, c_str in enumerate(cigars):
+            joined_cigar_parts.append(c_str)
+            if (
+                c_idx + 1 < len(cigars)
+                and c_str
+                and not c_str.endswith("/")
+                and not c_str.endswith("|")
+                and "N" not in c_str
+            ):
+                joined_cigar_parts.append("|")
         concise_rows.append(
             {
                 "chrom": chrom,
@@ -645,7 +672,7 @@ def _write_outputs(
                 "orientation": orient_str,
                 "copyNumber": round(float(grp["copyNumber"].sum()), 1),
                 "score": int(grp["score"].sum()),
-                "cigar": "".join(grp["cigar"].astype(str).tolist()),
+                "cigar": "".join(joined_cigar_parts),
             }
         )
     concise = pd.DataFrame(

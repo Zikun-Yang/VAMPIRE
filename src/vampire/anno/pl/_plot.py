@@ -1314,6 +1314,14 @@ def waterfall(
     else:
         draw_items = [(s, s, 1, [s]) for s in sample_order]
 
+    # Aligned (MSA) waterfall preserves integer column positions `[pos, pos + cn]`
+    # so homologous copies stay vertically aligned across samples. Unaligned waterfall
+    # (default / web_summary) stacks blocks contiguously `[cursor, cursor + cn]` so
+    # partial copies never create artificial white holes and x matches total copy number.
+    is_aligned = ("aligned" in feature) or any(
+        "-" in motif_array_dict[s] for s, _, _, _ in draw_items
+    )
+
     # collect array ids that cannot be mapped through adata.var for coloring
     unmatched_ids: set[str] = set()
     for sample, first_sample, count, samples in draw_items:
@@ -1322,7 +1330,7 @@ def waterfall(
         orientation_array: list[str] = orientation_array_dict[sample]
         array_len: int = len(motif_array)
 
-        # skip gaps ("-") but keep original positions so alignment is preserved
+        # skip gaps ("-") but keep original positions when MSA-aligned
         start_array: list[float] = []
         end_array: list[float] = []
         motif_filtered: list[str] = []
@@ -1333,14 +1341,18 @@ def waterfall(
         if not isinstance(block_cn_list, list):
             block_cn_list = list(block_cn_list)
         cn_idx: int = 0
+        cursor: float = 0.0
         for pos, (m, o) in enumerate(zip(motif_array, orientation_array)):
             if m == "-":
                 continue
-            start_array.append(float(pos))
-            if cn_idx < len(block_cn_list):
-                end_array.append(float(pos + block_cn_list[cn_idx]))
+            cn_val = float(block_cn_list[cn_idx]) if cn_idx < len(block_cn_list) else 1.0
+            if is_aligned:
+                start_array.append(float(pos))
+                end_array.append(float(pos + cn_val))
             else:
-                end_array.append(float(pos + 1))
+                start_array.append(cursor)
+                end_array.append(cursor + cn_val)
+                cursor += cn_val
             motif_filtered.append(m)
             ori_filtered.append(o)
             # translate array id -> color element (e.g. motif sequence) via
@@ -1361,7 +1373,11 @@ def waterfall(
             if frac > 0:
                 end_array[-1] = start_array[-1] + frac
 
-        max_x = max(max_x, array_len)
+        if is_aligned:
+            max_x = max(max_x, array_len)
+        else:
+            import math
+            max_x = max(max_x, math.ceil(end_array[-1]) if end_array else 0)
         track_data: pl.DataFrame = pl.DataFrame({
             "chrom": ["seq"] * len(motif_filtered),
             "start": start_array,

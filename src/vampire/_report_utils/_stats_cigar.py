@@ -83,34 +83,44 @@ def get_copy_number(
     """
     Get the copy number of the region
     Inputs:
-        cigar : str, CIGAR string with '/' separators
+        cigar : str, CIGAR string with '/' complete-copy separators, '|' partial-copy separators,
+            and optional 'H' hard-clipped unaligned motif bases
         m : int | None, length of the motif
         digits : int | None, decimal places to round to (None returns exact float)
     Outputs:
-        copy number : float, complete copies + fractional last copy
+        copy number : float, complete copies + fractional partial copies
     """
     # no motif is annotated here
     if m is None:
         return None
-    
-    complete_num: int = cigar.count("/")
-    last_copy_cigar: str = cigar.split("/")[-1]
-    last_copy_length: float = 0.0
+
+    complete_num: int = 0
+    partial_bases: float = 0.0
+    cur_bases: float = 0.0
     num: str = ""
-    for op in last_copy_cigar:
+    for op in cigar:
         if op.isdigit():
             num += op
-        elif op in ["=", "X", "D"]:
-            last_copy_length += int(num)
+        elif op == "/":
+            complete_num += 1
+            cur_bases = 0.0
             num = ""
-        elif op in ["I", "N"]:
+        elif op == "|":
+            partial_bases += cur_bases
+            cur_bases = 0.0
+            num = ""
+        elif op in ("=", "X", "D"):
+            cur_bases += int(num)
+            num = ""
+        elif op in ("I", "N", "H"):
             num = ""
         else:
             raise ValueError(f"op {op} is invalid!")
-    
+    partial_bases += cur_bases
+
     if m == 0:
         val = float(complete_num)
         return round(val, digits) if digits is not None else val
-    
-    val = last_copy_length / m + complete_num
+
+    val = partial_bases / m + complete_num
     return round(val, digits) if digits is not None else val

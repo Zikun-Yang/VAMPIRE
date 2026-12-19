@@ -45,7 +45,7 @@ def make_stats(params: dict) -> dict:
         "INPUT": params["input"],
         "OUTPUT": params["prefix"],
         "VERSION": vp.__version__,
-        "JOB_NAME": params["job_dir"],
+        "JOB_NAME": Path(str(params["prefix"])).name or Path(str(params["job_dir"])).name,
         "TIME": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "TOTAL_RUNNING_TIME": format_time(params["time_used"]),
     }

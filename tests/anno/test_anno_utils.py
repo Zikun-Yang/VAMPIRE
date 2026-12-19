@@ -189,27 +189,115 @@ class TestMakeRaw:
         assert motif_out.item(0, "motif") == "ATTGG"
         assert motif_out.item(0, "label") == "B"
 
-    def test_gap_rows_converted_to_raw_motifs(self):
+    def test_gap_rows_preserved_as_gaps(self):
         motif_df = self._make_motif_df(
             [{"id": 0, "motif": "ATTGG", "copyNumber": 0.0, "label": "C"}]
         )
         anno_df = self._make_anno_df([
-            {"chrom": "s3", "length": 8, "start": 0, "end": 4, "motif": 0, "orientation": "+", "sequence": "ATTGG", "score": 10, "cigar": "5=/"},
-            {"chrom": "s3", "length": 8, "start": 5, "end": 7, "motif": None, "orientation": None, "sequence": "AAA", "score": -21, "cigar": "3N"},
+            {"chrom": "s3", "length": 8, "start": 1, "end": 5, "motif": 0, "orientation": "+", "sequence": "ATTGG", "score": 10, "cigar": "5=/"},
+            {"chrom": "s3", "length": 8, "start": 6, "end": 8, "motif": None, "orientation": None, "sequence": "AAA", "score": 0, "cigar": "3N"},
         ])
         anno_out, concise_out, motif_out, dist_out = make_raw(
             anno_df, pl.DataFrame(), motif_df, pl.DataFrame(), 2, 7, 7, 7
         )
 
-        # The gap row is converted to a raw motif block.
+        # Unannotated gap row stays unannotated instead of polluting the raw motif catalog.
         gap_row = anno_out.filter(pl.col("sequence") == "AAA").row(0, named=True)
-        assert gap_row["cigar"] == "3=/"
-        assert gap_row["copyNumber"] == 1.0
-        assert gap_row["motif"] is not None
-        # The converted gap appears in the motif catalog with the skipped label.
-        skipped = motif_out.filter(pl.col("label") == "skipped")
-        assert skipped.shape[0] == 1
-        assert skipped.item(0, "motif") == "AAA"
+        assert gap_row["cigar"] == "3N"
+        assert gap_row["copyNumber"] == 0.0
+        assert gap_row["motif"] is None
+        assert gap_row["orientation"] is None
+        assert motif_out.shape[0] == 1
+        assert motif_out.item(0, "motif") == "ATTGG"
+        assert concise_out.item(0, "copyNumber") == 1.0
+        assert concise_out.item(0, "motif") == "0"
+
+    def test_partial_copies_assigned_to_complete_raw_motifs(self):
+        # Complete 10-bp raw motifs build the catalog; 6-bp partial tail maps onto its
+        # closest complete motif with fractional copyNumber and real CIGAR (no '/').
+        m0 = "ACGTACGTAC"
+        m1 = "ACGTACGTAG"
+        motif_df = self._make_motif_df([
+            {"id": 0, "motif": m0, "copyNumber": 2.6, "label": "UNKNOWN"},
+            {"id": 1, "motif": m1, "copyNumber": 1.0, "label": "UNKNOWN"},
+        ])
+        anno_df = self._make_anno_df([
+            {"chrom": "s1", "length": 26, "start": 1, "end": 10, "motif": 0, "orientation": "+", "sequence": m0, "score": 20, "cigar": "10=/"},
+            {"chrom": "s1", "length": 26, "start": 11, "end": 20, "motif": 0, "orientation": "+", "sequence": m0, "score": 20, "cigar": "10=/"},
+            {"chrom": "s1", "length": 26, "start": 21, "end": 26, "motif": 0, "orientation": "+", "sequence": "ACGTAC", "score": 12, "cigar": "6="},
+            {"chrom": "s2", "length": 12, "start": 1, "end": 10, "motif": 1, "orientation": "+", "sequence": m1, "score": 20, "cigar": "10=/"},
+            {"chrom": "s2", "length": 12, "start": 11, "end": 12, "motif": 1, "orientation": "+", "sequence": "AC", "score": 4, "cigar": "2="},
+        ])
+        anno_out, concise_out, motif_out, dist_out = make_raw(
+            anno_df, pl.DataFrame(), motif_df, pl.DataFrame(), 2, 4, 7, 4
+        )
+
+        # Only the 2 complete 10-bp motifs enter the catalog (no 6-bp or 2-bp fragment motifs).
+        assert motif_out.shape[0] == 2
+        assert all(len(m) == 10 for m in motif_out["motif"].to_list())
+        # s1 total copyNumber is 2.6 (not inflated to 3.0), s2 is 1.2 (2-bp tie broken via parent 1).
+        cn_by_chrom = dict(zip(concise_out["chrom"], concise_out["copyNumber"]))
+        assert cn_by_chrom["s1"] == pytest.approx(2.6, abs=1e-6)
+        assert cn_by_chrom["s2"] == pytest.approx(1.2, abs=1e-6)
+        # The 2-bp tail on s2 broke its exact edit-distance tie toward parent motif 1 (id "1").
+        s2_rows = anno_out.filter(pl.col("chrom") == "s2")
+        assert s2_rows["motif"].to_list() == ["1", "1"]
+        assert "/" not in s2_rows["cigar"].to_list()[1]
+
+    def test_divergent_isolated_partial_copy_kept_standalone(self):
+        motif_df = self._make_motif_df([
+            {"id": 0, "motif": "AAAAAAAAAA", "copyNumber": 2.0, "label": "A"},
+            {"id": 1, "motif": "CGCGCGCGCG", "copyNumber": 0.6, "label": "B"},
+        ])
+        anno_df = self._make_anno_df([
+            {"chrom": "s1", "length": 26, "start": 1, "end": 10, "motif": 0, "orientation": "+", "sequence": "AAAAAAAAAA", "score": 20, "cigar": "10=/"},
+            {"chrom": "s1", "length": 26, "start": 11, "end": 20, "motif": 0, "orientation": "+", "sequence": "AAAAAAAAAA", "score": 20, "cigar": "10=/"},
+            {"chrom": "s1", "length": 26, "start": 21, "end": 26, "motif": 1, "orientation": "+", "sequence": "CGCGCG", "score": 12, "cigar": "6="},
+        ])
+        anno_out, concise_out, motif_out, dist_out = make_raw(
+            anno_df, pl.DataFrame(), motif_df, pl.DataFrame(), 2, 4, 7, 4
+        )
+        # Similarity between CGCGCG and AAAAAAAAAA is 0.0 < 0.6 -> kept as standalone raw motif.
+        assert motif_out.shape[0] == 2
+        assert "CGCGCG" in motif_out["motif"].to_list()
+
+    def test_all_partial_fallback_no_crash(self):
+        motif_df = self._make_motif_df([
+            {"id": 0, "motif": "ACGTACGTAC", "copyNumber": 0.6, "label": "A"},
+        ])
+        anno_df = self._make_anno_df([
+            {"chrom": "s1", "length": 6, "start": 1, "end": 6, "motif": 0, "orientation": "+", "sequence": "ACGTAC", "score": 12, "cigar": "6="},
+        ])
+        anno_out, concise_out, motif_out, dist_out = make_raw(
+            anno_df, pl.DataFrame(), motif_df, pl.DataFrame(), 2, 4, 7, 4
+        )
+        assert motif_out.shape[0] == 1
+        assert concise_out.item(0, "copyNumber") == 1.0
+
+    def test_partial_delimiter_pipe_in_concise_and_1dec_anno_copynumber(self):
+        from vampire._report_utils import get_copy_number
+
+        m0 = "ATGCCGTAGTC"  # 11 bp non-periodic -> 7/11 = 0.63636..., rounds to 0.6 in anno_out
+        motif_df = self._make_motif_df([
+            {"id": 0, "motif": m0, "copyNumber": 2.3, "label": "UNKNOWN"},
+        ])
+        anno_df = self._make_anno_df([
+            {"chrom": "s1", "length": 25, "start": 1, "end": 7, "motif": 0, "orientation": "+", "sequence": m0[4:], "score": 14, "cigar": "4H7=|"},
+            {"chrom": "s1", "length": 25, "start": 8, "end": 18, "motif": 0, "orientation": "+", "sequence": m0, "score": 22, "cigar": "11=/"},
+            {"chrom": "s1", "length": 25, "start": 19, "end": 25, "motif": 0, "orientation": "+", "sequence": m0[:7], "score": 14, "cigar": "7=4H|"},
+        ])
+        anno_out, concise_out, motif_out, _ = make_raw(
+            anno_df, pl.DataFrame(), motif_df, pl.DataFrame(), 2, 4, 7, 4
+        )
+        # 1-decimal rounding in annotation.tsv, exact unrounded sum (7/11 + 1 + 7/11 = 2.2727 -> 2.3) in concise.tsv
+        assert anno_out["copyNumber"].to_list() == [0.6, 1.0, 0.6]
+        assert anno_out["cigar"].to_list() == ["4H7=|", "11=/", "7=4H|"]
+        assert concise_out.item(0, "copyNumber") == 2.3
+        # Every partial copy carries explicit H hard-clips and trailing `|` in both annotation & concise
+        concise_cigar = concise_out.item(0, "cigar")
+        assert concise_cigar == "4H7=|11=/7=4H|"
+        assert get_copy_number(concise_cigar, 11) == 2.3
+        assert get_copy_number("1H68=|69=/69=/46=23H|", 69) == 3.7
 
 
 class TestFoldToFundamentalPeriod:

@@ -33,7 +33,16 @@ class TestBasicAnnotation:
 
         motif_df = pl.read_csv(f"{prefix}.motif.tsv", separator="\t")
         assert motif_df.shape[0] >= 1
-        assert expected_motif in motif_df["motif"].to_list()
+        from vampire._utils import canonicalize_motif_str
+        canonical_motifs = [canonicalize_motif_str(m) for m in motif_df["motif"].to_list()]
+        assert canonicalize_motif_str(expected_motif) in canonical_motifs
+
+        if input_fa == "002-5bp_perfect.fa":
+            # 40 bp of exact TGGAT x 8 must start cleanly at copy 1 = 1.0 (zero 5' partial cut).
+            assert motif_df["motif"].to_list() == ["TGGAT"]
+            anno_df = pl.read_csv(f"{prefix}.annotation.tsv", separator="\t")
+            assert anno_df.shape[0] == 8
+            assert all(c == "5=/" for c in anno_df["cigar"].to_list())
 
 
 class TestComplexSequence:

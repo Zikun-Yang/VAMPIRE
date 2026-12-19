@@ -119,7 +119,7 @@ def anno_sequences(
     mismatch_penalty: int = 4,
     gap_open_penalty: int = 7,
     gap_extend_penalty: int = 4,
-    threads: int = 1,
+    threads: int = 4,
     gpu: bool = False,
     gpu_strict: bool = False,
 ) -> PyAnnoResult: ...

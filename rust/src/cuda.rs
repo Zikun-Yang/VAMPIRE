@@ -6934,8 +6934,8 @@ mod tests {
             });
         }
 
-        let cpu = compute_motif_distances_rs_with_gpu(&motifs, 4, None);
-        let gpu = compute_motif_distances_rs_with_gpu(&motifs, 4, Some(&backend));
+        let cpu = compute_motif_distances_rs_with_gpu(&motifs, 4, None, false).unwrap();
+        let gpu = compute_motif_distances_rs_with_gpu(&motifs, 4, Some(&backend), true).unwrap();
         assert_eq!(cpu, gpu, "GPU pairwise motif distance mismatch vs CPU");
     }
 

@@ -234,14 +234,13 @@ def run_scan(cfg: dict[str, Any]) -> None:
     gap_open_penalty = int(cfg["gap_open_penalty"])
     gap_extend_penalty = int(cfg["gap_extend_penalty"])
 
-    if (
-        match_score < 0
-        or mismatch_penalty < 0
-        or gap_open_penalty < 0
-        or gap_extend_penalty < 0
-    ):
+    if match_score <= 0:
+        msg = f"Match score must be a positive integer (> 0), got {match_score}"
+        logger.error(f"ERROR: {msg}")
+        raise ValueError(msg)
+    if mismatch_penalty < 0 or gap_open_penalty < 0 or gap_extend_penalty < 0:
         msg = (
-            "Match score, mismatch penalty, gap open penalty, and gap extend penalty "
+            "Mismatch penalty, gap open penalty, and gap extend penalty "
             "must be non-negative integers"
         )
         logger.error(f"ERROR: {msg}")
@@ -249,6 +248,14 @@ def run_scan(cfg: dict[str, Any]) -> None:
 
     seq_win_size = int(cfg["seq_win_size"])
     seq_ovlp_size = int(cfg["seq_ovlp_size"])
+    if seq_win_size < 1:
+        msg = f"Sequence window size must be >= 1, got {seq_win_size}"
+        logger.error(f"ERROR: {msg}")
+        raise ValueError(msg)
+    if seq_ovlp_size < 0:
+        msg = f"Sequence overlap size must be >= 0, got {seq_ovlp_size}"
+        logger.error(f"ERROR: {msg}")
+        raise ValueError(msg)
     if seq_win_size <= seq_ovlp_size:
         msg = "Sequence window size must be greater than overlap size"
         logger.error(f"ERROR: {msg}")
@@ -290,8 +297,14 @@ def run_scan(cfg: dict[str, Any]) -> None:
     header = _HEADERS[fmt]
 
     ksizes = [int(k) for k in cfg["ksize"]]
-    if not ksizes or any(k < 1 for k in ksizes):
-        msg = "k-mer sizes must be positive integers"
+    if not ksizes or any(k < 2 or k > 31 for k in ksizes):
+        msg = f"k-mer sizes must be integers in [2, 31], got {ksizes}"
+        logger.error(f"ERROR: {msg}")
+        raise ValueError(msg)
+
+    min_smoothness = int(cfg["min_smoothness"])
+    if not (0 <= min_smoothness <= 100):
+        msg = f"Minimum smoothness must be in [0, 100], got {min_smoothness}"
         logger.error(f"ERROR: {msg}")
         raise ValueError(msg)
     collect_stats = not bool(cfg.get("skip_report", False))

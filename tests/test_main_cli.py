@@ -447,3 +447,75 @@ class TestAnnoCliImprovements:
         assert raw_cols == [
             "chrom", "length", "start", "end", "motif", "orientation", "sequence", "copyNumber", "score", "cigar",
         ]
+
+    def test_anno_lmax_below_20_enforced_in_auto_mode(self, tmp_path):
+        # 15 bp VNTR (240 bp >= 150 bp triggers Track B); --lmax 10 must reject 15 bp motif.
+        fa = tmp_path / "vntr15.fa"
+        unit = "ACGTCTGAATCGGTA"
+        fa.write_text(f">s1\n{unit * 16}\n", encoding="utf-8")
+        prefix = tmp_path / "lmax10"
+        proc = _run_cli(
+            ["anno", "--lmax", "10", "--skip-report", "--skip-h5ad", str(fa), str(prefix)],
+            tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        motif_lines = Path(f"{prefix}.motif.tsv").read_text().splitlines()[1:]
+        for line in motif_lines:
+            if line.strip():
+                assert len(line.split("\t")[1]) <= 10
+
+    def test_anno_force_adds_unmatched_ref_motifs_and_preserves_phase(self, tmp_path):
+        # Sequence has 12 copies of a 12-bp motif; pass --lmax 6 alongside -f -m custom_ref.fa.
+        # De novo discovery cannot find the 12-bp motif due to --lmax 6, yet -f MUST still add
+        # the reference motif without lmin/lmax filtering and preserve its exact 5' phase!
+        unit = "TGCGACTAGGCA"  # non-Booth rotation (Booth starts with ACTAGG...)
+        fa = tmp_path / "seq.fa"
+        fa.write_text(f">s1\n{unit * 12}\n", encoding="utf-8")
+        mfa = tmp_path / "ref.fa"
+        mfa.write_text(f">CUSTOM_REF\n{unit}\n", encoding="utf-8")
+        prefix = tmp_path / "forced"
+        proc = _run_cli(
+            [
+                "anno", "-f", "-m", str(mfa), "--lmax", "6",
+                "--skip-report", "--skip-h5ad", str(fa), str(prefix),
+            ],
+            tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        motif_rows = [
+            line.split("\t")
+            for line in Path(f"{prefix}.motif.tsv").read_text().splitlines()[1:]
+            if line.strip()
+        ]
+        assert len(motif_rows) == 1
+        assert motif_rows[0][1] == unit
+        assert motif_rows[0][3] == "CUSTOM_REF"
+
+    def test_anno_no_auto_respects_exact_ksize_including_k1(self, tmp_path):
+        fa = tmp_path / "polyA.fa"
+        fa.write_text(">s1\n" + "A" * 30 + "\n", encoding="utf-8")
+        prefix = tmp_path / "k1"
+        proc = _run_cli(
+            ["anno", "--no-auto", "-k", "1", "--skip-report", "--skip-h5ad", str(fa), str(prefix)],
+            tmp_path,
+        )
+        assert proc.returncode == 0, proc.stderr
+        log_text = Path(f"{prefix}.log").read_text()
+        assert "Effective ksize: 1" in log_text
+
+    def test_anno_resource_flag_removed(self, tmp_path):
+        fa = DATA_DIR / "002-5bp_perfect.fa"
+        proc = _run_cli(["anno", "-r", "50", str(fa), str(tmp_path / "out")], tmp_path)
+        assert proc.returncode != 0
+
+    def test_scan_validation_rejects_invalid_ksize_ovlp_smoothness_match(self, tmp_path):
+        fa = DATA_DIR / "002-5bp_perfect.fa"
+        for bad_args in [
+            ["scan", "--ksize", "1", "--skip-report", str(fa), str(tmp_path / "k1")],
+            ["scan", "--ksize", "32", "--skip-report", str(fa), str(tmp_path / "k32")],
+            ["scan", "--seq-ovlp-size", "-1", "--skip-report", str(fa), str(tmp_path / "ov")],
+            ["scan", "--min-smoothness", "101", "--skip-report", str(fa), str(tmp_path / "sm")],
+            ["scan", "--match-score", "0", "--skip-report", str(fa), str(tmp_path / "ms")],
+        ]:
+            proc = _run_cli(bad_args, tmp_path)
+            assert proc.returncode != 0, f"Expected failure for {bad_args}"

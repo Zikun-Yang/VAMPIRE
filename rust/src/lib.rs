@@ -298,9 +298,16 @@ fn compute_motif_distances(
     } else {
         None
     };
-    let dists = py.allow_threads(move || {
-        anno::compute_motif_distances_rs_with_gpu(&inputs, threads, backend.as_deref())
-    });
+    let dists = py
+        .allow_threads(move || {
+            anno::compute_motif_distances_rs_with_gpu(
+                &inputs,
+                threads,
+                backend.as_deref(),
+                gpu_strict,
+            )
+        })
+        .map_err(PyRuntimeError::new_err)?;
     Ok(dists
         .into_iter()
         .map(|d| PyAnnoDist {
@@ -335,7 +342,7 @@ fn compute_motif_distances(
     mismatch_penalty = 4,
     gap_open_penalty = 7,
     gap_extend_penalty = 4,
-    threads = 1,
+    threads = 4,
     gpu = false,
     gpu_strict = false
 ))]

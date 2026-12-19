@@ -569,21 +569,17 @@ def read_anno(
         .alias("motif_length")
     )
 
-    # _use_raw stores the per-block copy number explicitly because the CIGAR
-    # is simplified to a perfect match; avoid recomputing it from that CIGAR.
-    # For normal annotations, use exact unrounded per-block copy numbers so
-    # X.sum(axis=1) matches concise.tsv copyNumber without cumulative rounding drift.
-    if "copyNumber" in anno_df.columns:
-        anno_df: pl.DataFrame = anno_df.with_columns(pl.col("copyNumber").alias("copy_number"))
-    else:
-        anno_df: pl.DataFrame = anno_df.with_columns(
-            pl.struct(["motif_length", "cigar"])
-            .map_elements(
-                lambda x: get_copy_number(x["cigar"], x["motif_length"], digits=None),
-                return_dtype=pl.Float64,
-            )
-            .alias("copy_number")
+    # Compute exact unrounded per-block copy numbers directly from (cigar, motif_length)
+    # so X.sum(axis=1) matches concise.tsv copyNumber without cumulative rounding drift
+    # (even when _raw.annotation.tsv displays copyNumber rounded to 1 decimal place).
+    anno_df: pl.DataFrame = anno_df.with_columns(
+        pl.struct(["motif_length", "cigar"])
+        .map_elements(
+            lambda x: get_copy_number(x["cigar"], x["motif_length"], digits=None),
+            return_dtype=pl.Float64,
         )
+        .alias("copy_number")
+    )
     X_df: pl.DataFrame = (
         anno_df
         .pivot(
