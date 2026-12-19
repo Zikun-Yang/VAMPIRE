@@ -47,8 +47,9 @@ def motif_msa(
     store_key : str, default="motif_msa"
         Key in ``adata.uns`` that holds the alignment result.
     sample_order : list[str] | None, optional
-        Explicit order for samples on the y-axis.  If ``None``, samples
-        are sorted alphabetically.
+        Explicit order for samples on the y-axis.  If ``None``, numeric
+        IDs are sorted numerically first, followed by non-numeric IDs
+        sorted alphabetically.
     base_colors : dict[str, str] | None, optional
         Mapping from nucleotide to hex colour. Defaults to a DNA palette.
     block_size : int, default=15
@@ -57,7 +58,7 @@ def motif_msa(
         Width of alternating background stripes in bp.
     phase : int, default=0
         Circular phase shift.  When ``phase > 0`` the motif is rolled
-        right by ``phase`` bases before plotting (e.g. ``phase=1``
+        left by ``phase`` bases before plotting (e.g. ``phase=1``
         moves the first base to the end).
     show_ins_bases : bool, default=False
         When ``True``, display the inserted nucleotide sequence in
@@ -66,9 +67,10 @@ def motif_msa(
         Figure size ``(width, height)`` in pixels.  ``(None, None)``
         triggers auto-computation from sequence length and sample count.
     save : str | bool | None, default=None
-        If ``True`` or a ``str``, save the figure.
-        A string is appended to the default filename.
-        Infer the filetype if ending on {``'.pdf'``, ``'.png'``, ``'.svg'``}.
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
     **kwargs
         Additional arguments passed to ``fig.update_layout()``.
 

@@ -49,8 +49,10 @@ def logo(
     figsize : tuple[int | None, int | None], optional
         Figure size as (width, height) in pixels. Default is (None, None).
     save : str | bool | None, default=None
-        If True or a str, save the figure. A string is appended to the default filename.
-        Infer the filetype if ending on {'.pdf', '.png', '.svg'}.
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
     **kwargs
         Additional keyword arguments passed to Plotly `update_layout`.
         Used to control figure-level styling (e.g. template, margin,
@@ -227,12 +229,17 @@ def logo_from_matrix(
     title: str
         The title of the plot. Default is empty.
 
+    x_title : str | None, default=None
+        Label for the x-axis. If ``None``, defaults to ``"Position"``.
+
     figsize : tuple[int | None, int | None], optional
         Figure size as (width, height) in pixels. Default is (None, None).
 
     save : str | bool | None, default=None
-        If ``True`` or a ``str``, save the figure.A string is appended to the default filename.
-        Infer the filetype if ending on {``'.pdf'``, ``'.png'``, ``'.svg'``}.
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
 
     **kwargs
         Additional keyword arguments passed to Plotly `update_layout`.

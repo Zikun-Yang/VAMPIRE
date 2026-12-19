@@ -31,7 +31,7 @@ tocdepth: 0
 
 #### Improvements & Bug Fixes
 - **Overhauled auxiliary CLIs**: Updated and mathematically hardened `evaluate`, `refine`, and `identity` for the current annotation schema (arbitrary-length Rust cyclic edit distances, gap preservation, anti-leakage flank guards, true genomic strand handling, and `--max-indel -1` unlimited support).
-- **Lighter dependencies & cleaner workspaces**: Removed unused dependencies (`numba`, `networkx`, `pyahocorasick`, `pybktree`, `ete3`, `mafft`); default job directories now live in `$TMPDIR` with automatic cleanup on exit (`--debug` preserves the `$TMPDIR` workspace for inspection without creating `.vampire/` in the working directory).
+- **Lighter dependencies & cleaner workspaces**: Removed unused dependencies (`numba`, `networkx`, `pyahocorasick`, `pybktree`, `ete3`, `mafft`, `sourmash`, `screed`, `kaleido`, `nbformat`, `ipywidgets`); default job directories now live in `$TMPDIR` with automatic cleanup on exit (`--debug` preserves the `$TMPDIR` workspace for inspection without creating `.vampire/` in the working directory).
 - **Publication-ready plotting & reports**: Pure black default text/ticks, extended 16-color rainbow palette, clean `Inter` web summary reports (`--use-raw` also emits `<prefix>_raw.web_summary.html`), and improved heatmap/violin/waterfall layout handling.
 - **Algorithm & I/O fixes**: Preserved sequence integrity during homopolymer MSA sliding and `'N'` bases, made structural haplotype distance strand-aware and order-invariant, and hardened BED/AnnData I/O edge cases.
 

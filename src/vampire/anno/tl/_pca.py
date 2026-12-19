@@ -45,7 +45,7 @@ def motif_abundance_pca(
 
     - ``obsm["X_motif_abundance_pca"]`` — PC coordinates (ndarray, n_obs × n_components)
     - ``varm["motif_abundance_PCs"]`` — motif loadings (ndarray, n_vars × n_components)
-    - ``uns["motif_abundance_pca"]`` — PCA metadata (variance, variance_ratio)
+    - ``uns["motif_abundance_pca"]`` — PCA metadata (``variance``, ``variance_ratio``, ``n_components``, ``clr_transform``)
 
     Examples
     --------

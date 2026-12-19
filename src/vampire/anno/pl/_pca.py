@@ -55,11 +55,13 @@ def motif_abundance_pca(
         ``"Viridis"``.
     show_variance : bool, default=True
         Append explained-variance percentages to axis titles.
+    save : str | bool | None, default=None
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
     **kwargs
         Additional keyword arguments passed to ``fig.update_layout()``.
-    save : str | bool | None, default=None
-        If ``True`` or a ``str``, save the figure. A string is appended to the default filename.
-        Infer the filetype if ending on {``'.pdf'``, ``'.png'``, ``'.svg'``}.
 
     Returns
     -------
@@ -315,11 +317,13 @@ def motif_abundance_pca_variance(
         Figure size in pixels.
     title : str | None, default=None
         Plot title.
+    save : str | bool | None, default=None
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
     **kwargs
         Additional keyword arguments passed to ``fig.update_layout()``.
-    save : str | bool | None, default=None
-        If ``True`` or a ``str``, save the figure. A string is appended to the default filename.
-        Infer the filetype if ending on {``'.pdf'``, ``'.png'``, ``'.svg'``}.
 
     Returns
     -------

@@ -29,7 +29,7 @@ def ancestry() -> dict[str, str]:
 
     Returns
     -------
-    Dict[str, str]
+    dict[str, str]
         A dictionary mapping sample ID to ancestry label.
     """
     path = _get_data_path("ancestry.csv")
@@ -54,7 +54,8 @@ def wdr7_hprc() -> ad.AnnData:
     Returns
     -------
     ad.AnnData
-        Raw AnnData object without any processing.
+        Pre-built v0.5.0 annotated AnnData object (including
+        ``obs["unique_group"]`` and ``uns["block_copy_number"]``).
     """
     import anndata as ad
 

@@ -1152,8 +1152,10 @@ def motif_msa(
         Annotated data with ``var["motif"]`` containing motif sequences.
     reference : str | int | None, default=None
         Reference motif. If ``None``, performs a progressive MSA of
-        all motifs. If an ``int`` or ``str``, performs pairwise alignments
-        of each motif against the specified reference.
+        all motifs. If an ``int``, selects the motif with that ID from
+        ``adata.var.index`` (e.g. ``0``) and aligns all motifs pairwise
+        against it. If a ``str``, treats it directly as a raw DNA
+        reference sequence for pairwise alignment.
     store_key : str, default="motif_msa"
         Key under which results are stored in ``adata.uns``.
     match_score : int, default=2

@@ -23,7 +23,7 @@ Hands-on guide to choosing VAMPIRE CLI commands and tuning parameters for your t
 :link: basic/wdr7_analysis
 :link-type: doc
 
-Example analysis of 69 bp VNTR in the intron of the gene WDR7 across human population.
+Example analysis of 69 bp VNTR in the intron of the gene *WDR7* across human population.
 :::
 
 :::{grid-item-card} Centromere and satellites analysis and visualization

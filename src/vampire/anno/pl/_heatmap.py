@@ -98,7 +98,7 @@ def heatmap_from_matrix(
     matrix : np.ndarray
         2-D array of shape (n_rows, n_cols).
     is_distance : bool, default=False
-        Whether the matrix is alreadt distance matrix.
+        Whether the matrix is already a distance matrix.
     row_labels : list[str] | None, optional
         Labels for rows.  If ``None``, integer indices are used.
     col_labels : list[str] | None, optional
@@ -138,7 +138,7 @@ def heatmap_from_matrix(
         Values below ``vmin`` are clipped for visualization only.
     hover_template : str, optional
         Plotly hover template for the heatmap trace.
-        Use ``%{text}`` to reference the un-clipped original value.
+        Use ``%{hovertext}`` to reference the un-clipped original value.
     row_annotation : dict[str, list[list[str]]] | None, optional
         Categorical annotation(s) for each row. Keys are dimension
         names (e.g. ``"haplotype"``) and values are lists of length
@@ -154,8 +154,8 @@ def heatmap_from_matrix(
         are used for that dimension only. Missing dimensions fall
         back to auto-generated Glasbey colors. If ``None``, colours
         are auto-generated from the Glasbey palette. If a string is
-        provided, it must be selected from ``rainbow``, ``glasbey``,
-        or ``sequential`` to use the corresponding preset palette.
+        provided, it may be a built-in preset (``"rainbow"``, ``"glasbey"``,
+        ``"dna"``) or any Plotly qualitative/sequential/diverging palette name.
     col_annotation : dict[str, list[list[str]]] | None, optional
         Categorical annotation(s) for each column. Keys are dimension
         names and values are lists of length ``n_cols``. Each inner
@@ -173,8 +173,10 @@ def heatmap_from_matrix(
         from the matrix dimensions so that heatmap cells are square and
         labels are not clipped.
     save : str | bool | None, default=None
-        If ``True`` or a ``str``, save the figure. A string is appended to the default filename.
-        Infer the filetype if ending on {``'.pdf'``, ``'.png'``, ``'.svg'``}.
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
     **kwargs
         Additional keyword arguments passed to
         ``fig.update_layout()``.
@@ -1051,8 +1053,8 @@ def motif_abundance_heatmap(
     deduplicate : bool, default=False
         If True, collapse samples with identical motif arrays into a single
         row. The track label shows the first sample name followed by
-        ``... (n=X)`` where X is the number of collapsed samples. The draw
-        order follows the position of the first occurrence in ``sample_order``.
+        ``... (n=X)`` where X is the number of collapsed samples, ordered
+        by first occurrence in ``adata.obs``.
     cluster_rows : bool, default=True
         Whether to hierarchically cluster rows (samples).
     cluster_cols : bool, default=True
@@ -1066,7 +1068,9 @@ def motif_abundance_heatmap(
     col_cluster_metric : str, default="euclidean"
         Distance metric for column clustering.
     colormap : str or list[str], optional
-        Plotly colormap name.  Default is white to red.
+        Plotly colormap name. Defaults to a white-to-red sequential scale
+        (or a diverging blue–white–red scale when z-score scaling yields
+        signed values).
     showticklabels : bool, default=True
         Whether to display row and column tick labels.
     vmax : float, optional
@@ -1105,8 +1109,10 @@ def motif_abundance_heatmap(
         from the matrix dimensions so that heatmap cells are square and
         labels are not clipped.
     save : str | bool | None, default=None
-        If ``True`` or a ``str``, save the figure. A string is appended to the default filename.
-        Infer the filetype if ending on {``'.pdf'``, ``'.png'``, ``'.svg'``}.
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
     **kwargs
         Additional keyword arguments forwarded to
         :func:`heatmap_from_matrix` and ``fig.update_layout()``.
@@ -1308,17 +1314,22 @@ def haplotype_distance_heatmap(
     Parameters
     ----------
     adata : ad.AnnData
-        Annotated data with haplotype results from ``vp.anno.tl.haplotype_neighbor()``.
+        Annotated data with haplotype results from
+        ``vp.anno.tl.haplotype_neighbor()`` and ``vp.anno.tl.haplotype_leiden()``
+        (requires ``adata.obs[store_key]``).
     store_key : str, default="haplotype"
-        Key prefix matching ``store_key`` used in ``vp.anno.tl.haplotype_neighbor()``.
+        Key prefix matching ``store_key`` used in ``vp.anno.tl.haplotype_neighbor()``
+        and ``vp.anno.tl.haplotype_leiden()``.
     metric : str, default="structural"
-        Which distance matrix to visualise.  Options:
-        ``"structural"``, ``"cnv"``, ``"composition"``.
+        Which distance matrix to visualise (looks up
+        ``adata.obsp[f"{store_key}_{metric}_distance"]``). Built-in options
+        are ``"structural"``, ``"cnv"``, and ``"composition"``; custom
+        callable metric names are also supported.
     deduplicate : bool, default=False
         If True, collapse samples with identical motif arrays into a single
         row. The track label shows the first sample name followed by
-        ``... (n=X)`` where X is the number of collapsed samples. The draw
-        order follows the position of the first occurrence in ``sample_order``.
+        ``... (n=X)`` where X is the number of collapsed samples, ordered
+        by first occurrence in ``adata.obs``.
     reorder : bool, default=True
         If ``True``, rows and columns are sorted by haplotype label
         so that samples from the same haplotype are adjacent.
@@ -1332,8 +1343,10 @@ def haplotype_distance_heatmap(
         from the matrix dimensions so that heatmap cells are square and
         labels are not clipped.
     save : str | bool | None, default=None
-        If ``True`` or a ``str``, save the figure. A string is appended to the default filename.
-        Infer the filetype if ending on {``'.pdf'``, ``'.png'``, ``'.svg'``}.
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
     **kwargs
         Additional arguments passed to ``heatmap_from_matrix``.
 

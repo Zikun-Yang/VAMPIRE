@@ -178,8 +178,8 @@ $$\pi_{\text{sub}} = \frac{p_{\text{sub}}}{1 + p_{\text{del}}(\mu - 1)}, \quad \
 | `--flank-gc` | `0.5` | GC content of random flanking DNA in `[0, 1]` |
 | `-s, --seed` | `42` | Random seed (`>= 0`, deterministic & thread-count independent) |
 | `-t, --thread, --threads` | `1` | Worker threads for multi-sequence generation |
-| `-j, --job` | `None` | Job directory for temporary log files |
-| `--debug` | `False` | Enable verbose DEBUG logs and retain the `$TMPDIR/vampire_<run_id>` workspace on exit |
+| `-j, --job` | `None` | Custom temporary job directory (default: auto-cleaned workspace in `$TMPDIR`; refuses existing non-empty directories) |
+| `--debug` | `False` | Enable verbose DEBUG logs and retain the job workspace (`$TMPDIR/vampire_<run_id>` or `-j/--job`) on exit |
 
 ## Output Files
 

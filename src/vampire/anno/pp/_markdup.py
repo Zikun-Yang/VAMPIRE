@@ -24,6 +24,9 @@ def markdup(
     Returns
     -------
     ad.AnnData
+        Updated in-place with ``adata.obs["unique_group"]`` (contiguous
+        integer group IDs starting from ``0`` identifying samples with
+        identical ``(motif_array, orientation_array)`` sequences).
 
     Examples
     --------

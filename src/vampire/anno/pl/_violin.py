@@ -39,8 +39,8 @@ def copy_number_violin(
     ----------
     adata : ad.AnnData
         Annotated data with copy-number information.
-    group_by : str | none, default is None
-        Column name in ``adata.obs`` used to group samples. If it is None, plot without grouping
+    group_by : str | None, default=None
+        Column name in ``adata.obs`` used to group samples. If ``None``, plot without grouping.
     group_order : Sequence[str] | None, default=None
         Explicit order for the groups on the x-axis.  If ``None``, groups are sorted alphabetically.
     motif : str | int | None, default=None
@@ -58,7 +58,7 @@ def copy_number_violin(
         Whether to overlay individual data points on each violin.
     show_counts : bool, default=True
         If ``True``, the x-axis tick label of each group shows the sample
-        count on a second line (``<group><br>n={count}``).
+        count on a second line (``<group><br>(n={count})``).
     colormap : dict[str, str] | list[str] | str | None, default=None
         Colormap for the violins.  If a ``str``, it is looked up in the module and plotly default colormap options.  
         If a list of color strings, used directly.  
@@ -67,8 +67,10 @@ def copy_number_violin(
     figsize : tuple[int | None, int | None], default=(None, None)
         Figure size in pixels.
     save : str | bool | None, default=None
-        If ``True`` or a ``str``, save the figure. A string is appended to the default filename.
-        Infer the filetype if ending on {``'.pdf'``, ``'.png'``, ``'.svg'``}.
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
     **kwargs
         Additional arguments passed to ``fig.update_layout()``.
 
@@ -82,7 +84,9 @@ def copy_number_violin(
     >>> import vampire as vp
     >>> vp.anno.pl.set_default_plotstyle()
     >>> adata = vp.datasets.wdr7_hprc()
-    >>> vp.anno.pl.copy_number_violin(adata, group_by="haplotype")
+    >>> ancestry = vp.datasets.ancestry()
+    >>> adata.obs["ancestry"] = adata.obs.index.map(lambda x: ancestry.get(x.split(".")[0], "Unknown"))
+    >>> vp.anno.pl.copy_number_violin(adata, group_by="ancestry")
     >>> vp.anno.pl.copy_number_violin(adata, group_by="ancestry", motif=0)
     """
     import plotly.graph_objects as go
@@ -243,7 +247,7 @@ def copy_number_stacked_violin(
     *,
     group_by: str | None = None,
     group_order: Sequence[str] | None = None,
-    motifs: str | Sequence[str] | None = None,
+    motifs: str | int | Sequence[str | int] | None = None,
     log: bool = False,
     show_box: bool = False,
     show_points: bool = False,
@@ -270,11 +274,11 @@ def copy_number_stacked_violin(
     group_order : Sequence[str] | None, default=None
         Explicit order for the groups on the x-axis.  If ``None``, groups
         are sorted alphabetically.
-    motifs : str | Sequence[str] | None, default=None
+    motifs : str | int | Sequence[str | int] | None, default=None
         Motif(s) to visualise.  If ``None``, all motifs in ``adata`` are
         used.  If more than 30 motifs are selected a warning is emitted.
-        A single ``str`` or a list/sequence of motif IDs / sequences is
-        accepted.
+        A single ``str`` / ``int`` or a sequence of motif IDs, indices,
+        or sequences is accepted.
     log : bool, default=False
         Whether to apply ``log1p`` transform to copy-number values before
         plotting.
@@ -284,19 +288,22 @@ def copy_number_stacked_violin(
         Whether to overlay individual data points on each violin.
     show_counts : bool, default=True
         If ``True``, the x-axis tick label of each group shows the sample
-        count on a second line (``<group><br>n={count}``).
+        count on a second line (``<group><br>(n={count})``).
     colormap : str | Sequence[str] | None, default=None
         Colormap for the median-based violin fill.  If a ``str``, it is
         passed to ``plotly.colors.sample_colorscale`` (e.g. ``"Viridis"``,
         ``"Plasma"``).  If a sequence of hex/rgb strings, used directly.
-        If ``None``, the module default sequential colormap is used.
+        If ``None``, a white-to-firebrick (``#ffffff`` → ``#b22222``)
+        sequential gradient is used.
     row_height : int, default=50
         Height in pixels allocated to each motif row.
     figsize : tuple[int | None, int | None] | None, default=(None, None)
         Figure size in pixels.
     save : str | bool | None, default=None
-        If ``True`` or a ``str``, save the figure. A string is appended to the default filename.
-        Infer the filetype if ending on {``'.pdf'``, ``'.png'``, ``'.svg'``}.
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
     **kwargs
         Additional arguments passed to ``fig.update_layout()``.
 
@@ -310,7 +317,8 @@ def copy_number_stacked_violin(
     >>> import vampire as vp
     >>> vp.anno.pl.set_default_plotstyle()
     >>> adata = vp.datasets.wdr7_hprc()
-    >>> vp.anno.pl.copy_number_stacked_violin(adata, group_by="haplotype")
+    >>> ancestry = vp.datasets.ancestry()
+    >>> adata.obs["ancestry"] = adata.obs.index.map(lambda x: ancestry.get(x.split(".")[0], "Unknown"))
     >>> vp.anno.pl.copy_number_stacked_violin(
     ...     adata, group_by="ancestry", motifs=["0", "1", "2"]
     ... )
@@ -324,7 +332,7 @@ def copy_number_stacked_violin(
     # Resolve motif list
     if motifs is None:
         motif_list = list(adata.var_names)
-    elif isinstance(motifs, str):
+    elif isinstance(motifs, (str, int)):
         motif_list = [motifs]
     else:
         motif_list = list(motifs)

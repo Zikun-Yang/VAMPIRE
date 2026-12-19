@@ -8,7 +8,7 @@ This hands-on guide helps you pick the right VAMPIRE command and tune only the p
 
 | Your Goal | Command | Typical Input | Key Outputs |
 |---|---|---|---|
-| **Discover all TR loci** across a genome assembly or long contigs | `vampire scan` | Assembly FASTA (`.fa` / `.fa.gz`) | `<prefix>.tsv`, `<prefix>.bed` + `.as`, HTML report |
+| **Discover all TR loci** across a genome assembly or long contigs | `vampire scan` | Assembly FASTA (`.fa` / `.fa.gz`) | `<prefix>.tsv`, `<prefix>.bed` + `.as` (with `--format bed`), HTML report |
 | **Decompose one TR locus** into motifs across a population of samples | `vampire anno` | Multi-sample TR locus FASTA without flanking sequences (`.fa` / `.fa.gz`) | `<prefix>.h5ad`, `annotation/concise/motif/distance.tsv`, HTML report |
 | **Compute self-identity heatmap** (StainedGlass-style) along a satellite array | `vampire identity` | `<anno_prefix>` | `<output>_<seq>.bed` (for `vp.anno.pl.tracksplot`) |
 | **Simulate ground-truth TR datasets** for method testing or benchmarking | `vampire generator` | CLI parameters (no input file) | Simulated FASTA + truth tables |
@@ -59,7 +59,7 @@ By default, VAMPIRE automatically estimates the optimal k-mer size and motif len
 ### How to Choose Parameters for Your Task
 
 - **Want exact observed copy sequences (e.g., studying rare single-bp motif variants in a VNTR)?**
-  Add `--use-raw` to keep every observed sequence variant as its own motif without consensus compression:
+  Add `--use-raw` to keep every observed sequence variant as its own motif without consensus compression (writes `<prefix>_raw.*` files alongside the standard `<prefix>.*` outputs):
   ```bash
   vampire anno -t 8 --use-raw locus_samples.fa.gz results/locus_anno
   ```
@@ -136,7 +136,7 @@ VAMPIRE re-annotates affected copies, re-numbers motif IDs contiguously (`0..n-1
 
 ---
 
-## 5. Task 4 — Self-Identity Heatmaps & Synthetic Benchmarks
+## 5. Task 3 — Self-Identity Heatmaps & Synthetic Benchmarks
 
 ### Self-Identity Heatmap (`vampire identity`)
 
@@ -146,7 +146,7 @@ To visualize internal repeat similarity and inversions across a satellite array 
 # Forward self-identity in 100-motif windows
 vampire identity -t 8 -w 100 results/cen_anno results/cen_id
 
-# Reverse-complement identity to highlight inverted HOR blocks
+# Strand-invariant identity (max of forward vs forward and RC vs forward)
 vampire identity -t 8 -w 100 --mode invert results/cen_anno results/cen_id_inv
 ```
 

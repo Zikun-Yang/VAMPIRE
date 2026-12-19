@@ -95,15 +95,17 @@ def tracksplot(
         The plotting width of the whole figure.
 
     track_name_dx : float, optional
-        Horizontal offset applied to track name position along the x-axis,expressed as a fraction of the total width.
+        Horizontal offset applied to track name position along the x-axis, expressed as a fraction of the total width.
         Default is -0.07.
     
     figsize : tuple[int | None, int | None], optional
         Figure size in pixels. Default is (None, None).
 
-    save: str | bool | None
-        If True or a str, save the figure. A string is appended to the default filename.
-        Infer the filetype if ending on {'.pdf', '.png', '.svg'}.
+    save : str | bool | None, default=None
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
     
     **kwargs
         Additional keyword arguments passed to Plotly `update_layout`.
@@ -1085,8 +1087,7 @@ def waterfall(
     deduplicate: bool = False,
     row_annotation: str | list[str] | dict[str, str] | dict[str, dict[str, str]] | None = None,
     row_annotation_colormap: (
-        dict[str, str] | str |
-        dict[str, dict[str, str] | str] | None
+        dict[str, dict[str, str] | list[str] | str] | list[str] | str | None
     ) = None,
     figsize: tuple[int | None, int | None] = (None, None),
     track_name_dx: float = -0.01,
@@ -1098,7 +1099,12 @@ def waterfall(
 
     The waterfall plot visualizes motif variation across samples in a
     stacked or ordered layout, where each sample is represented along the
-    y-axis.
+    y-axis. For unaligned motif arrays (``feature="motif"`` without gaps),
+    blocks are packed contiguously using per-block copy numbers
+    (``[cursor, cursor + cn]``) so fractional boundary copies do not leave
+    artificial gaps. For aligned MSA arrays (e.g. ``feature="aligned_motif"``),
+    each block starts at its integer alignment column (``[pos, pos + cn]``)
+    so homologous columns remain vertically aligned.
 
     Parameters
     ----------
@@ -1113,18 +1119,19 @@ def waterfall(
         (alignment output from ``vp.anno.tl.sample_msa()``).
 
     sample_order : list of str, optional
-        Ordered list of sample identifiers defining the x-axis order.
+        Ordered list of sample identifiers defining the y-axis order.
         If None, samples are ordered based on the default order in `adata.obs`.
 
     color : str, default="id"
         Column name in `adata.var` used to assign motif coloring.
 
     colormap : dict | list | str
-        Color mapping for features. Default is `rainbow`.
+        Color mapping for features. Default is ``"rainbow"``.
 
-        - dict: explicit mapping {feature -> color}
+        - dict: explicit mapping ``{feature -> color}``
         - list: sequential color assignment following input order
-        - str: use preset colormap: ``"rainbow"``, ``"glasbey"``
+        - str: built-in preset (``"rainbow"``, ``"glasbey"``, ``"dna"``)
+          or any Plotly qualitative/sequential/diverging palette name
 
     deduplicate : bool, default=False
         If True, collapse samples with identical motif arrays into a single
@@ -1139,18 +1146,23 @@ def waterfall(
         - ``str`` — column name in ``adata.obs`` to read categories from.
         - ``list[str]`` — list of column names in ``adata.obs``; each column
           becomes an independent annotation dimension.
-        - ``dict[str, str]`` — explicit ``{sample_name -> category}``.
+        - ``dict[str, str]`` — explicit ``{sample_name -> category}``
+          (assigned to dimension name ``"annotation"``).
         - ``dict[str, dict[str, str]]`` — multiple dimensions, e.g.
           ``{"haplotype": {sample: label, ...}, "batch": {...}}``.
           Each dimension is rendered as an independent annotation column.
         - ``None`` — no annotation drawn.
 
-    row_annotation_colormap : dict[str, dict[str, str] | list[str] | str] | str | None, optional
+    row_annotation_colormap : dict[str, dict[str, str] | list[str] | str] | list[str] | str | None, optional
         Color mapping for ``row_annotation`` categories.
 
-        - ``dict[str, ...]``: keyed by annotation dimension name (matching ``row_annotation``
-          keys/column names); unspecified dimensions fall back to the default preset.
-        - ``str``: preset colormap name (``"rainbow"``, ``"glasbey"``) applied to all dimensions.
+        - ``dict[str, ...]``: keyed by annotation dimension name (matching
+          ``row_annotation`` keys/column names, or ``"annotation"`` when
+          ``row_annotation`` is a flat ``dict[str, str]``); unspecified
+          dimensions fall back to the default preset.
+        - ``list[str]``: explicit list of color strings applied to all dimensions.
+        - ``str``: preset name (``"rainbow"``, ``"glasbey"``, ``"dna"``) or
+          Plotly palette applied to all dimensions.
         - ``None``: auto-generate from preset.
 
     figsize : tuple[int | None, int | None], optional
@@ -1166,13 +1178,15 @@ def waterfall(
         to the number of samples (n_tracks) and font size to keep track
         labels readable and avoid vertical overlap or excessive sparsity.
 
-    track_name_dx: float, optional
-        Horizontal offset applied to track name position along the x-axis,expressed as a fraction of the total width.
+    track_name_dx : float, optional
+        Horizontal offset applied to track name position along the x-axis, expressed as a fraction of the total width.
         Default is -0.01.
 
-    save: str | bool | None
-        If True or a str, save the figure. A string is appended to the default filename.
-        Infer the filetype if ending on {'.pdf', '.png', '.svg'}.
+    save : str | bool | None, default=None
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
 
     **kwargs
         Additional keyword arguments passed to Plotly `update_layout`.
@@ -1768,11 +1782,7 @@ def waterfall_legend(
         Annotated data object generated from `pp.read_anno()`.
 
     feature : str, default="motif"
-        Key prefix for the feature arrays stored in ``adata.uns``.
-        The function looks up ``uns[f"{feature}_array"]`` and
-        ``uns[f"{feature.replace('motif', 'orientation')}_array"]``.
-        Common values: ``"motif"`` (raw arrays), ``"aligned_motif"``
-        (alignment output from ``vp.anno.tl.sample_msa()``).
+        Unused in legend, kept for API consistency with `waterfall()`.
 
     sample_order : list of str, optional
         Unused in legend, kept for API consistency with `waterfall()`.
@@ -1798,8 +1808,10 @@ def waterfall_legend(
         Unused in legend, kept for API consistency with `waterfall()`.
 
     save : str | bool | None, default=None
-        If True or a str, save the figure. A string is appended to the default filename.
-        Infer the filetype if ending on {'.pdf', '.png', '.svg'}.
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem (saving as ``.pdf``).
 
     **kwargs
         Additional keyword arguments passed to Plotly `update_layout`.
@@ -1941,14 +1953,15 @@ def haplotype_leiden_res_scan(
         Annotated data with evaluation results.
     store_key : str, default="haplotype"
         Key prefix matching the ``store_key`` used in the tool function.
+    title : str | None, default=None
+        Plot title.
     figsize : tuple[int | None, int | None], default=(None, None)
         Figure size in pixels.
-    title : str | None
-        Plot title.
     save : str | bool | None, default=None
-        If ``True`` or a ``str``, save the figure. A string is appended to
-        the default filename. Infer the filetype if ending on
-        {``'.pdf'``, ``'.png'``, ``'.svg'``}.
+        If ``True`` or a ``str``, save the figure. A string ending with
+        {``'.pdf'``, ``'.png'``, ``'.svg'``, ``'.html'``} is used as the
+        output path; any other string is prepended as a filename prefix
+        to the default stem ``"haplotype_evaluation"`` (saving as ``.pdf``).
 
     Returns
     -------
@@ -1961,6 +1974,7 @@ def haplotype_leiden_res_scan(
     >>> import vampire as vp
     >>> vp.anno.pl.set_default_plotstyle()
     >>> adata = vp.datasets.wdr7_hprc()
+    >>> vp.anno.tl.sample_msa(adata)
     >>> vp.anno.tl.haplotype_neighbor(adata, metrics=["structural", "composition"])
     >>> best_res = vp.anno.tl.haplotype_leiden_res_scan(adata)
     >>> vp.anno.pl.haplotype_leiden_res_scan(adata)

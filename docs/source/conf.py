@@ -10,8 +10,14 @@
 # documentation root, use os.path.abspath to make it absolute, like shown here.
 
 import os
+import re
 import sys
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 fallback
+    tomllib = None
+
 # Add the src directory to the path so we can import vampire
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "src"))
@@ -21,12 +27,18 @@ def get_version_from_pyproject():
     """Read version from pyproject.toml"""
     pyproject_path = os.path.join(os.path.dirname(__file__), '../../pyproject.toml')
     try:
-        with open(pyproject_path, 'rb') as f:
-            pyproject = tomllib.load(f)
-            return pyproject['project']['version']
+        if tomllib is not None:
+            with open(pyproject_path, 'rb') as f:
+                pyproject = tomllib.load(f)
+                return pyproject['project']['version']
+        with open(pyproject_path, 'r', encoding='utf-8') as f:
+            m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', f.read())
+            if m:
+                return m.group(1)
     except (FileNotFoundError, KeyError):
-        # Fallback to default version if file not found or parsing fails
-        return '0.5.0'
+        pass
+    # Fallback to default version if file not found or parsing fails
+    return '0.5.0'
 
 # -- Project information -----------------------------------------------------
 

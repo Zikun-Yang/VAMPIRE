@@ -71,22 +71,22 @@ vampire anno IVL.fa IVL_anno
 
 | id | motif                          | copyNumber | label      |
 | -: | :----------------------------- | ---------: | :--------- |
-|  0 | GGAGCAGCAGGAGGGGCAGCTGAAGCTCCT |     5446.0 | unknown\_1 |
-|  1 | AGAGCAGCAGGAGGGGCAGCTGGAGCTCCC |     5269.4 | unknown\_1 |
-|  2 | GGTGCAGCAGGAGGGGCAGCTGAAGCATCT |     1296.0 | unknown\_1 |
-|  3 | TGAGCAGCAGGAGGGGCAGCTGGAGCTCTC |      835.0 | unknown\_1 |
+|  0 | GGAGCAGCAGGAGGGGCAGCTGAAGCTCCT |     5446.0 | UNKNOWN |
+|  1 | AGAGCAGCAGGAGGGGCAGCTGGAGCTCCC |     5269.4 | UNKNOWN |
+|  2 | GGTGCAGCAGGAGGGGCAGCTGAAGCATCT |     1296.0 | UNKNOWN |
+|  3 | TGAGCAGCAGGAGGGGCAGCTGGAGCTCTC |      835.0 | UNKNOWN |
 
-The motif is stored in its canonical rotation; the observed copies in the input are rotations of this sequence.
+Motif sequences are phase-locked to the majority forward strand and the consensus 5' starting phase (homologous variants are rotation-aligned to their family leader; `--force` preserves the exact reference motif phase).
 
 ### Locus-level summary `IVL_anno.concise.tsv`:
 
 | chrom     | length | start |  end | motif                                                                           |                                                                     orientation | copyNumber | score | cigar                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | --------- | -----: | ----: | ---: | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------: | ---------: | ----: | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| T2T-CHM13 |   1173 |     1 | 1173 | 1,0,0,1,1,1,1,1,3,3,3,0,1,0,0,1,0,2,0,0,0,1,0,0,2,1,1,0,0,2,1,0,1,0,1,0,1,2,0,1 | +,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+ |       39.4 |  1620 | 28=1X1=/6=1X3=1X14=1X4=/6=1X2=1X20=/30=/30=/30=/30=/11=1X18=/30=/30=/25=1X4=/6=1X9=1X13=/5=1X8=1X5=2X8=/5=2X6=1X16=/6=1X6=1X9=2X5=/2X18=2X8=/6=1X23=/2X10=1X15=1X1=/2=1X3=2X6=1X15=/6=1X23=/2=1X3=1X9=1X5=1X7=/3=1X17=1X1=2X5=/6=2X2=1X3=1X5=1X9=/2X4=1X7=1X2=1X12=/7=1X22=/2=1X3=2X1=2X1=1X17=/3=7D1=2D10=1X5=1X/2=1X3=1X14=1X8=/6=1X3=1X3=1X10=1X2=1X1=/12=1X7=1X8=1X/5=1X15=1X8=/2X3=2X10=1X5=2X3=1X1=/19=1X5=1X3=1X/6=1X7=1X9=2X4=/21=2X2=1X4=/2X4=1X6=1X8=3X3=1X1=/1=1X4=1X15=1X2=1X2=1X1=/1=1X2=1X7=1X17=/5=2X13=1X9=/6=2X2=1X1= |
+| T2T-CHM13 |   1173 |     1 | 1173 | 1,0,0,1,1,1,1,1,3,3,3,0,1,0,0,1,0,2,0,0,0,1,0,0,2,1,1,0,0,2,1,0,1,0,1,0,1,2,0,1 | +,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+,+ |       39.4 |  1620 | 28=1X1=/6=1X3=1X14=1X4=/6=1X2=1X20=/30=/30=/30=/30=/11=1X18=/30=/30=/25=1X4=/6=1X9=1X13=/5=1X8=1X5=2X8=/5=2X6=1X16=/6=1X6=1X9=2X5=/2X18=2X8=/6=1X23=/2X10=1X15=1X1=/2=1X3=2X6=1X15=/6=1X23=/2=1X3=1X9=1X5=1X7=/3=1X17=1X1=2X5=/6=2X2=1X3=1X5=1X9=/2X4=1X7=1X2=1X12=/7=1X22=/2=1X3=2X1=2X1=1X17=/3=7D1=2D10=1X5=1X/2=1X3=1X14=1X8=/6=1X3=1X3=1X10=1X2=1X1=/12=1X7=1X8=1X/5=1X15=1X8=/2X3=2X10=1X5=2X3=1X1=/19=1X5=1X3=1X/6=1X7=1X9=2X4=/21=2X2=1X4=/2X4=1X6=1X8=3X3=1X1=/1=1X4=1X15=1X2=1X2=1X1=/1=1X2=1X7=1X17=/5=2X13=1X9=/6=2X2=1X1=18H\| |
 | ... | ... | ... | ... | ... | ... | ... | ... | ... |
 
 
-`copyNumber` is the estimated total copy number of the motif across the locus, and `cigar` joins the per-block motif CIGARs (`/` terminates a complete copy wrap; `|` separates a non-trailing partial copy from the following block).
+`copyNumber` is the estimated total copy number of the motif across the locus, and `cigar` concatenates the per-block motif CIGARs (`/` terminates complete or interior copies, where interior missing bases use `D`; `|` terminates sequence-boundary partial copies paired with `H` hard-clip counts; see [CIGAR Convention](#cigar-convention)).
 
 ### Segment-level annotation `IVL_anno.annotation.tsv`:
 
@@ -176,7 +176,7 @@ adata = vp.anno.pp.read_anno("IVL_anno.annotation.tsv", use_raw = True)
 |--------|---------|-------------|
 | `-t, --thread, --threads` | `4` | Number of threads |
 | `--no-auto` | `False` | Skip automatic estimation of k-mer size and related parameters |
-| `--debug` | `False` | Enable verbose DEBUG logs and retain the `$TMPDIR/vampire_<run_id>` workspace on exit |
+| `--debug` | `False` | Enable verbose DEBUG logs and retain the job workspace (`$TMPDIR/vampire_<run_id>` or `-j/--job`) on exit |
 | `--seq-win-size` | `5000` | Parallel window size for annotation (bp) |
 | `--seq-ovlp-size` | `1000` | Overlap between consecutive windows (bp) |
 | `-j, --job` | `None` | Custom temporary job directory (default: auto-cleaned workspace in `$TMPDIR`; refuses existing non-empty directories) |
@@ -186,7 +186,7 @@ adata = vp.anno.pp.read_anno("IVL_anno.annotation.tsv", use_raw = True)
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--gpu` | `False` | Enable CUDA GPU acceleration for motif distance and alignment kernels (automatically falls back to CPU if unavailable) |
-| `--gpu-strict` | `False` | Require CUDA GPU execution and abort instead of falling back to CPU |
+| `--gpu-strict` | `False` | Require CUDA GPU execution and abort instead of falling back to CPU when `--gpu` is set and CUDA is unavailable |
 
 ### Decomposition Options
 
@@ -236,13 +236,16 @@ Results are written with the provided `<prefix>`:
 
 If `--use-raw` is set, the following additional files are generated:
 
-- `<prefix>_raw.annotation.tsv`
+- `<prefix>_raw.annotation.tsv` — Raw observed-motif segment table (includes an additional 1-decimal `copyNumber` column alongside the 9 standard columns)
 - `<prefix>_raw.concise.tsv`
 - `<prefix>_raw.motif.tsv`
 - `<prefix>_raw.distance.tsv`
 - `<prefix>_raw.h5ad` (unless `--skip-h5ad` is set)
 - `<prefix>_raw.web_summary.html` (unless `--skip-report` is set)
 
+> **Note:** If zero motifs are annotated across all input sequences, `.h5ad`, `.web_summary.html`, and `_raw.*` files are omitted.
+
+(cigar-convention)=
 ### CIGAR Convention
 
 Every row in `annotation.tsv` and `concise.tsv` uses extended CIGAR operators (`=`, `X`, `I`, `D`, `N`, `H`) with explicit copy boundary delimiters:

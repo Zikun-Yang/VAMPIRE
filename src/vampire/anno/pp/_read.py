@@ -228,9 +228,10 @@ def read_indexed_bed(
     """
     Read an indexed BED.GZ file using pysam and polars.
 
-    This function returns a :class:`polars.LazyFrame` and does **not**
-    read or parse the file immediately. The file will only be read
-    when the lazy query is executed (e.g. via ``collect()``).
+    This function queries the requested genomic interval using
+    :class:`pysam.TabixFile`, loads the matching records into memory, and
+    returns them wrapped as a :class:`polars.LazyFrame` so downstream
+    column casting and filtering can be composed lazily.
 
     The input file is assumed to be in BED format with **at least
     three columns**:
@@ -415,14 +416,15 @@ def read_anno(
 
         varp:
             Motif-level pairwise relations (n_var × n_var)
-            - motif_distance : int
-            - rc_motif_distance : int
+            - motif_distance : float64
+            - rc_motif_distance : float64
 
         uns:
             Unstructured genomic annotations (not aligned to X)
             - sequence : dict[str, str]
             - motif_array : dict[str, list[str]]
             - orientation_array : dict[str, list[str]]
+            - block_copy_number : dict[str, np.ndarray] (per-block copy numbers; fractional for partial boundary copies)
     """
     import numpy as np
     import pandas as pd

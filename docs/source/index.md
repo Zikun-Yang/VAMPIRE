@@ -2,6 +2,7 @@
 [![PyPI](https://img.shields.io/pypi/v/vampire-tr)](https://pypi.org/project/vampire-tr)
 [![PyPI Downloads](https://img.shields.io/pepy/dt/vampire-tr?logo=pypi)](https://pepy.tech/project/vampire-tr)
 [![Docs](https://readthedocs.org/projects/vampire-tr/badge/?version=latest)](https://vampire-tr.readthedocs.io/en/latest/index.html)
+[![bioRxiv](https://img.shields.io/badge/bioRxiv-10.1101%2F2025.06.15.659631-b31b1b)](https://www.biorxiv.org/content/10.1101/2025.06.15.659631v1)
 
 ```{image} _static/img/vampire_banner_light.png
 :alt: VAMPIRE — VAriation and Motif Patterns In tandem REpeats

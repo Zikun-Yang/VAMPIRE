@@ -58,8 +58,8 @@ The action file is a **headerless, 2-column tab-separated file** (`<target>\t<AC
 | Option | Default | Description |
 |--------|---------|-------------|
 | `-t, --thread, --threads` | `8` | Number of worker processes |
-| `-j, --job` | `None` | Temporary job directory (default: auto-cleaned workspace in `$TMPDIR`) |
-| `--debug` | `False` | Enable verbose DEBUG logs and retain the `$TMPDIR/vampire_<run_id>` workspace on exit |
+| `-j, --job` | `None` | Custom temporary job directory (default: auto-cleaned workspace in `$TMPDIR`; refuses existing non-empty directories) |
+| `--debug` | `False` | Enable verbose DEBUG logs and retain the job workspace (`$TMPDIR/vampire_<run_id>` or `-j/--job`) on exit |
 
 ### Refinement & Output Options
 

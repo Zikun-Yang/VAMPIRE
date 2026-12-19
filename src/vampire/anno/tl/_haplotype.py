@@ -544,7 +544,9 @@ def haplotype_neighbor(
         ``["structural", "cnv", "composition"]``.
     k : int | None
         Number of neighbours for the kNN graph. If ``None``, set to
-        ``max(5, min(15, int(sqrt(n_samples))))``.
+        ``max(5, min(15, int(sqrt(n_unique))))``, where ``n_unique`` is
+        the number of unique sequences after deduplication, and clamped to
+        ``min(k, n_unique - 1)``.
     fusion_method : Literal["euclid", "max", "mean", "min"]
         How to combine the metrics, applied in **distance space** after each
         metric has been rescaled by its own median non-zero value.  All four
