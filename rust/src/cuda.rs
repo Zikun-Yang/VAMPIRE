@@ -6760,7 +6760,10 @@ mod tests {
             ("VAMPIRE_CUDA_LIB", None),
             ("VAMPIRE_CUDA_FORCE_PTX", None),
         ]);
-        let backend = try_get_backend(true).expect("CUDA GPU required on dev host");
+        let Ok(backend) = try_get_backend(false) else {
+            eprintln!("skipping test_bstate_gpu_matches_cpu_bit_for_bit: CUDA unavailable");
+            return;
+        };
 
         let periods = [1usize, 3, 5, 18, 31, 32, 33, 64, 171, 350, 662, 1024];
         let mut seq_storage: Vec<Vec<i8>> = Vec::new();
@@ -6841,7 +6844,10 @@ mod tests {
             ("VAMPIRE_CUDA_LIB", None),
             ("VAMPIRE_CUDA_FORCE_PTX", None),
         ]);
-        let backend = try_get_backend(true).expect("CUDA GPU required");
+        let Ok(backend) = try_get_backend(false) else {
+            eprintln!("skipping test_forward_2row_gpu_matches_cpu_bit_for_bit: CUDA unavailable");
+            return;
+        };
 
         let periods = [1usize, 5, 31, 32, 33, 64, 65, 128, 300, 700, 1024];
         let mut seq_storage: Vec<Vec<i8>> = Vec::new();
@@ -6910,7 +6916,10 @@ mod tests {
             ("VAMPIRE_CUDA_FORCE_PTX", None),
             ("VAMPIRE_GPU_MIN_CELLS", Some("1")),
         ]);
-        let backend = try_get_backend(true).expect("CUDA GPU required");
+        let Ok(backend) = try_get_backend(false) else {
+            eprintln!("skipping test_edit_distance_gpu_matches_cpu_bit_for_bit: CUDA unavailable");
+            return;
+        };
 
         let mut motifs = Vec::new();
         let mut rng = Rng(777);
@@ -6942,6 +6951,16 @@ mod tests {
     #[test]
     fn test_embedded_compute75_ptx_fallback_parity() {
         let _guard_lock = ENV_LOCK.lock().unwrap();
+        {
+            let _probe_env = EnvGuard::set(&[
+                ("VAMPIRE_CUDA_LIB", None),
+                ("VAMPIRE_CUDA_FORCE_PTX", None),
+            ]);
+            if try_get_backend(false).is_err() {
+                eprintln!("skipping test_embedded_compute75_ptx_fallback_parity: CUDA unavailable");
+                return;
+            }
+        }
         let _env = EnvGuard::set(&[
             ("VAMPIRE_CUDA_LIB", None),
             ("VAMPIRE_CUDA_FORCE_PTX", Some("1")),
@@ -7939,7 +7958,10 @@ mod tests {
             ("VAMPIRE_CUDA_FORCE_PTX", None),
             ("VAMPIRE_GPU_VRAM_LIMIT_MB", None),
         ]);
-        let backend = try_get_backend(true).expect("CUDA backend unavailable");
+        let Ok(backend) = try_get_backend(false) else {
+            eprintln!("skipping GPU concurrent parity test: CUDA unavailable");
+            return;
+        };
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(16)
             .build()
@@ -8265,7 +8287,10 @@ mod tests {
             ("VAMPIRE_CUDA_LIB", None),
             ("VAMPIRE_CUDA_FORCE_PTX", None),
         ]);
-        let backend = try_get_backend(true).expect("CUDA GPU required on dev host");
+        let Ok(backend) = try_get_backend(false) else {
+            eprintln!("skipping test_eval_harmonic_windows_gpu_parity: CUDA unavailable");
+            return;
+        };
 
         // Build >100k sparse (pos, dist) hits spanning fast-path uniform TRs,
         // slow-path harmonic-folded repeats (c=1..4), random noise, and edge cases.
@@ -8360,7 +8385,10 @@ mod tests {
             ("VAMPIRE_CUDA_LIB", None),
             ("VAMPIRE_CUDA_FORCE_PTX", None),
         ]);
-        let backend = try_get_backend(true).expect("CUDA GPU required on dev host");
+        let Ok(backend) = try_get_backend(false) else {
+            eprintln!("skipping test_scan_window_batch_gpu_matches_single_window: CUDA unavailable");
+            return;
+        };
 
         let mut windows_own: Vec<Vec<i8>> = Vec::with_capacity(24);
         let mut rng = Rng(0xB47C_CAFE_1234_9999);
@@ -8411,7 +8439,10 @@ mod tests {
             ("VAMPIRE_CUDA_LIB", None),
             ("VAMPIRE_CUDA_FORCE_PTX", None),
         ]);
-        let backend = try_get_backend(true).expect("CUDA GPU required on dev host");
+        let Ok(backend) = try_get_backend(false) else {
+            eprintln!("skipping test_quad_lane_concurrent_parity: CUDA unavailable");
+            return;
+        };
         let strict = ScoringParams::scan_default();
         let relaxed = ScoringParams::relaxed_refine();
 

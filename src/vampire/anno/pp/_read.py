@@ -109,12 +109,12 @@ def read_bedgraph(
     # standard BEDGraph column names
     bedgraph_cols = list(columns.keys())
 
-    # rename columns safely (only up to existing width)
-    schema = lf.collect_schema()
+    # rename columns safely using actual positional names (Polars 1.x uses column_1.., 2.x uses column_0..)
+    orig_cols = list(lf.collect_schema().names())
     lf = lf.rename(
         {
-            f"column_{i + 1}": bedgraph_cols[i]
-            for i in range(min(len(bedgraph_cols), len(schema)))
+            orig_cols[i]: bedgraph_cols[i]
+            for i in range(min(len(bedgraph_cols), len(orig_cols)))
         }
     )
 
@@ -196,12 +196,12 @@ def read_bed(
     # standard BED column names
     bed_cols = list(columns.keys())
 
-    # rename columns safely (only up to existing width)
-    schema = lf.collect_schema()
+    # rename columns safely using actual positional names (Polars 1.x uses column_1.., 2.x uses column_0..)
+    orig_cols = list(lf.collect_schema().names())
     lf = lf.rename(
         {
-            f"column_{i + 1}": bed_cols[i]
-            for i in range(min(len(bed_cols), len(schema)))
+            orig_cols[i]: bed_cols[i]
+            for i in range(min(len(bed_cols), len(orig_cols)))
         }
     )
 
