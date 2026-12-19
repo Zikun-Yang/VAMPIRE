@@ -42,6 +42,23 @@ By representing TR arrays as hierarchical motif compositions and quantifying cop
 
 ---
 
+## Performance
+
+Benchmarked against **TRF** on the **T2T-CHM13v2.0** human genome (3.12 Gb, `vampire scan -t 16`, n = 3 replicates; GPU: NVIDIA RTX PRO 5000 48 GB) and simulated canonical/satellite repeat genomes:
+
+- **Speed & Memory:** **2.1× less CPU time** on CPU (**0.53 h** wall time with 16 threads vs. **11.7 h** for TRF) and **5.8× less CPU time** with `--gpu` (**0.25 h** wall time, ~15 min), while using **3.2× lower peak memory** on CPU (6.06 GB vs. 19.6 GB).
+- **Accuracy:** Higher recall (**0.934** vs. **0.835**) and F1 (**0.962** vs. **0.910**) on canonical TRs, and **1.000** recall (**0.997** F1) on satellite arrays.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Zikun-Yang/VAMPIRE/main/docs/source/_static/img/bench_scan_perf.png" alt="VAMPIRE v0.5.0 vs TRF CPU Time and Peak Memory on T2T-CHM13v2.0" width="92%">
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Zikun-Yang/VAMPIRE/main/docs/source/_static/img/bench_scan_accuracy.png" alt="VAMPIRE v0.5.0 vs TRF Accuracy on Canonical and Satellite Simulated Genomes" width="92%">
+</p>
+
+---
+
 ## Installation
 
 VAMPIRE requires **Python 3.10–3.13**. Prebuilt wheels on PyPI include the compiled Rust extension (`vampire._core`).
