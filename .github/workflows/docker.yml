@@ -76,5 +76,3 @@ jobs:
           tags: ${{ steps.version.outputs.tags }}
           build-args: |
             VAMPIRE_VERSION=${{ steps.version.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
