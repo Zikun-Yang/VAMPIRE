@@ -17,7 +17,7 @@ tocdepth: 0
 
 ## Versions
 
-### **[Latest] — v0.5.0**
+### **[Latest] — v0.5.0 (2026-12-19)**
 
 #### New Features
 - **Rust + CUDA core engine (`vampire._core`)**: Rebuilt `scan`, `anno`, and `generator` in Rust/Rayon with optional NVIDIA CUDA GPU acceleration (`--gpu`, `--gpu-strict`), removing intermediate disk I/O and dramatically improving runtime on genome- and population-scale inputs.

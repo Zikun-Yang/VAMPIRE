@@ -1,20 +1,22 @@
-[![Stars](https://img.shields.io/github/stars/Zikun-Yang/VAMPIRE?style=flat&logo=GitHub&color=yellow)](https://github.com/Zikun-Yang/VAMPIRE/stargazers)
-[![PyPI](https://img.shields.io/pypi/v/vampire-tr)](https://pypi.org/project/vampire-tr)
-[![PyPI Downloads](https://img.shields.io/pepy/dt/vampire-tr?logo=pypi)](https://pepy.tech/project/vampire-tr)
-[![Docs](https://readthedocs.org/projects/vampire-tr/badge/?version=latest)](https://vampire-tr.readthedocs.io/en/latest/index.html)
-[![bioRxiv](https://img.shields.io/badge/bioRxiv-10.1101%2F2025.06.15.659631-b31b1b)](https://www.biorxiv.org/content/10.1101/2025.06.15.659631v1)
-
 ```{image} _static/img/vampire_banner_light.png
 :alt: VAMPIRE — VAriation and Motif Patterns In tandem REpeats
-:class: only-light
+:class: only-light vampire-hero-banner
 :width: 100%
 ```
 
 ```{image} _static/img/vampire_banner_dark.png
 :alt: VAMPIRE — VAriation and Motif Patterns In tandem REpeats
-:class: only-dark
+:class: only-dark vampire-hero-banner
 :width: 100%
 ```
+
+<div class="vampire-badges">
+  <a href="https://github.com/Zikun-Yang/VAMPIRE/stargazers"><img src="https://img.shields.io/github/stars/Zikun-Yang/VAMPIRE?style=flat&logo=GitHub&color=yellow" alt="Stars"></a>
+  <a href="https://pypi.org/project/vampire-tr"><img src="https://img.shields.io/pypi/v/vampire-tr" alt="PyPI"></a>
+  <a href="https://pepy.tech/project/vampire-tr"><img src="https://img.shields.io/pepy/dt/vampire-tr?logo=pypi" alt="PyPI Downloads"></a>
+  <a href="https://vampire-tr.readthedocs.io/en/latest/index.html"><img src="https://readthedocs.org/projects/vampire-tr/badge/?version=latest" alt="Docs"></a>
+  <a href="https://www.biorxiv.org/content/10.1101/2025.06.15.659631v1"><img src="https://img.shields.io/badge/bioRxiv-10.1101%2F2025.06.15.659631-b31b1b" alt="bioRxiv"></a>
+</div>
 
 
 ```{toctree}

@@ -1,1 +1,19 @@
+/* Hero banner and badge spacing on docs landing page */
+.vampire-hero-banner {
+    display: block;
+    margin-top: 0;
+    margin-bottom: 0.9rem;
+}
 
+.vampire-badges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+    margin-top: 0;
+    margin-bottom: 1.4rem;
+}
+
+.vampire-badges img {
+    display: block;
+}
