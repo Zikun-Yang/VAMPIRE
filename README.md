@@ -60,6 +60,13 @@ Benchmarked against **TRF** on the **T2T-CHM13v2.0** human genome (3.12 Gb, `vam
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/Zikun-Yang/VAMPIRE/main/docs/source/_static/img/bench_scan_chr9_tracks.png" alt="T2T-CHM13v2.0 chr9q12 28.2 Mbp Satellite Array: VAMPIRE BED Color Encoding vs CenSat Type/Strand and TRF" width="100%">
+  <br>
+  <em>
+    T2T-CHM13v2.0 <code>chr9q12</code> (28.2 Mbp): Centromeric satellite reference tracks (Type &amp; Strand) from the Miga Lab / T2T-CHM13 CenSat annotations
+    (<a href="https://github.com/kmiga/alphaAnnotation">kmiga/alphaAnnotation</a>, <a href="https://github.com/marbl/CHM13">marbl/CHM13</a>).
+    <code>VAMPIRE Tandem Repeats</code> (<code>--format bed</code>) captures both repeat type and strand inversions in a single contiguous track, whereas
+    <code>TRF Tandem Repeats</code> (green: STR, motif 1–6 bp; yellow: VNTR, motif &gt;6 bp) is fragmented across the same array.
+  </em>
 </p>
 
 ---
