@@ -18,9 +18,11 @@ try:
 except ModuleNotFoundError:  # Python 3.10 fallback
     tomllib = None
 
-# Add the src directory to the path so we can import vampire
+# Append src as a fallback only so the installed package in site-packages
+# (which contains the compiled Rust extension `vampire._core`) is never shadowed
+# on non-editable builds such as Read the Docs.
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-sys.path.insert(0, os.path.join(ROOT, "src"))
+sys.path.append(os.path.join(ROOT, "src"))
 
 # Read version from pyproject.toml
 def get_version_from_pyproject():
